@@ -70,6 +70,18 @@ struct StopReplacementStartDTO final {
     const StopJoinElapsedInputDTO& input, const ExecutionControllerSampleDTO& sample,
     const ExecutionLaneFactsDTO& lane);
 
+/// Stock JTC's blending replacement (`allow_trajectory_replacement`, 6.10+)
+/// re-anchors a stamped goal that arrives before its stamp: its reported
+/// `reference.time_from_start` counts from the install cycle, not from the
+/// stamp, so it reads `factor * (stamp - install)` ahead of the sent
+/// timeline. From any sample of that goal at a constant factor:
+/// `max(0, sample_cursor_s - factor * (sample_stamp - scheduled_stamp))`.
+/// A goal installed at or after its stamp is not re-anchored (0). Returns 0
+/// for unusable inputs.
+[[nodiscard]] double scheduled_reanchor_s(double sample_cursor_s, double factor,
+                                          TimePoint sample_source_stamp_ns,
+                                          TimePoint scheduled_stamp_ns);
+
 /// EXPERIMENTAL release timer: the instant to hold the finished replacement
 /// until, or nullopt to send at once. Reads `clock` only when `start` carries a
 /// release (timer-free paths keep their exact clock reads). Records the outcome

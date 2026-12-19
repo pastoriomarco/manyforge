@@ -99,6 +99,9 @@ struct BlendInputDTO final {
   PerResourceDynamicsLimitsDTO source_per_resource_dynamics_limits;
   /// Exclusive lower bound on the next source cut when shrinking the join.
   double minimum_cut_s{};
+  /// Where the active move's own path starts on `active`: 0, or after an
+  /// earlier blend its rejoin, so a corner never reaches into an earlier one.
+  double active_start_s{};
 };
 
 /// Kernel-produced, fully resolved planning request.
@@ -193,6 +196,9 @@ struct PlanRequestDTO final {
 struct BlendSplitDTO {
   double cut_s{};
   double switch_s{};
+  /// Where the joined path rejoins B's own knots (time on the joined
+  /// trajectory; after `switch_s`): a later blend's corner starts after it.
+  double rejoin_s{};
 };
 
 /// Planning result

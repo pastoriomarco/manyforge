@@ -259,7 +259,7 @@ TEST(RoboPlanCandidateComputerTest, BlendKeepsPrefixAndCutsOnceAtTheZoneEntry) {
   ASSERT_FALSE(outside.ok());
   const auto *missing = core::DetailsOf<link::ErrorDetailsPlanningFailureT>(outside.error());
   ASSERT_TRUE(missing && missing->join_failure);
-  EXPECT_EQ(*missing->join_failure, link::ErrorDetailsPlanningFailureJoinFailure::connector);
+  EXPECT_EQ(*missing->join_failure, link::ErrorDetailsPlanningFailureJoinFailure::limit);  // a vanishing corner cannot be taken at speed
   EXPECT_FALSE(cut);
   input.blend->blend_zone_m = 1.0;
   velocity.setZero();
@@ -689,9 +689,11 @@ TEST(RoboPlanCandidateComputerTest, BlendKeepsEachMovesLimitsOnItsSide) {
               *speed.max_tcp_linear_speed_mps * speed.velocity_scale * 1.01)
         << "k=" << k;
   };
+  // The approach side from the cut knot on: A's own state at the cut is on
+  // the joined path (A may already be braking there, OD-660).
   double approach_peak = 0.0;
   for (std::size_t k = 1U; k + 1U < waypoints.size(); ++k) {
-    if (waypoints[k].time_from_start_s <= cut->cut_s)
+    if (waypoints[k].time_from_start_s < cut->cut_s)
       continue;
     if (k <= middle) {
       within(k, fast);

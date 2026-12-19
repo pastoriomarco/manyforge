@@ -519,7 +519,9 @@ RoboPlanPlannerBackend::plan(const core::PlanRequestDTO &request,
         blend_split->cut_s < candidate.blend->active.waypoints.back().time_from_start_s &&
         std::isfinite(blend_split->switch_s) && blend_split->switch_s > blend_split->cut_s &&
         !result.value().waypoints.empty() &&
-        blend_split->switch_s < result.value().waypoints.back().time_from_start_s);
+        blend_split->switch_s < result.value().waypoints.back().time_from_start_s &&
+        std::isfinite(blend_split->rejoin_s) && blend_split->rejoin_s > blend_split->switch_s &&
+        blend_split->rejoin_s <= result.value().waypoints.back().time_from_start_s);
     if (!trajectory_shape_valid(result.value(), candidate_binding_) ||
         candidate.blend.has_value() != blend_split.has_value() || !cut_valid) {
       return plan_error(

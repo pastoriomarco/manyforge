@@ -14,6 +14,7 @@ import { firstCatalogSchemaValidationMessage } from '../../utils/catalogSchema';
 import { rpyDegToXyzw, xyzwToRpyDeg } from '../../utils/orientation';
 import {
   frameKey,
+  frameUnchecked,
   offeredFrameChoices,
   poseFrameOf,
   type FrameOffer,
@@ -431,8 +432,8 @@ function ScopedFrameReference({
 }) {
   const reportInvalid = useSpecializedInvalidReporter();
   const frame = poseFrameOf(value);
-  const usable = frame !== null
-    && offeredFrameChoices(scope, offer).some((choice) => choice.key === frameKey(frame));
+  const usable = frame !== null && (frameUnchecked(scope, frame)
+    || offeredFrameChoices(scope, offer).some((choice) => choice.key === frameKey(frame)));
   useEffect(() => {
     reportInvalid(usable ? null : 'Choose a frame this value may use.');
   }, [reportInvalid, usable]);
@@ -710,8 +711,8 @@ function ScopedMotionReferenceEditor({
     scene: frameTypes.includes('scene_resource'),
   };
   const frame = choiceOf(currentType) === 'frame' ? motionReferenceFrame(value) : null;
-  const frameUsable = frame !== null
-    && offeredFrameChoices(scope, offer).some((choice) => choice.key === frameKey(frame));
+  const frameUsable = frame !== null && (frameUnchecked(scope, frame)
+    || offeredFrameChoices(scope, offer).some((choice) => choice.key === frameKey(frame)));
   const commitCandidate = (candidate: JsonObject | undefined) => {
     const valid = candidate !== undefined
       && firstCatalogSchemaValidationMessage(schema, candidate, 'motion_reference') === null;
@@ -719,8 +720,9 @@ function ScopedMotionReferenceEditor({
     if (valid) onCommit(candidate);
   };
   useEffect(() => {
-    if (draftChoice === 'frame' && frame !== null && !frameUsable) {
-      reportInvalid('Choose a frame this reference may use.');
+    // The stored frame decides: usable clears an earlier report (facts arriving later).
+    if (draftChoice === 'frame' && frame !== null) {
+      reportInvalid(frameUsable ? null : 'Choose a frame this reference may use.');
     }
   }, [draftChoice, frame, frameUsable, reportInvalid]);
   const field = MOTION_REFERENCE_FIELDS[draftChoice];
@@ -776,12 +778,13 @@ function ScopedMotionReferenceEditor({
         const key = (body: { component_id: string; collision_body_id: string }) => (
           JSON.stringify([body.component_id, body.collision_body_id])
         );
+        const unchecked = scope.bodies === undefined;
         const known = choices.some((body) => key(body) === selected);
         return <label>
           Component collision body
           <select
             aria-label="Motion reference component collision body"
-            aria-invalid={selected !== '' && !known || undefined}
+            aria-invalid={selected !== '' && !known && !unchecked || undefined}
             value={selected}
             disabled={disabled}
             onChange={(event) => {
@@ -790,7 +793,9 @@ function ScopedMotionReferenceEditor({
             }}
           >
             {selected === '' && <option value="" disabled>Select a body</option>}
-            {selected !== '' && !known && <option value={selected} disabled>Current body is unavailable in the captured model</option>}
+            {selected !== '' && !known && <option value={selected} disabled>{unchecked
+              ? `${bodyValue!.component_id as string} · ${bodyValue!.collision_body_id as string} · not checked yet`
+              : 'Current body is unavailable in the captured model'}</option>}
             {choices.map((body) => <option key={key(body)} value={key(body)}>
               {body.component_id} · {body.collision_body_id}
             </option>)}

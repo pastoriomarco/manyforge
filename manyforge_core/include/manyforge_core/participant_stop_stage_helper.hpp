@@ -192,6 +192,11 @@ class ParticipantStopStageHelper final : public IControlDomainExecutionPort {
     std::optional<ExecutionGoalObservationDTO> terminal_observation{};
     double planned_controller_offset_s{0.0};
     std::shared_ptr<GoalCancelAttempt> cancel{};
+    /// The controller cursor's offset from the sent timeline: planned, plus
+    /// the re-anchor the association measured at the goal's first sample.
+    [[nodiscard]] double controller_offset_s() const {
+      return planned_controller_offset_s + association->reanchor_s();
+    }
   };
   /// Sent-goal rows a commit removed, moved into the caller's slot and freed
   /// with it, off the commit path. Reserve `kExecutionGoalRecordCapacity` at

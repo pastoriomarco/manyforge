@@ -692,4 +692,18 @@ TEST(LaunchArtifacts, ClaimedCommandInterfacesDecideSpeedScaling) {
   EXPECT_FALSE(jtc_accepts_speed_scaling({}));
 }
 
+TEST(LaunchArtifacts, TheArmControllersReplacementModeDecidesTheReanchor) {
+  constexpr std::string_view rates = "    update_rate: 150\n"
+                                     "    state_publish_rate: 25.0\n"
+                                     "    action_monitor_rate: 20.0\n";
+  const auto with = [&](const std::string_view extra) {
+    return controller_lane_rates(std::string(rates) + std::string(extra));
+  };
+  ASSERT_TRUE(with(""));
+  EXPECT_TRUE(with("")->replacement_reanchors);  // stock JTC default
+  EXPECT_TRUE(with("    allow_trajectory_replacement: true\n")->replacement_reanchors);
+  EXPECT_FALSE(with("    allow_trajectory_replacement: false\n")->replacement_reanchors);
+  EXPECT_ANY_THROW(with("    allow_trajectory_replacement: maybe\n"));
+}
+
 } // namespace

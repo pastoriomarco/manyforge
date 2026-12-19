@@ -1031,5 +1031,36 @@ TEST(StopReplacementStartTest, PlannedOffsetAndActualCoreClipPreserveTheRemainin
   }
 }
 
+// Stock JTC's blend installs a goal stamped 3 ticks ahead at the cycle it
+// arrives and reports its cursor from there: the cursor reads 3 ticks
+// ahead of the sent timeline (the live 20 ms chained-blend jump).
+TEST(ScheduledReanchorTest, MeasuresTheInstallLeadFromAnySampleOfTheGoal) {
+  constexpr TimePoint kPeriod = 6'666'666;
+  constexpr TimePoint kInstall = 1'000'000'000;
+  constexpr TimePoint kStamp = kInstall + 3 * kPeriod;
+  for (const double factor : {1.0, 0.5}) {
+    for (int ticks = 0; ticks < 8; ++ticks) {
+      const TimePoint sample = kInstall + ticks * kPeriod;
+      const double cursor = factor * static_cast<double>(sample - kInstall) / 1e9;
+      EXPECT_NEAR(scheduled_reanchor_s(cursor, factor, sample, kStamp),
+                  factor * 3.0 * static_cast<double>(kPeriod) / 1e9, 1e-12);
+    }
+  }
+}
+
+TEST(ScheduledReanchorTest, AGoalInstalledAtOrAfterItsStampIsNotReanchored) {
+  constexpr TimePoint kStamp = 1'000'000'000;
+  constexpr TimePoint kInstall = kStamp + 10'000'000;
+  const TimePoint sample = kInstall + 20'000'000;
+  EXPECT_DOUBLE_EQ(scheduled_reanchor_s(0.020, 1.0, sample, kStamp), 0.0);
+  EXPECT_DOUBLE_EQ(scheduled_reanchor_s(0.0, 1.0, kStamp, kStamp), 0.0);
+}
+
+TEST(ScheduledReanchorTest, UnusableInputsMeasureNothing) {
+  EXPECT_DOUBLE_EQ(scheduled_reanchor_s(std::nan(""), 1.0, 2, 1), 0.0);
+  EXPECT_DOUBLE_EQ(scheduled_reanchor_s(0.1, 0.0, 2, 1), 0.0);
+  EXPECT_DOUBLE_EQ(scheduled_reanchor_s(0.1, std::nan(""), 2, 1), 0.0);
+}
+
 }  // namespace
 }  // namespace manyforge::core

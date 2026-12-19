@@ -13111,6 +13111,158 @@ TEST_F(PortParticipantKernelTest, ScheduledBlendGoalIsBuiltAtPreparationAndItsSt
   }
 }
 
+// Stock JTC's blending replacement installs B 3 controller ticks before its
+// stamp and reports B's cursor from that install. The Kernel's acceptance
+// callback adopts the blend at once (ApplyPreparedMotionReplacement ->
+// ApplyBlend), with no take-over "prove": B's first associated sample
+// measures the re-anchor wherever it is first used. B's progress, a chained
+// blend C, and a Stop at or after that first sample then match a controller
+// whose cursor counts from the stamp.
+TEST_F(PortParticipantKernelTest, AcceptedBlendMeasuresItsReanchorAtTheFirstSampleWithoutProve) {
+  enum class Then { kChainedBlend, kStopAtFirstSample, kStopAfterFirstSample };
+  using Replace = testing::FakeExecutionPort::ReplaceCall;
+  struct Outcome {
+    double progress_s{};
+    TimePoint start_after_b_stamp_ns{};
+    TrajectoryDTO trajectory;
+  };
+  const auto run = [&](const bool reanchors, const Then then, Outcome& out) {
+    Reset();
+    auto lane = port->ReadLaneFacts();
+    lane.supports_scheduled_replacement = true;
+    lane.state_rate_hz = 100.0;
+    port->SetLaneFacts(lane);
+    auto config = Config(StateAuthorityClass::kCommanded);
+    config.scheduled_reanchor_correction = reanchors;
+    const auto product = DirectBackendProduct(false, config);
+    Sample(0.0, 0.0, 0.0);
+    const ControllerGoalId old{OperationNumber(1013U), 1U, 1U};
+    const auto handle = participant->Dispatch(product, old);
+    pclock.advance(10'000'000);
+    Executing(old);
+    port->SetGoalPhase(old, ExecutionGoalPhase::kExecuting, pclock.now());
+    Sample(0.5, 0.25, 0.5);
+    ASSERT_FALSE(handle.wait_for_completion(0));
+    const auto source = participant->CaptureReplacementSource(
+        1U, handle.execution_generation, old, product.prepared_contract_digest);
+    ASSERT_TRUE(source.ok());
+    auto successor = DirectSuccessor(product, source.value());
+    auto& motion = std::get<PreparedMotionExecutionDTO>(successor.payload);
+    motion.trajectory = std::get<PreparedMotionExecutionDTO>(product.payload).trajectory;
+    motion.plan_request.moving_replacement.reset();
+    motion.blend_cut_s = 0.535;
+    ASSERT_EQ(participant->PrepareReplacement(successor, 2U, source.value()).state,
+              PrepareParticipantResultStateDTO::kPrepared);
+    const ControllerGoalId next{successor.operation_id, 1U, 1U};
+    const auto token = std::make_shared<ExecutionDispatchToken>(2U);
+    const auto sent =
+        participant->DispatchBlend(source.value(), 2U, successor, next, 0.535, token, {});
+    ASSERT_EQ(sent.command.dispatch, ExecutionPortDispatch::kDispatched);
+    ASSERT_TRUE(sent.handle);
+    ASSERT_EQ(Calls<Replace>().size(), 1U);
+    ASSERT_TRUE(Calls<Replace>().front().start);
+    // B joins A's path at 0.53 s, stamped 30 ms after the source sample.
+    const TimePoint stamp = Calls<Replace>().front().start->controller_start_stamp_ns;
+    port->SetGoalPhase(next, ExecutionGoalPhase::kAccepted, pclock.now());
+    ASSERT_EQ(token->blend_decision(), ExecutionDispatchToken::BlendDecision::kAccepted);
+    participant->ApplyBlend(2U);  // the acceptance callback; no ProveReplacement
+    ASSERT_EQ(handle.get_snapshot().state, ExecutionState::kCompleted);
+
+    // B is installed 3 ticks (100 Hz) before its stamp; its first sample
+    // comes 5 ms after the stamp.
+    const TimePoint install = stamp - 3 * 10'000'000;
+    pclock.advance(stamp + 5'000'000 - pclock.now());
+    port->FinishGoal(old, ExecutionGoalResult::kPreemptedBy, next, pclock.now());
+    port->SetGoalPhase(next, ExecutionGoalPhase::kExecuting);
+    ExecutionGoalFeedbackDTO feedback;
+    feedback.source_stamp_ns = pclock.now() - 1;
+    feedback.local_receipt_stamp_ns = pclock.now() - 1;
+    port->SetGoalFeedback(next, feedback);
+    const auto sample_b = [&] {
+      const double since_stamp_s = static_cast<double>(pclock.now() - stamp) / 1e9;
+      const double since_install_s = static_cast<double>(pclock.now() - install) / 1e9;
+      Sample(reanchors ? since_install_s : since_stamp_s, 0.5 * (0.53 + since_stamp_s), 0.5);
+    };
+    sample_b();
+    if (then != Then::kStopAtFirstSample) {
+      EXPECT_FALSE(sent.handle->wait_for_completion(0));
+      out.progress_s = static_cast<double>(
+          participant->execution_progress_publication()->acquire().trajectory_time_ns) / 1e9;
+      EXPECT_NEAR(out.progress_s, 0.535, 2e-9);
+    }
+    if (then == Then::kChainedBlend) {
+      const auto source2 = participant->CaptureReplacementSource(
+          2U, sent.handle->execution_generation, next, successor.prepared_contract_digest);
+      ASSERT_TRUE(source2.ok());
+      auto third = DirectSuccessor(successor, source2.value());
+      auto& third_motion = std::get<PreparedMotionExecutionDTO>(third.payload);
+      third_motion.trajectory = motion.trajectory;
+      third_motion.plan_request.moving_replacement.reset();
+      third_motion.blend_cut_s = 0.6;
+      ASSERT_EQ(participant->PrepareReplacement(third, 3U, source2.value()).state,
+                PrepareParticipantResultStateDTO::kPrepared);
+      const ControllerGoalId last{OperationNumber(1014U), 1U, 1U};
+      const auto token2 = std::make_shared<ExecutionDispatchToken>(3U);
+      const auto chained =
+          participant->DispatchBlend(source2.value(), 3U, third, last, 0.6, token2, {});
+      ASSERT_EQ(chained.command.dispatch, ExecutionPortDispatch::kDispatched);
+    } else {
+      if (then == Then::kStopAfterFirstSample) {
+        pclock.advance(1'000'000);
+        sample_b();
+      }
+      // The participant's waiter is the only passage of time; the brake
+      // shows its own feedback once sent.
+      const auto replaced = Calls<Replace>().size();
+      {
+        std::lock_guard lock(hook_mutex);
+        tick = [&] {
+          pclock.advance(1'000'000);
+          const auto replaces = Calls<Replace>();
+          if (replaces.size() > replaced) Executing(replaces.back().next_key);
+        };
+      }
+      const auto stage = StageForProduct(successor, next, 1U);
+      (void)participant->TranslateStopStage(stage, BudgetFor(stage), {});
+      {
+        std::lock_guard lock(hook_mutex);
+        tick = nullptr;
+      }
+      ASSERT_EQ(Calls<Replace>().size(), replaced + 1U);
+    }
+    const auto replaces = Calls<Replace>();
+    ASSERT_EQ(replaces.size(), 2U);
+    ASSERT_TRUE(replaces.back().start);
+    out.start_after_b_stamp_ns = replaces.back().start->controller_start_stamp_ns - stamp;
+    out.trajectory = replaces.back().trajectory;
+  };
+  for (const auto then : {Then::kChainedBlend, Then::kStopAtFirstSample,
+                          Then::kStopAfterFirstSample}) {
+    SCOPED_TRACE(static_cast<int>(then));
+    Outcome stamped;
+    Outcome reanchored;
+    run(false, then, stamped);
+    if (HasFatalFailure()) return;
+    run(true, then, reanchored);
+    if (HasFatalFailure()) return;
+    EXPECT_NEAR(reanchored.progress_s, stamped.progress_s, 2e-9);
+    EXPECT_EQ(reanchored.start_after_b_stamp_ns, stamped.start_after_b_stamp_ns);
+    ASSERT_EQ(reanchored.trajectory.waypoints.size(), stamped.trajectory.waypoints.size());
+    for (std::size_t index = 0; index < stamped.trajectory.waypoints.size(); ++index) {
+      const auto& expected = stamped.trajectory.waypoints[index];
+      const auto& actual = reanchored.trajectory.waypoints[index];
+      EXPECT_NEAR(actual.time_from_start_s, expected.time_from_start_s, 1e-9);
+      for (std::size_t joint = 0; joint < expected.positions_rad.size(); ++joint)
+        EXPECT_NEAR(actual.positions_rad[joint], expected.positions_rad[joint], 1e-9);
+    }
+    if (then == Then::kChainedBlend) {
+      // C joins at B's 0.535 s plus the 20 ms lead: stamped 25 ms after B's.
+      EXPECT_EQ(stamped.start_after_b_stamp_ns, 25'000'000);
+      EXPECT_NEAR(stamped.trajectory.waypoints.front().time_from_start_s, -0.555, 1e-9);
+    }
+  }
+}
+
 TEST_F(PortParticipantKernelTest, ScheduledTakeoverBuildsItsGoalBeforeTheJoinDeadlineCheck) {
   // S4.4 M2 for the moving replacement: the joined goal depends on the send's
   // sample, so it is built at dispatch, outside the lock, before the existing
@@ -13472,12 +13624,19 @@ TEST_F(PortParticipantKernelTest, RestartedControllerCursorRefusesTheTakeoverWit
 
 TEST_F(PortParticipantKernelTest,
        ScheduledMovingReplacementPairsCanonicalOriginAcrossSuccessiveGoals) {
+  // Both controller kinds: one whose cursor counts from the stamp, and stock
+  // JTC's blending replacement, which installs the goal 20 ms before its
+  // stamp and reports its cursor from that install (the lane's re-anchor
+  // correction maps it back onto the sent timeline).
+  for (const bool reanchors : {false, true})
   for (const double factor : {1.0, 0.5, 0.0}) {
-    SCOPED_TRACE(factor);
+    SCOPED_TRACE(::testing::Message() << "factor=" << factor << " reanchors=" << reanchors);
     auto lane = port->ReadLaneFacts();
     lane.supports_scheduled_replacement = true;
     port->SetLaneFacts(lane);
-    const auto product = DirectBackendProduct();
+    auto config = Config(StateAuthorityClass::kCommanded);
+    config.scheduled_reanchor_correction = reanchors;
+    const auto product = DirectBackendProduct(false, config);
     // Establish a flat factor before dispatch. This test does not qualify
     // phase prediction during an evolving ramp or an actual RT installation.
     participant->set_runtime_velocity_scale(factor);
@@ -13536,7 +13695,11 @@ TEST_F(PortParticipantKernelTest,
     port->FinishGoal(old, ExecutionGoalResult::kPreemptedBy, next, pclock.now());
     pclock.advance(30'000'000);
     Executing(next);
-    Sample(0.1, 0.3 + 0.5 * factor * 0.03, 0.5, factor);
+    // 5 ms after the stamp. Stamp-counted: the fake's 0.1 s cursor; blended:
+    // the cursor since the install, 20 ms before the stamp.
+    const double cursor = reanchors ? factor * 0.025 : 0.1;
+    const double path = reanchors ? factor * 0.005 : 0.1;
+    Sample(cursor, 0.3 + 0.5 * factor * 0.03, 0.5, factor);
     ASSERT_EQ(participant->ObserveReplacement(source.value(), 2U).value().phase,
               PreparedMotionReplacementPhaseDTO::kReadyToCommit);
     // OD-175: "prove", then (after the Kernel's "decide") "apply".
@@ -13547,8 +13710,8 @@ TEST_F(PortParticipantKernelTest,
         2U, sent.handle->execution_generation, next, successor.prepared_contract_digest);
     ASSERT_TRUE(source2.ok());
     ASSERT_NEAR(static_cast<double>(source2.value().progress.trajectory_time_ns) / 1e9,
-                0.1 + factor * 0.03, 1e-9);
-    EXPECT_DOUBLE_EQ(source2.value().controller_sample.cursor_s, 0.1);
+                path + factor * 0.03, 1e-9);
+    EXPECT_DOUBLE_EQ(source2.value().controller_sample.cursor_s, cursor);
     const auto third_product = DirectSuccessor(successor, source2.value());
     ASSERT_EQ(participant->PrepareReplacement(third_product, 3U, source2.value()).state,
               PrepareParticipantResultStateDTO::kPrepared);
@@ -13564,7 +13727,7 @@ TEST_F(PortParticipantKernelTest,
     // Rebase in the prepared product's canonical clock, not the raw 0.1s
     // controller cursor left by the first replacement.
     EXPECT_NEAR(replacements.back().trajectory.waypoints.front().time_from_start_s,
-                -(0.1 + factor * 0.03 + factor * 0.02), 1e-9);
+                -(path + factor * 0.03 + factor * 0.02), 1e-9);
     Reset();
   }
 }

@@ -253,6 +253,16 @@ std::optional<ParticipantStopStageResultDTO> no_goal_containment(
   return result;
 }
 
+/// The re-anchor a scheduled send's association measures at the goal's
+/// first associated sample, on a lane whose controller re-anchors.
+std::optional<ScheduledReanchor> scheduled_reanchor(
+    const ExecutionPortParticipantConfig& config, const ExecutionLaneFactsDTO& lane,
+    const std::optional<ExecutionReplacementStartDTO>& scheduled) {
+  if (!config.scheduled_reanchor_correction || !scheduled) return std::nullopt;
+  return ScheduledReanchor{scheduled->controller_start_stamp_ns,
+                           config.scheduled_reanchor_offset_s, lane.supports_scale};
+}
+
 }  // namespace
 
 /// One dispatched goal and the policy state that follows it.
@@ -290,6 +300,12 @@ struct ExecutionPortParticipant::Execution {
   double cursor_s{0.0};
   // Same existing Stop join clock mapping, without a second progress authority.
   StopReplacementCursorMapDTO delivery_clock{};
+
+  /// The original-path time of this goal's controller cursor, less the
+  /// controller's re-anchor its association measured (0 until measured).
+  [[nodiscard]] double OriginalCursor(const double controller_cursor_s) const {
+    return original_path_cursor(delivery_clock, controller_cursor_s - association->reanchor_s());
+  }
   // The actual associated sample of the successful progress publication.
   // Its sequence belongs to progress_, not to a second observation owner.
   struct PublishedProgressSample {
@@ -1145,7 +1161,7 @@ bool ExecutionPortParticipant::BlendDue(
     // One source-sample period admits a decision on the last report before
     // the send lead. Dispatch still checks the exact projected cut.
     const auto sample_period = lane_.state_rate_hz > 0.0 ? 1.0 / lane_.state_rate_hz : 0.0;
-    return original_path_cursor(execution_->delivery_clock, sample->cursor_s) +
+    return execution_->OriginalCursor(sample->cursor_s) +
                factor * (*lead + sample_period +
                          static_cast<double>(now - sample->local_receipt_stamp_ns) / 1e9) >= cut_s;
   } catch (...) {
@@ -1195,7 +1211,7 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchBlend(
     return refused(ErrorReason::motion_replacement_scale_or_source_unqualified);
   const auto lead = BlendLeadLocked(*predecessor);
   const auto factor = lane_.supports_scale ? sample->applied_factor.value_or(0.0) : 1.0;
-  const auto cursor = original_path_cursor(execution_->delivery_clock, sample->cursor_s);
+  const auto cursor = execution_->OriginalCursor(sample->cursor_s);
   if (!lead || !std::isfinite(factor) || factor <= 0.0 || cursor < pending.source_cursor_s)
     return refused(ErrorReason::motion_replacement_delivery_lead_expired);
   const auto age_s = static_cast<double>(now - sample->local_receipt_stamp_ns) / 1e9;
@@ -1208,8 +1224,9 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchBlend(
     return refused(ErrorReason::motion_replacement_delivery_lead_expired);
 
   candidate->key = successor;
-  candidate->association =
-      std::make_shared<ExecutionSampleAssociation>(source.binding_epoch, sample, now);
+  candidate->association = std::make_shared<ExecutionSampleAssociation>(
+      source.binding_epoch, sample, now,
+      scheduled_reanchor(config_, lane_, start.value().scheduled));
   candidate->delivery_clock.elapsed_s = start.value().elapsed_path_s;
   candidate->snapshot.state = ExecutionState::kExecuting;
   candidate->snapshot.state_source = "execution_port";
@@ -1427,7 +1444,7 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
                  QualificationCheck::sample) &&
            // A cursor behind the captured source cursor is a controller that
            // already restarted (end hold); a join from it would move back.
-           check(original_path_cursor(execution_->delivery_clock, sample->cursor_s) >=
+           check(execution_->OriginalCursor(sample->cursor_s) >=
                      pending.source_cursor_s,
                  QualificationCheck::cursor_restart) &&
            check(sample->local_receipt_stamp_ns <= now, QualificationCheck::sample_future_stamp) &&
@@ -1480,7 +1497,7 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
   const auto elapsed_at = [&](const ExecutionControllerSampleDTO& sample, TimePoint now,
                               double allowance) {
     return compute_stop_join_elapsed_s(
-        {original_path_cursor(execution_->delivery_clock, sample.cursor_s),
+        {execution_->OriginalCursor(sample.cursor_s),
          lane_.supports_scale ? sample.applied_factor.value_or(-1.0) : 1.0,
          static_cast<double>(now - sample.local_receipt_stamp_ns) / 1e9, allowance,
          pending.divergence_cursor_s});
@@ -1495,7 +1512,7 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
   // Moving takeover retains its existing instantaneous-factor extrapolation;
   // an evolving ramp is not frozen or refused here.
   auto start = compute_stop_replacement_start(
-      {original_path_cursor(execution_->delivery_clock, baseline->cursor_s),
+      {execution_->OriginalCursor(baseline->cursor_s),
        lane_.supports_scale ? baseline->applied_factor.value_or(-1.0) : 1.0,
        static_cast<double>(join_started_at - baseline->local_receipt_stamp_ns) / 1e9,
        *config_.stop.replacement_start_allowance_s, pending.divergence_cursor_s},
@@ -1589,8 +1606,9 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
     pending.prepared_goal = PreparedGoalRecord{successor,
                                                participant.prepared_contract_digest, handle};
   }
-  candidate->association =
-      std::make_shared<ExecutionSampleAssociation>(source.binding_epoch, baseline, join_started_at);
+  candidate->association = std::make_shared<ExecutionSampleAssociation>(
+      source.binding_epoch, baseline, join_started_at,
+      scheduled_reanchor(config_, lane_, start.value().scheduled));
   candidate->delivery_clock.elapsed_s = delivery_origin_s;
   pending.record_trajectory = std::move(delivery.value());
   pending.stop_goal->trajectory = pending.record_trajectory;
@@ -1655,7 +1673,7 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
                                  candidate->cancel_attempt);
   // Diagnostics only, captured under the lock and written after it.
   const auto trace_source_cursor_s =
-      original_path_cursor(execution_->delivery_clock, final_sample->cursor_s);
+      execution_->OriginalCursor(final_sample->cursor_s);
   const auto trace_divergence_s = pending.divergence_cursor_s;
   const auto trace_recognition_budget_ns = pending.recognition_budget_ns.value_or(0);
   lock.unlock();
@@ -1846,8 +1864,7 @@ Result<void> ExecutionPortParticipant::ProveReplacement(
     return Result<void>::Err(MakeError(ErrorCode::kExecutionRejected,
                                        ErrorReason::motion_replacement_scale_unqualified));
   ObserveSample(*replacement_->execution, *sample,
-                original_path_cursor(replacement_->execution->delivery_clock, sample->cursor_s),
-                now, false);
+                replacement_->execution->OriginalCursor(sample->cursor_s), now, false);
   // Kept for "apply", which must not allocate: the paired sample it
   // publishes (OD-175 D1). A controller result for the successor that
   // arrives before "apply" no longer refuses the hand-over (decision OD-175
@@ -2702,8 +2719,7 @@ void ExecutionPortParticipant::Evaluate(Execution& execution, std::unique_lock<s
       } else if (const auto goal = port.ReadGoal(execution.key);
                  goal && goal->phase != ExecutionGoalPhase::kTerminal &&
                  execution.association->Observe(*sample, goal)) {
-        ObserveSample(execution, *sample,
-                      original_path_cursor(execution.delivery_clock, sample->cursor_s), now);
+        ObserveSample(execution, *sample, execution.OriginalCursor(sample->cursor_s), now);
       }
     }
     RecordRecognition(execution);
@@ -2822,8 +2838,7 @@ void ExecutionPortParticipant::Evaluate(Execution& execution, std::unique_lock<s
   if (own_sample || replacement_sample) {
     // Progress cursor: the controller's own cursor of this goal.
     if (own_sample)
-      ObserveSample(execution, *sample,
-                    original_path_cursor(execution.delivery_clock, sample->cursor_s), now);
+      ObserveSample(execution, *sample, execution.OriginalCursor(sample->cursor_s), now);
 
     // As `main`'s host monitor: tolerance and timeout on the
     // controller-reported error, at the sample rate.

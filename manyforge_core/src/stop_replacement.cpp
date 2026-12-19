@@ -171,6 +171,15 @@ Result<StopReplacementStartDTO> compute_stop_replacement_start(
        input.frozen_factor * static_cast<double>(flags.midtick_stamp ? half_ns : 0) / 1e9});
 }
 
+double scheduled_reanchor_s(const double sample_cursor_s, const double factor,
+                            const TimePoint sample_source_stamp_ns,
+                            const TimePoint scheduled_stamp_ns) {
+  if (!finite(sample_cursor_s) || !finite(factor) || factor <= 0.0) return 0.0;
+  const double since_stamp_s =
+      static_cast<double>(sample_source_stamp_ns - scheduled_stamp_ns) / 1e9;
+  return std::max(0.0, sample_cursor_s - factor * since_stamp_s);
+}
+
 std::optional<TimePoint> plan_replacement_release(StopReplacementStartDTO& start,
                                                   const IClock& clock,
                                                   const TimePoint latest_send_ns) {

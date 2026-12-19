@@ -31,7 +31,9 @@ inline constexpr std::uint32_t kFrameMagic = 0x4d465750U;  // MFWP
 /// first offer of a later generation travels with the request.
 /// v23: a joined result's cut is followed by its corner middle (switch_s),
 /// where final validation changes from A's TCP cap to B's (OD-655 (3)).
-inline constexpr std::uint16_t kProtocolVersion = 23U;
+/// v24: a blend request names where the active move's own path starts
+/// (`active_start_s`), and a joined result its rejoin (`rejoin_s`) (OD-660).
+inline constexpr std::uint16_t kProtocolVersion = 24U;
 inline constexpr int kProtocolDescriptor = 3;
 /// Worker-reserved duplicate of the scene content (activation) root directory.
 inline constexpr int kSceneContentRootDescriptor = 9;

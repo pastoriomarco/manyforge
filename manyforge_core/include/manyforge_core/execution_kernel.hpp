@@ -672,7 +672,8 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
       const ExecuteRequestDTO& request, const TrajectoryDTO& trajectory,
       const PlanRequestDTO& plan_request, const PlanResultDTO& planning_result,
       const PreparedMotionValidationEvidenceDTO& validation_evidence,
-      std::optional<double> blend_cut_s = {}, std::optional<double> prefix_tcp_limit = {});
+      std::optional<double> blend_cut_s = {}, std::optional<double> prefix_tcp_limit = {},
+      std::optional<double> blend_rejoin_s = {});
 
   Result<std::shared_ptr<const PreparedOperationParticipantDTO>>
   make_and_prepare_motion_participant(

@@ -47,6 +47,10 @@ struct ControllerLaneRates final {
   double controller_update_rate_hz{};
   double state_publish_rate_hz{};
   double action_monitor_rate_hz{};
+  /// JTC `allow_trajectory_replacement` (stock default true since 6.10):
+  /// a goal arriving during motion is blended in and re-anchored at its
+  /// install cycle, so its reported cursor does not count from its stamp.
+  bool replacement_reanchors{true};
 };
 
 /// The cadence of a controllers file; absent when it has no arm controller.

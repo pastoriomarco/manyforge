@@ -198,6 +198,8 @@ interface StructuralViewerProps {
     generation: number;
   } | null;
   pointCloudCellId?: string;
+  /** The active deployment's generation: a new one drops shown observations. */
+  pointCloudDeploymentGeneration?: number | null;
   viewer?: ProgramViewerMetadata;
   frameAxes?: ReadonlyArray<{
     linkName: string;
@@ -3372,6 +3374,7 @@ function StructuralViewerContent({
   viewerFrameIdentity,
   readViewerFrameIdentity,
   pointCloudCellId,
+  pointCloudDeploymentGeneration = null,
   viewer,
   frameAxes = NO_FRAME_AXES,
   objectAxesVisibleIds = [],
@@ -3549,6 +3552,7 @@ function StructuralViewerContent({
     pointCloudCellId,
     occupancyEnabled,
     effectivePointCloudRateHz(pointCloudRateHz, poseRateHz),
+    pointCloudDeploymentGeneration,
   );
   const observationLayerEnabled = pointCloudEnabled || occupancyEnabled;
   const objectAxesVisible = useMemo(

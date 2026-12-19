@@ -212,6 +212,28 @@ make_ros2_control_jtc_config(const std::string &runtime_namespace,
   // Lead from the latest controller sample to the stamped start on all
   // scheduled lanes. ROS timing stays monitor-only.
   participant.stop.replacement_start_allowance_s = 0.020;
+  // Stock JTC's blend re-anchor correction: on where the written arm
+  // controller blends replacements (`allow_trajectory_replacement`), no
+  // offset; settable per run for live tuning.
+  participant.scheduled_reanchor_correction = rates.replacement_reanchors;
+  if (const char *value = std::getenv("MANYFORGE_SCHEDULED_REANCHOR_CORRECTION")) {
+    const std::string_view text(value);
+    if (text != "0" && text != "1")
+      throw std::invalid_argument("MANYFORGE_SCHEDULED_REANCHOR_CORRECTION must be 0 or 1");
+    participant.scheduled_reanchor_correction = text == "1";
+  }
+  constexpr auto kReanchorOffset = "MANYFORGE_SCHEDULED_REANCHOR_OFFSET_MS";
+  if (const char *value = std::getenv(kReanchorOffset)) {
+    const std::string_view text(value);
+    double milliseconds{};
+    const auto [end, error] =
+        std::from_chars(text.data(), text.data() + text.size(), milliseconds);
+    if (error != std::errc{} || end != text.data() + text.size() ||
+        !std::isfinite(milliseconds) || std::abs(milliseconds) > 100.0)
+      throw std::invalid_argument(std::string(kReanchorOffset) +
+                                  " must be finite milliseconds in [-100, 100]");
+    participant.scheduled_reanchor_offset_s = milliseconds / 1000.0;
+  }
   participant.late_cycle_margin_s = 2.0 / rates.controller_update_rate_hz;
   participant.tracking = core::ExecutionTrackingPolicy{
       kTrackingErrorToleranceRad, kTrackingErrorTimeoutS};

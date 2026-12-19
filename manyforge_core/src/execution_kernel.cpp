@@ -1130,6 +1130,7 @@ struct ExecutionKernel::PreparedMotionSession final {
   std::shared_ptr<SpeculativeMotion> blend_product;
   std::optional<double> blend_cut_s;
   std::optional<double> blend_prefix_tcp_limit_mps;
+  std::optional<double> blend_rejoin_s;
 
   // Only a replacement session uses these staged values. The existing worker
   // remains the sole physical observer/presenter throughout computation.
@@ -3344,7 +3345,8 @@ ExecutionKernel::assemble_prepared_motion_participant(
     const ExecuteRequestDTO& request, const TrajectoryDTO& trajectory,
     const PlanRequestDTO& plan_request, const PlanResultDTO& planning_result,
     const PreparedMotionValidationEvidenceDTO& validation_evidence,
-    std::optional<double> blend_cut_s, std::optional<double> prefix_tcp_limit) {
+    std::optional<double> blend_cut_s, std::optional<double> prefix_tcp_limit,
+    std::optional<double> blend_rejoin_s) {
   const auto reject = [](const ErrorReason reason) {
     return Result<std::shared_ptr<const PreparedOperationParticipantDTO>>::Err(
         MakeError(kErrorExecutionRejected, reason));
@@ -3436,6 +3438,7 @@ ExecutionKernel::assemble_prepared_motion_participant(
       request.timeouts.execution_timeout_s};
   payload.blend_cut_s = blend_cut_s;
   payload.blend_prefix_tcp_limit_mps = prefix_tcp_limit;
+  payload.blend_rejoin_s = blend_rejoin_s;
 
   std::vector<ResourceId> resources;
   resources.reserve(binding.resources.size());
@@ -3539,7 +3542,8 @@ ExecutionKernel::make_and_prepare_motion_participant(
   auto assembled = assemble_prepared_motion_participant(
       prepared_session->authority, request, trajectory, *plan_phase.plan_request,
       *plan_phase.planning_result, *validation_phase.validation_evidence,
-      prepared_session->blend_cut_s, prepared_session->blend_prefix_tcp_limit_mps);
+      prepared_session->blend_cut_s, prepared_session->blend_prefix_tcp_limit_mps,
+      prepared_session->blend_rejoin_s);
   const auto assembly_finished = trace_preparation ? clock_.now() : 0;
   if (!assembled.ok()) return assembled;
   auto participant = std::move(assembled.value());
@@ -4546,6 +4550,7 @@ Result<ExecutionKernel::ValidatedMotionPlan> ExecutionKernel::compute_validated_
 struct ExecutionKernel::JoinedPath final {
   std::uint64_t generation;
   double cut_s;
+  double rejoin_s;
   double prefix_tcp_limit;
   ControlledStateDTO predecessor_end;
   std::shared_ptr<const CollisionClearanceMargins> clearance;
@@ -4658,7 +4663,8 @@ std::unique_ptr<ExecutionKernel::JoinedPath> ExecutionKernel::prepare_joined_pat
   }
   auto candidate = next;
   candidate.blend = BlendInputDTO{a, b, zone_m, prior.speed_profile,
-                                  prior.per_resource_dynamics_limits, 0.0};
+                                  prior.per_resource_dynamics_limits, 0.0,
+                                  active.blend_rejoin_s.value_or(0.0)};
   const auto& first = a.waypoints.front();
   const RobotStateDTO start{a.joint_names, first.positions_rad, first.velocities_rad_s};
   // The worker answers with its one cut (A's zone entry or the start of A's
@@ -4697,6 +4703,8 @@ std::unique_ptr<ExecutionKernel::JoinedPath> ExecutionKernel::prepare_joined_pat
     const double cut = result.blend_split->cut_s;
     // The planner's corner middle: A's TCP cap holds to it, B's after it.
     const double switch_s = result.blend_split->switch_s;
+    // The planner's rejoin onto B's own knots: a later blend starts after it.
+    const double rejoin_s = result.blend_split->rejoin_s;
     auto& path = *result.trajectory;
     if (!(cut > lower && cut < a.waypoints.back().time_from_start_s) ||
         path.resources != a.resources || path.joint_names != a.joint_names ||
@@ -4765,7 +4773,8 @@ std::unique_ptr<ExecutionKernel::JoinedPath> ExecutionKernel::prepare_joined_pat
         request, RobotStateDTO{a.joint_names, end.positions_rad, end.velocities_rad_s});
     if (!endpoint.ok()) return {};
     return std::make_unique<JoinedPath>(
-        JoinedPath{generation, cut, prior.speed_profile.max_tcp_linear_speed_mps.value_or(0.0),
+        JoinedPath{generation, cut, rejoin_s,
+                   prior.speed_profile.max_tcp_linear_speed_mps.value_or(0.0),
                    std::move(endpoint.value()), inventory.bundle.clearance_margins,
                    std::move(path), std::move(validated.value())});
   }
@@ -5697,6 +5706,7 @@ Result<std::uint64_t> ExecutionKernel::prepare_motion_replacement(
     session->blend_product = speculative_;
     session->blend_cut_s = speculative_->joined->cut_s;
     session->blend_prefix_tcp_limit_mps = speculative_->joined->prefix_tcp_limit;
+    session->blend_rejoin_s = speculative_->joined->rejoin_s;
     session->prepared_used = true;
   }
   session->execution_id = id;

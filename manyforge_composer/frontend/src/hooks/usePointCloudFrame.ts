@@ -37,12 +37,18 @@ function sameMapRevision(
  * asks the Composer for just these, so a source runs only while some viewer
  * shows its kind. Each kind keeps its own latest-frame slot; a kind that is
  * not enabled is dropped on arrival (another viewer may ask for it).
+ *
+ * `deploymentGeneration` is the active deployment (scene runtime identity):
+ * a Load or Apply starts every source again (a map restarts empty, a removed
+ * component sends nothing more), so a new one drops what the previous one
+ * showed and the viewer waits for the sources of the new one.
  */
 export function usePointCloudFrame(
   enabled: boolean,
   cellId: string | undefined,
   voxelsEnabled: boolean,
   pointsRateHz: number,
+  deploymentGeneration: number | null = null,
 ): PointCloudFrameState {
   const [frame, setFrame] = useState<PointCloudFrame | null>(null);
   const [voxels, setVoxels] = useState<OccupancyVoxelFrame | null>(null);
@@ -55,6 +61,14 @@ export function usePointCloudFrame(
     setFrame(null);
   }, []);
   const active = enabled || voxelsEnabled;
+
+  useEffect(() => () => {
+    // Runs when the deployment changes (and at unmount): the socket stays.
+    slot.current = invalidateLatestFrame(slot.current);
+    voxelSlot.current = invalidateLatestFrame(voxelSlot.current);
+    setFrame(null);
+    setVoxels(null);
+  }, [deploymentGeneration]);
 
   useEffect(() => {
     if (!active || cellId === undefined) {

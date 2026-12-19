@@ -1309,6 +1309,15 @@ if(BUILD_TESTING)
       roboplan_toppra::roboplan_toppra
       GTest::gtest_main)
 
+    add_executable(test_roboplan_blend_corner
+      test/test_roboplan_blend_corner.cpp)
+    target_compile_definitions(test_roboplan_blend_corner PRIVATE
+      COAL_DISABLE_HPP_FCL_WARNINGS)
+    target_link_libraries(test_roboplan_blend_corner PRIVATE
+      manyforge_roboplan_native_candidate
+      roboplan_example_models::roboplan_example_models
+      GTest::gtest_main)
+
     add_executable(test_roboplan_planner_backend
       test/test_roboplan_planner_backend.cpp)
     target_include_directories(test_roboplan_planner_backend PRIVATE
@@ -2540,6 +2549,10 @@ if(BUILD_TESTING)
         ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
         TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
     gtest_discover_tests(test_roboplan_candidate_computer
+      PROPERTIES
+        ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
+        TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+    gtest_discover_tests(test_roboplan_blend_corner
       PROPERTIES
         ENVIRONMENT "LD_LIBRARY_PATH=${_LIB_PATHS}"
         TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})

@@ -1106,7 +1106,8 @@ export function ProgramPropertyEditor({
             program,
             // Unknown until the Draft is validated: the editors then show the value unchecked, not invalid.
             ...(selectorFacts === null ? {} : { directReferenceChoices }),
-            frameScope: {
+            // Without facts the frame editors show a stored component frame unchecked.
+            frameScope: selectorFacts === null ? { program } : {
               program,
               frames: frameFacts.filter((row) => !row.ambiguous && (!frameNeedsTarget || row.moving_targets.some(isMovingTarget))).map((row) => row.reference),
               movingFrames,

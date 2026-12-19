@@ -1,6 +1,7 @@
 import {
   frameKey,
   frameLabel,
+  frameUnchecked,
   offeredFrameChoices,
   type FrameOffer,
   type FrameScope,
@@ -12,7 +13,8 @@ import {
  * The one frame selector: the moving robot's own frames first, then other
  * robots' frames labelled "robot · frame", then the cell and Scene objects.
  * A current frame the field may not take (undeclared, outside a key's
- * `allowed_frames`) stays visible and is marked invalid.
+ * `allowed_frames`) stays visible and is marked invalid; a component frame
+ * before the Draft is validated stays visible as not checked yet.
  */
 export function FrameSelector({
   scope,
@@ -31,7 +33,8 @@ export function FrameSelector({
 }) {
   const choices = offeredFrameChoices(scope, offer);
   const current = value === null ? '' : frameKey(value);
-  const unavailable = value !== null && !choices.some((choice) => choice.key === current);
+  const unchecked = value !== null && frameUnchecked(scope, value);
+  const unavailable = value !== null && !unchecked && !choices.some((choice) => choice.key === current);
   const groups = new Map<string, ProgramFrameChoice[]>();
   for (const choice of choices) groups.set(choice.group, [...(groups.get(choice.group) ?? []), choice]);
   const disabledFrames = (scope.unavailableFrames ?? []).filter(({ reference }) => {
@@ -52,6 +55,7 @@ export function FrameSelector({
       }}
     >
       {value === null && <option value="" disabled>Select a frame</option>}
+      {unchecked && <option value={current} disabled>{frameLabel(value!)} · not checked yet</option>}
       {unavailable && !disabledFrames.some(({ reference }) => frameKey({ kind: 'target_frame', frame: reference }) === current)
         && <option value={current} disabled>Not available · {frameLabel(value!)}</option>}
       {[...groups.entries()].map(([group, rows]) => (

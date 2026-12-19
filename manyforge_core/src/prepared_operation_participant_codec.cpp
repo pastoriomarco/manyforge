@@ -397,6 +397,7 @@ template <class Id>
   if (value.blend_cut_s) fields.emplace_back("blend_cut_s", CanonicalValue(*value.blend_cut_s));
   if (value.blend_prefix_tcp_limit_mps)
     fields.emplace_back("blend_prefix_tcp_limit_mps", CanonicalValue(*value.blend_prefix_tcp_limit_mps));
+  if (value.blend_rejoin_s) fields.emplace_back("blend_rejoin_s", CanonicalValue(*value.blend_rejoin_s));
   if (!value.collision_rules.empty()) {
     fields.emplace_back("collision_rules", CollisionRulesValue(value.collision_rules));
   }

@@ -441,6 +441,27 @@ reset_writer(const LaunchInstance &instance, const std::string &plugin,
   return found;
 }
 
+/// One boolean key of a controllers file; absent when it has none.
+[[nodiscard]] std::optional<bool> flag(const std::string_view source,
+                                       const std::string_view key) {
+  std::optional<bool> found;
+  for (const auto &line : lines_of(source)) {
+    if (is_comment(line)) continue;
+    const auto content = trimmed(line);
+    if (!content.starts_with(key) || content.size() <= key.size() ||
+        content[key.size()] != ':') {
+      continue;
+    }
+    if (found.has_value())
+      fail(std::string(key), core::ProblemKind::duplicate);
+    const auto text = trimmed(content.substr(key.size() + 1U));
+    if (text != "true" && text != "false")
+      fail(std::string(key), core::ProblemKind::wrong_type);
+    found = text == "true";
+  }
+  return found;
+}
+
 // The manager entry and controller block of the reset-position writer
 // (the Mock and Isaac lane settings, `reset_position_writer`).
 constexpr std::string_view kWriterManagerEntry =
@@ -480,7 +501,8 @@ controller_lane_rates(const std::string_view controllers_yaml) {
   const auto state = rate(controllers_yaml, "state_publish_rate");
   const auto monitor = rate(controllers_yaml, "action_monitor_rate");
   if (!update || !state || !monitor) return std::nullopt;
-  return ControllerLaneRates{*update, *state, *monitor};
+  return ControllerLaneRates{*update, *state, *monitor,
+                             flag(controllers_yaml, "allow_trajectory_replacement").value_or(true)};
 }
 
 std::vector<std::string>

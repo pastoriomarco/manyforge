@@ -624,7 +624,7 @@ std::optional<double> ParticipantStopStageHelper::OriginalPathCursor(
       !std::isfinite(sample->cursor_s) || !newest.association->Observe(*sample, goal)) {
     return std::nullopt;
   }
-  return original_path_cursor(map, sample->cursor_s - newest.planned_controller_offset_s);
+  return original_path_cursor(map, sample->cursor_s - newest.controller_offset_s());
 }
 
 ParticipantStopStageResultDTO ParticipantStopStageHelper::TranslateStopStage(
@@ -1047,10 +1047,14 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunControlledStage(Run
     return Fail(run, stage_error(ErrorReason::prepared_goal_not_active));
   }
   const auto joints = run.lane.joint_names.size();
+  // The dispatched goal's own association (after an accepted blend the
+  // unsettled predecessor's row is still first).
   std::shared_ptr<ExecutionSampleAssociation> association;
   {
     std::lock_guard lock(mutex_);
-    association = sent_.front().association;
+    const auto own = std::find_if(sent_.begin(), sent_.end(),
+                                  [&](const auto& row) { return row.key == run.goal.key; });
+    association = (own != sent_.end() ? *own : sent_.front()).association;
   }
   if (run.lane.supports_scale) {
     // The factor the controller reports as applied, from the latest
@@ -1100,7 +1104,8 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunControlledStage(Run
   run.trip_measured_positions = trip->measured_positions_rad;
   if (run.lane.supports_scheduled_replacement)
     run.source_offset_s = trip->cursor_s - estimate_stop_source_cursor(
-        run.goal.trajectory, *trip, run.lane, run.goal.planned_controller_offset_s);
+        run.goal.trajectory, *trip, run.lane,
+        run.goal.planned_controller_offset_s + association->reanchor_s());
 
   // Trip evidence per authority.
   SoftOnPathInitialStateDTO initial;
@@ -1965,7 +1970,7 @@ std::optional<ParticipantStopStageResultDTO> ParticipantStopStageHelper::TryCont
   if (run.lane.supports_scheduled_replacement) {
     auto planned = compute_stop_replacement_start(
         {estimate_stop_source_cursor(live.trajectory, sample, run.lane,
-                                     live.planned_controller_offset_s), factor,
+                                     live.controller_offset_s()), factor,
          static_cast<double>(join_started_at - sample.local_receipt_stamp_ns) / 1e9,
          *config_.replacement_start_allowance_s, std::nullopt}, sample, run.lane);
     if (!planned.ok()) {

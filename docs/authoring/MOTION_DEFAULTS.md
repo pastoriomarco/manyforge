@@ -97,11 +97,18 @@ motions** in Program settings under **Execution timing** to a positive
 value (`look_ahead_motions`). A zone is a TCP distance in metres from the
 first move's target, at most half of either move. Inside the zone the robot
 rounds the corner instead of stopping at the target; outside it a linear
-move keeps to its straight line. The rounded corner is timed together with
-the end of the first move and the start of the next, so its speed is set by
-how sharp it is and by each move's own speed limits, not by a stop and a
-restart: the first move's limits, its TCP speed limit included, hold up to
-the middle of the corner, the next move's after it. Collision and contact
+move keeps to its straight line. The corner is a smooth curve that uses at
+most half of each move and never makes the robot move backwards. Two
+moves in a straight line stay a straight line. The speed changes smoothly
+from the first move's speed to the next move's and never exceeds the faster
+of the two; it drops below both only where the curve or the acceleration
+limits require it. Joint acceleration limits and tool speed caps always
+hold, and a jerk limit applies only if the robot defines one. A reversal
+turns around inside the zone instead of reaching the exact point; use zone 0
+to reach it. If a corner cannot be made, the first move stops at its target
+and Runtime and History show the reason. The first move's limits, its TCP
+speed limit included, hold up to the middle of the corner, the next move's
+after it. Collision and contact
 rules switch at the hand-over: the first move's rules hold until the
 controller accepts the joined path, and the next move's rules hold for the
 whole joined path from then on. A contact window such as "from 0.8 of the

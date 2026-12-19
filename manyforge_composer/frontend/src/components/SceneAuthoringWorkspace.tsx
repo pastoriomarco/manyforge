@@ -2435,6 +2435,9 @@ const SceneViewerBridge = memo(function SceneViewerBridge({
       viewerFrameIdentity={viewerFrameIdentity}
       readViewerFrameIdentity={source.getPresentedRuntimeFrame}
       pointCloudCellId={presentationFacts?.logicalScene.snapshot?.cell_id}
+      pointCloudDeploymentGeneration={
+        presentationFacts?.sceneRuntime.state.runtime_identity?.deployment_generation ?? null
+      }
       viewer={viewer}
       frameAxes={frameAxes}
       objectAxesVisibleIds={objectAxesVisibleIds}

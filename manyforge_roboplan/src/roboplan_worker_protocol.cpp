@@ -1096,6 +1096,7 @@ std::string encode_candidate_request(
     write_optional_double(encoder, blend.source_speed_profile.max_tcp_linear_speed_mps);
     write_dynamics(encoder, blend.source_per_resource_dynamics_limits);
     encoder.floating(blend.minimum_cut_s);
+    encoder.floating(blend.active_start_s);
   }
   return std::move(encoder).finish();
 }
@@ -1161,7 +1162,7 @@ RoboPlanCandidateRequestDTO decode_candidate_request(
           read_trajectory(decoder), read_trajectory(decoder), decoder.floating(),
           core::SpeedProfileDTO{decoder.floating(), decoder.floating(),
                                 read_optional_double(decoder)},
-          read_dynamics(decoder), decoder.floating()};
+          read_dynamics(decoder), decoder.floating(), decoder.floating()};
       decoder.require_end();
       return value;
     }
@@ -1213,10 +1214,12 @@ std::string encode_trajectory_result(
   if (blend_split) {
     if (!value.ok() || qualified_target || !std::isfinite(blend_split->cut_s) ||
         blend_split->cut_s <= 0.0 || !std::isfinite(blend_split->switch_s) ||
-        blend_split->switch_s <= blend_split->cut_s)
+        blend_split->switch_s <= blend_split->cut_s || !std::isfinite(blend_split->rejoin_s) ||
+        blend_split->rejoin_s <= blend_split->switch_s)
       fail("invalid blend cut result");
     encoder.floating(blend_split->cut_s);
     encoder.floating(blend_split->switch_s);
+    encoder.floating(blend_split->rejoin_s);
   }
   return std::move(encoder).finish();
 }
@@ -1238,10 +1241,11 @@ core::Result<core::TrajectoryDTO> decode_trajectory_result(
     if (!decoder.at_end()) {
       const double cut = decoder.floating();
       const double switch_s = decoder.floating();
+      const double rejoin_s = decoder.floating();
       if (target || !std::isfinite(cut) || cut <= 0.0 || !std::isfinite(switch_s) ||
-          switch_s <= cut)
+          switch_s <= cut || !std::isfinite(rejoin_s) || rejoin_s <= switch_s)
         fail("invalid blend cut result");
-      split = core::BlendSplitDTO{cut, switch_s};
+      split = core::BlendSplitDTO{cut, switch_s, rejoin_s};
     }
     decoder.require_end();
     if (qualified_target) *qualified_target = std::move(target);

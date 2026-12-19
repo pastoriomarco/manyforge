@@ -87,6 +87,18 @@ struct ExecutionPortParticipantConfig final {
   /// Freshness budget of the published progress cursor: positive on measured
   /// lanes; 0 (non-expiring) is admitted only on commanded lanes.
   Duration progress_freshness_budget_ns{0};
+  /// Stock JTC's blending replacement (`allow_trajectory_replacement`)
+  /// re-anchors a stamped replacement at its install cycle
+  /// (`scheduled_reanchor_s`). On, for a lane whose controller does that:
+  /// the successor's first associated sample measures it once (its
+  /// `ExecutionSampleAssociation`, shared with the Stop record) and every
+  /// later use of its controller cursor maps back onto the sent timeline, so
+  /// a chained blend or a Stop after a blend starts from the real path time.
+  /// Off for a controller whose cursor counts from the stamp.
+  /// `scheduled_reanchor_offset_s` (path seconds, may be negative) is added
+  /// to the measured value, for tuning. Lane setting.
+  bool scheduled_reanchor_correction{false};
+  double scheduled_reanchor_offset_s{0.0};
   // Observation only: failures must never change dispatch or authorization.
   std::function<void(const ControllerGoalId&, const PreparedOperationParticipantDTO&,
                      ExecutionBindingEpoch)> observe_goal_context{};

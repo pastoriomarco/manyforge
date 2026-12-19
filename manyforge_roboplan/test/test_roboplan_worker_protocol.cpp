@@ -530,7 +530,7 @@ TEST(RoboPlanWorkerProtocolTest,
 
 TEST(RoboPlanWorkerProtocolTest, BlendRequestCarriesBothPathsAndKeepsOrdinaryPayload) {
   // v19 added the blend request, v20 the cancel word, v23 the blend split.
-  EXPECT_EQ(kProtocolVersion, 23U);
+  EXPECT_EQ(kProtocolVersion, 24U);
   auto input = candidate_request();
   const auto ordinary = encode_candidate_request(input);
   const TrajectoryDTO active{
@@ -572,7 +572,7 @@ TEST(RoboPlanWorkerProtocolTest, V23BlendSplitOnlyAccompaniesSuccessfulJoinedRes
        {1.0, {0.2, 0.3}, {0.0, 0.0}, {0.0, 0.0}}}};
   const auto success = Result<TrajectoryDTO>::Ok(trajectory);
   const auto ordinary = encode_trajectory_result(success);
-  const auto joined = encode_trajectory_result(success, std::nullopt, BlendSplitDTO{0.75, 0.9});
+  const auto joined = encode_trajectory_result(success, std::nullopt, BlendSplitDTO{0.75, 0.9, 1.0});
   EXPECT_EQ(joined.substr(0U, ordinary.size()), ordinary);
 
   std::optional<BlendSplitDTO> cut;
@@ -795,7 +795,7 @@ TEST(RoboPlanWorkerProtocolTest,
   EXPECT_FALSE(revision);
   std::optional<BlendSplitDTO> cut;
   ASSERT_TRUE(decode_trajectory_result(
-                  encode_trajectory_result(success, std::nullopt, BlendSplitDTO{0.75, 0.9}, 7U),
+                  encode_trajectory_result(success, std::nullopt, BlendSplitDTO{0.75, 0.9, 1.0}, 7U),
                   nullptr, &cut, &revision)
                   .ok());
   EXPECT_EQ(revision, std::optional<std::uint64_t>(7U));

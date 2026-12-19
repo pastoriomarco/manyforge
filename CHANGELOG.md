@@ -241,13 +241,15 @@ formats; such changes are listed explicitly.
   editor now also notes a zone that cannot take effect because another
   robot's move comes first, or because the next move is a Move until signal
   or Probe search.
-- A blend no longer slows nearly to a stop at the corner. The robot now
-  rounds the corner inside the blend zone and times the end of the first
-  move, the corner and the start of the next move together, so the corner
-  speed depends on how sharp the corner is and on each move's own speed
-  limits. A linear move may leave its line only inside the zone. The joined
-  path is sent before the first move starts to slow down. If the corner
-  cannot be built, the first move still stops exactly at its target.
+- A blend corner is now a smooth curve inside the zone that uses at most half
+  of each move. The robot never moves backwards, a straight continuation
+  stays straight, and the speed changes smoothly from the first move's speed
+  to the next move's without exceeding the faster of the two. It slows below
+  both only where the curve or the acceleration limits require. A reversal
+  turns around inside the zone; use zone 0 to reach the exact point. Joint
+  acceleration limits and tool speed caps always hold, and a jerk limit
+  applies only if the robot defines one. If a corner cannot be made, the
+  first move stops at its target and the reason is shown.
 - A cancelled plan no longer restarts the planner process. The planner stops
   within one search or shortcut iteration or IK attempt (RoboPlan patch
   0020), answers the cancel and stays ready, so a Stop's planning after a

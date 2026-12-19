@@ -104,6 +104,8 @@ struct PreparedMotionExecutionDTO final {
   double execution_timeout_s{};
   std::optional<double> blend_cut_s{};
   std::optional<double> blend_prefix_tcp_limit_mps{};
+  /// A joined path's rejoin: where B's own path starts on it.
+  std::optional<double> blend_rejoin_s{};
 };
 
 struct PreparedCapabilityCommandResourceBindingDTO final {
