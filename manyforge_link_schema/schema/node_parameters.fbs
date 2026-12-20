@@ -3,7 +3,7 @@
 //
 // catalog_id: manyforge_builtin
 // content_version: 5.2.0
-// catalog_digest: sha256:aa05f8dd5583466cb32aaea1d4f47e9cf7502024dc7f938a6be9ea44bcc0ee3e
+// catalog_digest: sha256:e60871b4108a77c38f774b6b98b22b87678b90a6fb653459287ad2a935e0b9a9
 //
 // The authored parameters of a Program node, per catalog node kind (OD-470 (y)).
 // Producer: the Manager's L2 encoder, from the stored Program's node
@@ -458,6 +458,8 @@ table MotionMoveToJointTargetDefaults {
   preempted_result:NodeResultChoice = null (nullable);
   /// Catalog default of entries.motion.move_to_joint_target.blend_zone_m.
   blend_zone_m:double = null (nullable);
+  /// Catalog default of entries.motion.move_to_joint_target.blend_recheck_goal.
+  blend_recheck_goal:bool = null (nullable);
 }
 
 /// The catalog defaults of entries.motion.move_to_pose (spread into its
@@ -507,6 +509,8 @@ table MotionMoveToPoseDefaults {
   preempted_result:NodeResultChoice = null (nullable);
   /// Catalog default of entries.motion.move_to_pose.blend_zone_m.
   blend_zone_m:double = null (nullable);
+  /// Catalog default of entries.motion.move_to_pose.blend_recheck_goal.
+  blend_recheck_goal:bool = null (nullable);
 }
 
 /// The catalog defaults of entries.motion.follow_cartesian_path (spread into its
@@ -558,6 +562,8 @@ table MotionFollowCartesianPathDefaults {
   preempted_result:NodeResultChoice = null (nullable);
   /// Catalog default of entries.motion.follow_cartesian_path.blend_zone_m.
   blend_zone_m:double = null (nullable);
+  /// Catalog default of entries.motion.follow_cartesian_path.blend_recheck_goal.
+  blend_recheck_goal:bool = null (nullable);
 }
 
 /// The catalog defaults of entries.motion.move_until_signal (spread into its
@@ -599,6 +605,8 @@ table MotionMoveUntilSignalDefaults {
   priority:ulong = null (nullable);
   /// Catalog default of entries.motion.move_until_signal.blend_zone_m.
   blend_zone_m:double = null (nullable);
+  /// Catalog default of entries.motion.move_until_signal.blend_recheck_goal.
+  blend_recheck_goal:bool = null (nullable);
 }
 
 /// The catalog defaults of entries.motion.probe_search (spread into its
@@ -966,6 +974,8 @@ table MotionMoveToJointTargetParameters {
   preempted_result:NodeResultChoice = null (omittable);
   /// Catalog default: 0.0.
   blend_zone_m:double = null (omittable);
+  /// Catalog default: false.
+  blend_recheck_goal:bool = null (omittable);
   triggers:[MotionTrigger] (omittable, capacity: 8);
 }
 
@@ -1028,6 +1038,8 @@ table MotionMoveToPoseParameters {
   preempted_result:NodeResultChoice = null (omittable);
   /// Catalog default: 0.0.
   blend_zone_m:double = null (omittable);
+  /// Catalog default: false.
+  blend_recheck_goal:bool = null (omittable);
   triggers:[MotionTrigger] (omittable, capacity: 8);
 }
 
@@ -1091,6 +1103,8 @@ table MotionFollowCartesianPathParameters {
   preempted_result:NodeResultChoice = null (omittable);
   /// Catalog default: 0.0.
   blend_zone_m:double = null (omittable);
+  /// Catalog default: false.
+  blend_recheck_goal:bool = null (omittable);
   triggers:[MotionTrigger] (omittable, capacity: 8);
 }
 
@@ -1152,6 +1166,8 @@ table MotionMoveUntilSignalParameters {
   mock_simulation:[MockSignalSimulation] (omittable, capacity: "runtime:io_signals");
   /// Catalog default: 0.0.
   blend_zone_m:double = null (omittable);
+  /// Catalog default: false.
+  blend_recheck_goal:bool = null (omittable);
   triggers:[MotionTrigger] (omittable, capacity: 8);
   stop_pose_key:string (omittable);
 }

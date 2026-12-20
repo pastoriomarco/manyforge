@@ -228,6 +228,7 @@ struct MotionPayloadParts {
   TargetBinding target;
   intent::MotionPayload payload;
   std::optional<double> blend_zone_m;
+  bool blend_recheck_goal{false};  // OD-671
 };
 [[nodiscard]] std::variant<MotionPayloadParts, NodeFailure> MotionPayload(
     const CapturedBinding &binding, const std::string &node_id, const AttemptInputs &inputs,

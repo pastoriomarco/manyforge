@@ -219,11 +219,17 @@ table SubmitMembers {
   /// The motion's triggers, values fixed at its Start (contract §3.3, D30).
   /// The list index is the trigger's index in every fact and record.
   triggers:[TriggerRequest] (omittable, capacity: 8);
+  /// OD-671: the next move's goal is resolved again just before this
+  /// motion blends into it.
+  blend_recheck_goal:bool = null (omittable);
 }
 
 /// The zone of the motion preceding this preparation.
 table PreparationBlend {
   blend_zone_m:double;
+  /// OD-671: the preceding motion asks this motion's goal to be resolved
+  /// again just before the blend is sent.
+  blend_recheck_goal:bool;
 }
 
 /// Speculative work for an addressed robot. Null after means its current
@@ -798,7 +804,8 @@ enum P2BlendReasonCode : ubyte {
   look_ahead_stopped, tree_not_there_yet, not_prepared_in_time, joined_path_in_collision,
   value_changed_too_late, speed_changed_before_commit, joined_path_unavailable, controller_rejected,
   scene_changed_before_send, collision_monitoring_changed_before_send, send_window_missed,
-  controller_state_unconfirmed, motion_changed_before_send, send_refused, preparation_not_started
+  controller_state_unconfirmed, motion_changed_before_send, send_refused, preparation_not_started,
+  goal_moved_before_send
 }
 table P2BlendReason {
   code:P2BlendReasonCode;

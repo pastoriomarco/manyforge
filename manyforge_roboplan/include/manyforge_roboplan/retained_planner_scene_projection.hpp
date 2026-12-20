@@ -146,7 +146,6 @@ public:
   void ReleaseProjection(
       const core::ProjectionLeaseId &projection_lease_id) override;
   [[nodiscard]] core::ProjectionHealthDTO ProjectionHealth() const override;
-  [[nodiscard]] bool HasDifferentActiveScene(const core::SceneRevision &expected) const;
   [[nodiscard]] core::ProjectionCommitResultDTO
   RebuildProjection(const core::NativeProjectionRebuildDTO &request) override;
   [[nodiscard]] core::NativeProjectionBootstrapRebuildResultDTO

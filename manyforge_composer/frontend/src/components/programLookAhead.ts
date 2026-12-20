@@ -55,6 +55,7 @@ const BLEND_REASONS: Record<ProgramBlendReason['code'], string> = {
   motion_changed_before_send: 'The current motion changed before the next motion was sent',
   send_refused: 'The next motion could not be sent',
   preparation_not_started: "The next motion's preparation did not start before this motion ended",
+  goal_moved_before_send: "The next motion's goal moved before it was sent",
 };
 
 /** Whether `code` is a typed blend reason code this client knows. */

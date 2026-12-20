@@ -112,6 +112,7 @@ struct ResolvedMotionPreparation {
   intent::MotionPayload payload;  // move_id is assigned only on the wire
   AttemptInputs inputs;
   std::optional<double> blend_zone_m;
+  bool blend_recheck_goal{false};  // OD-671
 };
 
 struct CommittedMotion {

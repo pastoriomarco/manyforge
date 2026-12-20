@@ -12,7 +12,7 @@
     "manyforge_program_engine/src/cycle_owner.cpp": "sha256:c27aa50014056482d9058d24f89d9027062a6ea27e8ab21c759655a40832716e",
     "manyforge_program_engine/src/engine_surface.cpp": "sha256:104c57ed5dc3f166ad05d58a9bb898d09b8b84c53b25d85319b0d7b7e2fd2975",
     "manyforge_program_engine/src/run.cpp": "sha256:f7b446a156d3b5c1715275c1d327a08a07de5ed13eefc9c3f955c88fa0fb7fa8",
-    "manyforge_program_engine/src/run_owner.cpp": "sha256:2763d8803c1eceff59bf2e50d3de2d994380e3fa250de4df03df99363f610a14",
+    "manyforge_program_engine/src/run_owner.cpp": "sha256:e71ff2cfe84e4832a6151ea1de444ab68c7e30f4153a369ca7275603f31dcfa9",
     "manyforge_program_engine/src/status_stream.cpp": "sha256:95d78b2dd239f1261cb90435dc01056a754e5133b259a9e586b376bd5f59d9b1",
     "manyforge_program_engine/test/cycle_rig_support.hpp": "sha256:5926ded59e714a003019213eaaab5d312ba3b4fbef44a17497217a59bd33624e",
     "manyforge_program_engine/test/engine_test_support.hpp": "sha256:deb527de178907f303eea2559d64f0874e743bece5691490875b8c2f698f8260",

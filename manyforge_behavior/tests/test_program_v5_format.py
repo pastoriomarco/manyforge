@@ -67,11 +67,12 @@ def test_the_catalog_declares_timing_and_dependencies_per_kind() -> None:
     assert catalog.get("motion.probe_search").execution.later_motions_depend == "end_position"
     assert catalog.get("sequence").runner_implementation_ids == {"program_engine": "sequence_v1"}
     move = {parameter.id for parameter in catalog.get("motion.move_to_pose").parameters}
-    assert {"blend_zone_m", "triggers"} <= move
+    assert {"blend_zone_m", "blend_recheck_goal", "triggers"} <= move
     probe = {parameter.id for parameter in catalog.get("motion.probe_search").parameters}
     assert {"triggers", "stop_pose_key"} <= probe and "blend_zone_m" not in probe
+    assert "blend_recheck_goal" not in probe
     until = {parameter.id for parameter in catalog.get("motion.move_until_signal").parameters}
-    assert {"blend_zone_m", "triggers", "stop_pose_key"} <= until
+    assert {"blend_zone_m", "blend_recheck_goal", "triggers", "stop_pose_key"} <= until
 
 
 def test_an_accepted_timing_is_kept_and_the_default_is_omitted() -> None:

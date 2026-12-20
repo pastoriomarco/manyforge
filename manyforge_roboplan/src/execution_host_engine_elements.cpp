@@ -1047,9 +1047,9 @@ bool EngineElements::Pump() {
   }
   for (const auto &preparation : preparations) {
     const auto &target = preparation.scope->target;
+    // OD-670: a Scene change does not discard a preparation.
     const auto reason = host_.ReadPreparationDiscard(
-        preparation.run, preparation.request, target.component_id, target.command_target_id,
-        preparation.scope->scene);
+        preparation.run, preparation.request, target.component_id, target.command_target_id);
     if (!reason) continue;
     {
       std::lock_guard lock(mutex_);
@@ -1453,10 +1453,8 @@ void EngineElements::PrepareTarget(const RoutedRequest &request, Reply reply,
   auto &encoder = AnswerEncoder();
   encoder.Begin();
   auto &builder = encoder.builder();
-  const auto &scene = *members.scene_revision();
   ReadyPreparation preparation{*run, id, std::make_shared<const PreparationScope>(
-      PreparationScope{request.element, {core::SceneId(scene.scene_id()->str()), scene.revision_id(),
-                                        core::ContentDigest(scene.content_hash()->str())}}), false};
+      PreparationScope{request.element}), false};
   const auto plan = [&]() -> std::variant<core::PreparedJoinResult, core::ErrorDTO> {
     if (!MatchesRobotMotion(*members.motion(), *run, request.element))
       return Invalid("target_prepare.motion", core::ProblemKind::mismatch);
@@ -1778,8 +1776,6 @@ link::P2BlendReasonCode BlendSendRefusalReason(const std::optional<core::ErrorRe
       return Code::not_prepared_in_time;
     case Reason::motion_replacement_not_ready:
       return Code::joined_path_unavailable;
-    case Reason::motion_replacement_projection_mismatch:
-      return Code::scene_changed_before_send;
     case Reason::motion_replacement_monitor_context_changed:
     case Reason::motion_replacement_runtime_protection_stale:
     case Reason::motion_replacement_source_hazard_authority:
@@ -1810,6 +1806,8 @@ link::P2BlendReasonCode BlendSendRefusalReason(const std::optional<core::ErrorRe
       return Code::motion_changed_before_send;
     case Reason::confirm_value_changed:
       return Code::value_changed_too_late;
+    case Reason::motion_replacement_goal_moved:
+      return Code::goal_moved_before_send;
     default:
       return Code::send_refused;
   }

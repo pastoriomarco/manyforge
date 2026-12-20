@@ -1599,7 +1599,8 @@ Result<void> ResourceAddressedExecutionKernel::check_blend_eligibility(
 
 Result<PreparedJoinResult> ResourceAddressedExecutionKernel::prepare_motion(
     const OperationIntentDTO& intent, std::uint64_t prepare_request_id,
-    std::optional<OperationNumber> predecessor, const ProgramNodeInstanceId& node_id, std::stop_token stop, const double blend_zone_m) {
+    std::optional<OperationNumber> predecessor, const ProgramNodeInstanceId& node_id, std::stop_token stop, const double blend_zone_m,
+    const bool blend_recheck_goal) {
   std::unique_lock submit(submission_mutex_);
   if (const auto valid = validate_operation_intent(intent); !valid.ok()) return Result<PreparedJoinResult>::Err(valid.error());
   const auto& participant = intent.participants.front();
@@ -1669,7 +1670,7 @@ Result<PreparedJoinResult> ResourceAddressedExecutionKernel::prepare_motion(
   submit.unlock();
   const ScopeExit release([&] { --slot->borrows; });
   auto result = engine->PrepareSpeculativeMotion(prepare_request_id, std::move(request.value()),
-      execution, intent.expected_scene_revision, stop, blend_zone_m);
+      execution, intent.expected_scene_revision, stop, blend_zone_m, blend_recheck_goal);
   auto joined = result.ok() ? engine->JoinedPathStatus(prepare_request_id) : PreparedJoinResult{};
   // The joined path is built and A has not reported yet: no cut has passed,
   // so it is ready. The arm awaits A's first report and checks the cut on

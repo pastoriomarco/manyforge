@@ -607,6 +607,9 @@ class RunOwner final : public RunObserver,
     /// Its L1 row (NONE for another link's).
     link::L1Request request_type{link::L1Request::NONE};
     std::optional<double> blend_zone_m;
+    /// OD-671: the motion asks its successor's goal to be resolved again
+    /// just before the blend is sent.
+    bool blend_recheck_goal{false};
     bool blend_blocked_by_publication{false};
     /// The node asks for a blend but its look-ahead found no motion of the
     /// same robot to blend into (`look_ahead_stopped`): where it stopped
@@ -1269,7 +1272,6 @@ class RunOwner final : public RunObserver,
     const std::string *candidate{nullptr};
     const std::string *predecessor{nullptr};
     std::optional<ResolvedMotionPreparation> motion;
-    std::optional<intent::SceneRevision> scene;
     std::uint64_t inputs_revision{};
     bool awaiting_result{false};
     bool ready{false};

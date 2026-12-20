@@ -1051,8 +1051,7 @@ class FakeHost final : public EngineHost {
     return core::PreparedJoinResult{status, {}};
   }
   std::optional<link::PreparationDiscardReason> ReadPreparationDiscard(
-      std::uint64_t, std::uint64_t, std::string_view, std::string_view,
-      const core::SceneRevision &) noexcept override {
+      std::uint64_t, std::uint64_t, std::string_view, std::string_view) noexcept override {
     return preparation_invalidation;
   }
 
@@ -2097,9 +2096,9 @@ TEST_F(Bench, PrepareUsesTheAddressedPredecessorAndPublishesOneLaterInvalidation
     std::uint64_t id;
     link::PreparationDiscardReason reason;
   } cases[]{
-      {11U, link::PreparationDiscardReason::scene_changed},
-      {13U, link::PreparationDiscardReason::stopped},
-      {14U, link::PreparationDiscardReason::executing_motion_failed},
+      // OD-670: a Scene change discards no preparation (no such host cause).
+      {11U, link::PreparationDiscardReason::stopped},
+      {13U, link::PreparationDiscardReason::executing_motion_failed},
   };
   for (const auto &[id, reason] : cases) {
     if (id != 11U) {
@@ -2157,7 +2156,7 @@ TEST_F(Bench, ExplicitDiscardTakesOnlyTheNamedPreparation) {
   const auto discard = Expect(12U, Frame::kResult);
   EXPECT_EQ(discard.result_arm(), link::L1Result::target_discard_preparation);
   EXPECT_EQ(host.discarded_preparation.load(), 11U);
-  host.preparation_invalidation = link::PreparationDiscardReason::scene_changed;
+  host.preparation_invalidation = link::PreparationDiscardReason::executing_motion_failed;
   EXPECT_FALSE(elements_.Pump());
 }
 
@@ -2439,11 +2438,11 @@ TEST_F(Bench, APreSendScaleChangeReportsMissBeforeBNotStarted) {
 // `not_prepared_in_time`.
 TEST_F(Bench, ASendRefusalReportsItsTypedClass) {
   CheckExactStopAfterMiss(core::BlendDisposition::kMissed,
-                          core::ErrorReason::motion_replacement_projection_mismatch);
-  EXPECT_GE(log.At("blend reason scene_changed_before_send"), 0);
+                          core::ErrorReason::motion_replacement_monitor_context_changed);
+  EXPECT_GE(log.At("blend reason collision_monitoring_changed_before_send"), 0);
   EXPECT_EQ(log.At("blend reason not_prepared_in_time"), -1);
   // The original refusal travels beside its class.
-  EXPECT_GE(log.At("blend error reason motion_replacement_projection_mismatch"), 0);
+  EXPECT_GE(log.At("blend error reason motion_replacement_monitor_context_changed"), 0);
 }
 
 TEST_F(Bench, AnUntypedSendFenceIsASendRefusalNotATimingMiss) {
@@ -2470,7 +2469,8 @@ TEST(BlendSendRefusal, EachSendCheckMapsToItsClass) {
       {std::nullopt, Code::send_refused},
       {Reason::motion_replacement_preparation_budget_expired, Code::not_prepared_in_time},
       {Reason::motion_replacement_not_ready, Code::joined_path_unavailable},
-      {Reason::motion_replacement_projection_mismatch, Code::scene_changed_before_send},
+      // OD-670: a Scene change no longer refuses a blend at send.
+      {Reason::motion_replacement_projection_mismatch, Code::send_refused},
       {Reason::motion_replacement_monitor_context_changed, Code::collision_monitoring_changed_before_send},
       {Reason::motion_replacement_runtime_protection_stale, Code::collision_monitoring_changed_before_send},
       {Reason::motion_replacement_source_hazard_authority, Code::collision_monitoring_changed_before_send},
@@ -2484,6 +2484,7 @@ TEST(BlendSendRefusal, EachSendCheckMapsToItsClass) {
       {Reason::motion_replacement_source_changed, Code::motion_changed_before_send},
       {Reason::goal_reservation_fenced, Code::motion_changed_before_send},
       {Reason::confirm_value_changed, Code::value_changed_too_late},
+      {Reason::motion_replacement_goal_moved, Code::goal_moved_before_send},
       {Reason::motion_replacement_send_threw, Code::send_refused},
   };
   for (const auto &[refusal, code] : cases)
@@ -2494,8 +2495,8 @@ TEST(BlendSendRefusal, EachSendCheckMapsToItsClass) {
 TEST_F(Bench, ControllerRejectionKeepsAOnTargetAndDoesNotReportALatePlan) {
   CheckExactStopAfterMiss(core::BlendDisposition::kRejected);
   EXPECT_GE(log.At("blend reason controller_rejected"), 0);
-  // A later scene change still invalidates B's standalone preparation.
-  host.preparation_invalidation = link::PreparationDiscardReason::scene_changed;
+  // A later invalidation still discards B's standalone preparation.
+  host.preparation_invalidation = link::PreparationDiscardReason::executing_motion_failed;
   ASSERT_TRUE(WaitFor([&] { return elements_.Pump(); }));
   const std::lock_guard lock(facts.mutex);
   ASSERT_EQ(facts.discarded_preparations.size(), 1U);

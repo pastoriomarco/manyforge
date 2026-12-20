@@ -3672,6 +3672,7 @@ class MotionAction final : public ActionBase {
     auto &parts = std::get<MotionPayloadParts>(built);
     target_ = std::move(parts.target);
     blend_zone_m_ = parts.blend_zone_m;
+    blend_recheck_goal_ = parts.blend_recheck_goal;
     return std::move(parts.payload);
   }
 
@@ -3689,8 +3690,10 @@ class MotionAction final : public ActionBase {
     link::SubmitMembersIn members;
     members.submit = &submit;
     const bool blend_requested = blend_zone_m_.value_or(0.0) > 0.0;
-    if (blend_requested && context.AllowMotionBlend())
+    if (blend_requested && context.AllowMotionBlend()) {
       members.blend_zone_m = blend_zone_m_;
+      if (blend_recheck_goal_) members.blend_recheck_goal = true;  // OD-671
+    }
     members.preparation_id = context.ConsumeMotionPreparation(
         *target_, payload_, retries_used_ == 0U && !IsInterruptMotion(kind()));
     // S5.3 (D30, contract §3.3): the triggers, values fixed at this Start,
@@ -4888,6 +4891,7 @@ class MotionAction final : public ActionBase {
   std::optional<TargetBinding> target_;
   intent::MotionPayload payload_;
   std::optional<double> blend_zone_m_;
+  bool blend_recheck_goal_{false};
   std::optional<NodeFailure> committed_outcome_reset_failure_;
   std::uint64_t retries_used_{0U};
   bool backoff_{false};
@@ -7564,9 +7568,12 @@ template <class P>
     payload.runtime_object_bindings.push_back({std::string(key), value->second.as_string()});
   }
   std::optional<double> blend_zone_m;
+  bool blend_recheck_goal = false;
   if constexpr (requires { p.blend_zone_m; })
     blend_zone_m = p.blend_zone_m;
-  return MotionPayloadParts{target, std::move(payload), blend_zone_m};
+  if constexpr (requires { p.blend_recheck_goal; })
+    blend_recheck_goal = p.blend_recheck_goal.value_or(false);
+  return MotionPayloadParts{target, std::move(payload), blend_zone_m, blend_recheck_goal};
 }
 
 }  // namespace
@@ -8401,7 +8408,8 @@ std::optional<ResolvedMotionPreparation> NodeActionFactory::ResolveMotionPrepara
   auto *parts = std::get_if<MotionPayloadParts>(&motion);
   if (parts == nullptr)
     return std::nullopt;
-  return ResolvedMotionPreparation{std::move(parts->target), std::move(parts->payload), std::move(*resolved), parts->blend_zone_m};
+  return ResolvedMotionPreparation{std::move(parts->target), std::move(parts->payload), std::move(*resolved),
+                                   parts->blend_zone_m, parts->blend_recheck_goal};
 }
 
 intent::OperationIntent NodeActionFactory::MotionArmIntent(

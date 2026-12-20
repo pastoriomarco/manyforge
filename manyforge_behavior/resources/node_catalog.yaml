@@ -2,7 +2,7 @@
 api_version: manyforge.node_catalog.v4
 content_version: 5.2.0
 catalog_id: manyforge_builtin
-catalog_digest: sha256:aa05f8dd5583466cb32aaea1d4f47e9cf7502024dc7f938a6be9ea44bcc0ee3e
+catalog_digest: sha256:e60871b4108a77c38f774b6b98b22b87678b90a6fb653459287ad2a935e0b9a9
 schema_types:
   tcp_selector:
     type: object
@@ -1820,6 +1820,16 @@ entries:
       type: float
       constraints:
         min_inclusive: 0.0
+  - id: blend_recheck_goal
+    required: false
+    description: Re-check the next move's goal just before this move blends into it.
+      Every frame the next move's goal uses (target, offset, goal frame) is resolved
+      again against the latest Scene and robot states; if any moved, the blend is
+      not made and the next move is planned again from this move's exact end. Absent
+      or false uses the goal taken when the next move was prepared.
+    default: false
+    schema:
+      type: bool
   - id: triggers
     required: false
     description: Output triggers of this move, at most 8, in order. Each sets one
@@ -2141,6 +2151,16 @@ entries:
       type: float
       constraints:
         min_inclusive: 0.0
+  - id: blend_recheck_goal
+    required: false
+    description: Re-check the next move's goal just before this move blends into it.
+      Every frame the next move's goal uses (target, offset, goal frame) is resolved
+      again against the latest Scene and robot states; if any moved, the blend is
+      not made and the next move is planned again from this move's exact end. Absent
+      or false uses the goal taken when the next move was prepared.
+    default: false
+    schema:
+      type: bool
   - id: triggers
     required: false
     description: Output triggers of this move, at most 8, in order. Each sets one
@@ -2467,6 +2487,16 @@ entries:
       type: float
       constraints:
         min_inclusive: 0.0
+  - id: blend_recheck_goal
+    required: false
+    description: Re-check the next move's goal just before this move blends into it.
+      Every frame the next move's goal uses (target, offset, goal frame) is resolved
+      again against the latest Scene and robot states; if any moved, the blend is
+      not made and the next move is planned again from this move's exact end. Absent
+      or false uses the goal taken when the next move was prepared.
+    default: false
+    schema:
+      type: bool
   - id: triggers
     required: false
     description: Output triggers of this move, at most 8, in order. Each sets one
@@ -2803,6 +2833,16 @@ entries:
       type: float
       constraints:
         min_inclusive: 0.0
+  - id: blend_recheck_goal
+    required: false
+    description: Re-check the next move's goal just before this move blends into it.
+      Every frame the next move's goal uses (target, offset, goal frame) is resolved
+      again against the latest Scene and robot states; if any moved, the blend is
+      not made and the next move is planned again from this move's exact end. Absent
+      or false uses the goal taken when the next move was prepared.
+    default: false
+    schema:
+      type: bool
   - id: triggers
     required: false
     description: Output triggers of this move, at most 8, in order. Each sets one

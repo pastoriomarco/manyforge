@@ -3122,6 +3122,7 @@ reasons:
 - occupancy_map_load_refused
 - occupancy_map_update_kept_previous
 - confirm_value_changed
+- motion_replacement_goal_moved
 codes:
   data_exchange_adapter_error:
     arm: data_exchange
@@ -7955,6 +7956,7 @@ codes:
     - replacement_goal_not_current
     - goal_reservation_fenced
     - confirm_value_changed
+    - motion_replacement_goal_moved
     - replacement_keys_not_current
     - cancel_key_not_current
     - goal_already_ended

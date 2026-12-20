@@ -1048,8 +1048,8 @@ private:
     std::optional<core::ErrorDTO> DiscardTargetPreparation(
         std::uint64_t run, std::uint64_t id, std::string_view component, std::string_view target) noexcept override;
     std::optional<link::PreparationDiscardReason> ReadPreparationDiscard(
-        std::uint64_t run, std::uint64_t id, std::string_view component, std::string_view target,
-        const core::SceneRevision &scene) noexcept override;
+        std::uint64_t run, std::uint64_t id, std::string_view component,
+        std::string_view target) noexcept override;
     ReplyOutcome SubmitTarget(std::uint64_t run, const link::SubmitCommand &submit, std::optional<std::uint64_t> id,
                               engine_elements::Lane lane, flatbuffers::FlatBufferBuilder &builder,
                               std::stop_token stop) noexcept override;

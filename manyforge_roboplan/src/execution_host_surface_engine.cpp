@@ -444,7 +444,8 @@ std::variant<core::PreparedJoinResult, core::ErrorDTO> ExecutionCommandSurface::
     const auto prepared = surface_.StableKernel().prepare_motion(
         intent, id, predecessor ? std::optional{core::OperationNumber(*predecessor)} : std::nullopt,
         core::ProgramNodeInstanceId(members.node_instance_id()->str()), stop,
-        members.blend() ? members.blend()->blend_zone_m() : 0.0);
+        members.blend() ? members.blend()->blend_zone_m() : 0.0,
+        members.blend() && members.blend()->blend_recheck_goal());
     if (!prepared.ok()) return prepared.error();
     return prepared.value();
   } catch (const std::exception &error) {
@@ -461,17 +462,9 @@ std::optional<core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::DiscardTa
 
 std::optional<link::PreparationDiscardReason> ExecutionCommandSurface::EngineHostPort::ReadPreparationDiscard(
     const std::uint64_t run, const std::uint64_t id, const std::string_view component,
-    const std::string_view target, const core::SceneRevision &scene) noexcept {
-  std::shared_ptr<RetainedPlannerSceneProjection> projection;
-  {
-    auto &access = surface_.composition_access_;
-    std::shared_lock lock(access.mutex, std::try_to_lock);
-    if (lock.owns_lock() && access.current) projection = access.current->planner_scene_projection;
-  }
-  if (projection && projection->HasDifferentActiveScene(scene)) {
-    static_cast<void>(DiscardTargetPreparation(run, id, component, target));
-    return link::PreparationDiscardReason::scene_changed;
-  }
+    const std::string_view target) noexcept {
+  // OD-670: a Scene change does not discard a preparation; the runtime
+  // collision check follows the latest Scene.
   const auto invalidation = surface_.StableKernel().preparation_invalidation(component, target, id);
   if (!invalidation) return std::nullopt;
   static_cast<void>(DiscardTargetPreparation(run, id, component, target));

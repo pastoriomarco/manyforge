@@ -624,7 +624,8 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// Called on the robot planning line. No admission, backend action or result row.
   [[nodiscard]] Result<PreparedJoinResult> prepare_motion(const OperationIntentDTO& intent,
       std::uint64_t prepare_request_id, std::optional<OperationNumber> predecessor,
-      const ProgramNodeInstanceId& node_id, std::stop_token stop = {}, double blend_zone_m = 0.0);
+      const ProgramNodeInstanceId& node_id, std::stop_token stop = {}, double blend_zone_m = 0.0,
+      bool blend_recheck_goal = false);
   /// Check the candidate Apply product before publication, without a live Run.
   [[nodiscard]] static Result<void> check_blend_eligibility(
       const ProgramExecutionTableDTO& table,

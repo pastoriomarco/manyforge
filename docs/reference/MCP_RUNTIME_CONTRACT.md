@@ -3,7 +3,7 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py mcp
-  Last regenerated: 2026-12-19 16:13:26 UTC
+  Last regenerated: 2026-12-20 19:12:55 UTC
   Generator source: scripts/regen-public-contracts.py:gen_mcp_api
 -->
 
@@ -3058,6 +3058,20 @@ Schema definitions (`#/$defs/<name>` or `#/definitions/<name>` in the schemas be
               }
             ],
             "title": "Stop Event Id"
+          },
+          "trace_cursor": {
+            "anyOf": [
+              {
+                "maxLength": 85,
+                "minLength": 1,
+                "pattern": "^(g(\\.[0-9]{1,20})?|s((\\.[0-9]{1,20}){3})?|e((\\.[0-9]{1,20}){4})?)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Cursor"
           }
         },
         "required": [],
@@ -3604,6 +3618,20 @@ Schema definitions (`#/$defs/<name>` or `#/definitions/<name>` in the schemas be
               }
             ],
             "title": "Stop Event Id"
+          },
+          "trace_cursor": {
+            "anyOf": [
+              {
+                "maxLength": 85,
+                "minLength": 1,
+                "pattern": "^(g(\\.[0-9]{1,20})?|s((\\.[0-9]{1,20}){3})?|e((\\.[0-9]{1,20}){4})?)$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Trace Cursor"
           }
         },
         "required": [],
@@ -32541,6 +32569,7 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
               "node_timing_unsupported",
               "operator_choice_failed",
               "program_capture_resolution_failed",
+              "program_engine_internal_error",
               "program_node_availability_stale",
               "program_node_failed",
               "program_node_preview_input_invalid",
@@ -33795,6 +33824,7 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
                   "node_timing_unsupported",
                   "operator_choice_failed",
                   "program_capture_resolution_failed",
+                  "program_engine_internal_error",
                   "program_node_availability_stale",
                   "program_node_failed",
                   "program_node_preview_input_invalid",
@@ -35330,6 +35360,7 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
               "node_timing_unsupported",
               "operator_choice_failed",
               "program_capture_resolution_failed",
+              "program_engine_internal_error",
               "program_node_availability_stale",
               "program_node_failed",
               "program_node_preview_input_invalid",
@@ -36579,6 +36610,7 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
                   "node_timing_unsupported",
                   "operator_choice_failed",
                   "program_capture_resolution_failed",
+                  "program_engine_internal_error",
                   "program_node_availability_stale",
                   "program_node_failed",
                   "program_node_preview_input_invalid",
@@ -40088,7 +40120,8 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
     "occupancy_owner_wait_failed",
     "occupancy_map_load_refused",
     "occupancy_map_update_kept_previous",
-    "confirm_value_changed"
+    "confirm_value_changed",
+    "motion_replacement_goal_moved"
   ],
   "type": "string"
 }
@@ -52979,6 +53012,9 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
         }
       ]
     },
+    "blend_joined_into": {
+      "type": "string"
+    },
     "caused_by": {
       "anyOf": [
         {
@@ -57340,6 +57376,9 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
     "blend_radius_m": {
       "type": "number"
     },
+    "blend_recheck_goal": {
+      "type": "boolean"
+    },
     "blend_zone_m": {
       "type": "number"
     },
@@ -57466,6 +57505,9 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
     "base_frame": {
       "$ref": "#/definitions/manyforge_link_FrameReference"
     },
+    "blend_recheck_goal": {
+      "type": "boolean"
+    },
     "blend_zone_m": {
       "type": "number"
     },
@@ -57567,6 +57609,9 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
     },
     "base_frame": {
       "$ref": "#/definitions/manyforge_link_FrameReference"
+    },
+    "blend_recheck_goal": {
+      "type": "boolean"
     },
     "blend_zone_m": {
       "type": "number"
@@ -57701,6 +57746,12 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
     },
     "base_frame": {
       "$ref": "#/definitions/manyforge_link_FrameReference"
+    },
+    "blend_recheck_goal": {
+      "type": "boolean"
+    },
+    "blend_zone_m": {
+      "type": "number"
     },
     "cache_mode": {
       "$ref": "#/definitions/manyforge_link_MotionCacheMode"
@@ -63181,7 +63232,9 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
     "send_window_missed",
     "controller_state_unconfirmed",
     "motion_changed_before_send",
-    "send_refused"
+    "send_refused",
+    "preparation_not_started",
+    "goal_moved_before_send"
   ],
   "type": "string"
 }
@@ -65996,6 +66049,9 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
           "type": "null"
         }
       ]
+    },
+    "blend_joined_into": {
+      "type": "string"
     },
     "caused_by": {
       "anyOf": [
@@ -72883,6 +72939,9 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
     "command_kind": {
       "$ref": "#/definitions/manyforge_link_StopContainmentCommandKind"
     },
+    "entry": {
+      "type": "boolean"
+    },
     "stage_id": {
       "type": "string"
     },
@@ -72893,7 +72952,8 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
   "required": [
     "command_kind",
     "stage_id",
-    "stage_kind"
+    "stage_kind",
+    "entry"
   ],
   "type": "object"
 }

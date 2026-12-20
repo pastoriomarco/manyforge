@@ -3367,7 +3367,8 @@ def test_program_run_status_v10_carries_look_ahead_and_motion_marks() -> None:
     assert HeadlessService._validate_program_run_snapshot(ready) == ready
     # OD-652: the send-time refusal classes, and a last result joined or not.
     for code in ("joined_path_unavailable", "controller_rejected", "scene_changed_before_send",
-                 "send_window_missed", "send_refused", "preparation_not_started"):
+                 "send_window_missed", "send_refused", "preparation_not_started",
+                 "goal_moved_before_send"):
         reason = {"code": code, "node_instance_id": None}
         missed = {"joined": False, "reason": reason, "prepared": True, "misses": 2,
                   "error_reason": None, "error": None}

@@ -175,6 +175,7 @@ def test_catalog_exposes_structured_v3_semantics() -> None:
         "automatic_retries",
         "automatic_retry_delay_s",
         "base_frame",
+        "blend_recheck_goal",
         "blend_zone_m",
         "cache_mode",
         "collision_rules",

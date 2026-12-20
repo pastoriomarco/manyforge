@@ -851,12 +851,6 @@ RetainedPlannerSceneProjection::ProjectionHealth() const {
   return health_;
 }
 
-bool RetainedPlannerSceneProjection::HasDifferentActiveScene(const core::SceneRevision &expected) const {
-  std::lock_guard lock(mutex_);
-  return health_.active_projection_revision &&
-         health_.active_projection_revision->scene_revision != expected;
-}
-
 core::ProjectionCommitResultDTO
 RetainedPlannerSceneProjection::RebuildProjection(
     const core::NativeProjectionRebuildDTO &request) {

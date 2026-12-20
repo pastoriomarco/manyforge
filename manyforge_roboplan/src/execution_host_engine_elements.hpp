@@ -348,8 +348,7 @@ class EngineHost {
   /// Memory-only read of the owner's invalidation evidence, also after
   /// invalidation and until this preparation is released.
   virtual std::optional<link::PreparationDiscardReason> ReadPreparationDiscard(
-      std::uint64_t, std::uint64_t, std::string_view, std::string_view,
-      const core::SceneRevision &) noexcept {
+      std::uint64_t, std::uint64_t, std::string_view, std::string_view) noexcept {
     return std::nullopt;
   }
   /// An arm admits B but publishes no B operation progress until A's
@@ -727,7 +726,6 @@ class EngineElements final {
   std::mutex mutex_;
   struct PreparationScope {
     engine_routing::ElementKey target;
-    core::SceneRevision scene;
   };
   struct ReadyPreparation {
     std::uint64_t run{};

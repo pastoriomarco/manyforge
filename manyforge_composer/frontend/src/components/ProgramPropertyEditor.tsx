@@ -1122,6 +1122,8 @@ export function ProgramPropertyEditor({
             ? 'Wait for command duration'
             : parameter.id === 'blend_zone_m'
             ? 'Blend zone (m)'
+            : parameter.id === 'blend_recheck_goal'
+            ? 'Re-check next goal before blending'
             : parameter.id === 'triggers'
             ? 'Motion triggers'
             : parameter.id;
@@ -1227,6 +1229,11 @@ export function ProgramPropertyEditor({
               {parameter.id === 'blend_zone_m' && blendZoneNotes(roots, selectedId).map((note) => (
                 <p key={note} className="inline-message severity-warning" role="note">{note}</p>
               ))}
+              {parameter.id === 'blend_recheck_goal' && (
+                <p className="program-form-hint">
+                  On: just before this move blends into the next, every frame the next move&apos;s goal uses (target, offset, goal frame) is resolved again against the latest Scene and robot states; if any moved, the blend is not made and the next move is planned again from this move&apos;s exact end. Off: the goal taken when the next move was prepared is used.
+                </p>
+              )}
               {parameter.id === 'triggers' && (
                 <p className="program-form-hint">
                   Each trigger sets a boolean output at a distance or time along the move. A start-side alternative applies when the move is not blended into. An end-side alternative applies when the move blends out. If a blend cuts off the selected point, the trigger fires when the blend is committed.

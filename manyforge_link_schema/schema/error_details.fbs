@@ -3136,7 +3136,8 @@ enum ErrorReason : ushort {
   occupancy_owner_wait_failed (error_codes: "component_owner_failed"),
   occupancy_map_load_refused (error_codes: "occupancy_map_planner_encoding_failed"),
   occupancy_map_update_kept_previous (error_codes: "occupancy_map_planner_encoding_failed"),
-  confirm_value_changed (error_codes: "execution_rejected")
+  confirm_value_changed (error_codes: "execution_rejected"),
+  motion_replacement_goal_moved (error_codes: "execution_rejected")
 }
 
 /// error_details.arms.apply.outcome.

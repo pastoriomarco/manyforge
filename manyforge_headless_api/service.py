@@ -474,6 +474,7 @@ _BLEND_REASON_CODES = frozenset(
         "motion_changed_before_send",
         "send_refused",
         "preparation_not_started",
+        "goal_moved_before_send",
     }
 )
 

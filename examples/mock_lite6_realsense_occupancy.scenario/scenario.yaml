@@ -6,12 +6,12 @@
   },
   "description": "Real Lite6 with a RealSense D435 on UFACTORY's camera bracket at the wrist, building the occupancy map (shown in the 3D view and used for collision checks) while the arm sweeps the camera slowly over the table in front of it. Needs a site settings file (MANYFORGE_SITE_SETTINGS) that maps lite6_main to the robot's address (see Real robot setup) and the D435's real serial number in wrist_camera's camera.serial (the placeholder 000000000000 must be replaced). The gripper hangs on the bracket's flange with no output on Real (display only). Hand-eye calibration is not required for this test (require_accepted_handeye is off): the camera pose is the bracket's designed seat.",
   "members": {
-    "deployment.yaml": "sha256:5754b289fac897a9748f242f1e741371e74c9fbe1a9ac74be9b2651640666834",
+    "deployment.yaml": "sha256:a1858d056563fdaa4c02463a68f3855e94ada95badf527a62081f5b7b7111940",
     "program.yaml": "sha256:fd5367106084697376d999d82fb8ee77a5e34e1bd8b0467564be11109fbee810"
   },
   "name": "mock_lite6_realsense_occupancy",
   "saved_status": {
-    "checked_content_digest": "sha256:93f9feea7a84f178f66ac489ec07ef94968ce25d34a1e765cb1d834fffad2161",
+    "checked_content_digest": "sha256:be52ce9d0f881a742c6cff3e7ffbaa952b3e4e3efecaf9cd2b25edcd365844af",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.2"
   },

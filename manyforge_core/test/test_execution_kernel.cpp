@@ -15469,7 +15469,9 @@ class KernelReplacementCommitExecution : public ReplacementObservationExecution 
 
 enum class JoinedEnding {
   Accepted, Rejected, StopBeforeAnswer, TimeoutBeforeAnswer,
-  SceneWhileArmed, SceneWhenPrepared, PublicationAfterRecheck, SceneAfterSend
+  SceneWhileArmed, SceneWhenPrepared, PublicationAfterRecheck, SceneAfterSend,
+  SceneBeforeRebind, SceneBeforeSend, SceneBeforeJoin,
+  GoalMovedRechecked, SceneRechecked, GoalMovedUnchecked
 };
 class JoinedExecutionTest : public ExecutionKernelTest,
                             public ::testing::WithParamInterface<JoinedEnding> {};
@@ -15477,13 +15479,17 @@ INSTANTIATE_TEST_SUITE_P(Blend, JoinedExecutionTest,
                          ::testing::Values(JoinedEnding::Accepted, JoinedEnding::Rejected,
                                            JoinedEnding::StopBeforeAnswer, JoinedEnding::TimeoutBeforeAnswer,
                                            JoinedEnding::SceneWhileArmed, JoinedEnding::SceneWhenPrepared,
-                                           JoinedEnding::PublicationAfterRecheck, JoinedEnding::SceneAfterSend));
+                                           JoinedEnding::PublicationAfterRecheck, JoinedEnding::SceneAfterSend,
+                                           JoinedEnding::SceneBeforeRebind, JoinedEnding::SceneBeforeSend,
+                                           JoinedEnding::SceneBeforeJoin, JoinedEnding::GoalMovedRechecked,
+                                           JoinedEnding::SceneRechecked, JoinedEnding::GoalMovedUnchecked));
 
 TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeoverProofOrReplan) {
   class ScheduledExecution final : public KernelReplacementCommitExecution {
    public:
     std::function<void(const ReplacementSendRecheck&)> sample_then_publish;
     std::shared_ptr<ExecutionDispatchToken> sent;
+    std::optional<ProjectionRevisionDTO> sent_projection;
     mutable std::once_flag first_observation;
     mutable std::promise<void> waiting;
     bool SupportsScheduledReplacement() const noexcept override { return true; }
@@ -15495,9 +15501,11 @@ TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeover
       const auto& motion = std::get<PreparedMotionExecutionDTO>(product.payload);
       EXPECT_EQ(motion.blend_cut_s, 0.5);
       EXPECT_EQ(motion.blend_prefix_tcp_limit_mps, 1.0);
-      EXPECT_EQ(std::get<ResolvedJointGoalDTO>(motion.plan_request.motion).positions_rad,
-                std::vector<double>({2.0, 2.0}));
+      if (const auto* joints = std::get_if<ResolvedJointGoalDTO>(&motion.plan_request.motion)) {
+        EXPECT_EQ(joints->positions_rad, std::vector<double>({2.0, 2.0}));
+      }
       EXPECT_EQ(cut, 0.5);
+      sent_projection = motion.plan_request.projection_binding.projection_revision;
       if (sample_then_publish) {
         sample_then_publish(recheck);
       } else {
@@ -15539,6 +15547,21 @@ TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeover
   const bool staged = GetParam() == JoinedEnding::SceneWhenPrepared;
   const bool sampled = GetParam() == JoinedEnding::PublicationAfterRecheck;
   const bool sent = GetParam() == JoinedEnding::SceneAfterSend;
+  // OD-670: a Scene change the owner does not act on, before B's join, before
+  // B is rebound or after it is prepared, does not refuse the blend.
+  const bool rebound_new = GetParam() == JoinedEnding::SceneBeforeRebind;
+  const bool sent_old = GetParam() == JoinedEnding::SceneBeforeSend;
+  const bool joined_new = GetParam() == JoinedEnding::SceneBeforeJoin;
+  // OD-671: B's goal is in a frame. A's blend_recheck_goal resolves it again
+  // at the send: a moved frame refuses the blend; an unrelated Scene change
+  // does not. Without the flag a moved frame does not refuse (OD-670).
+  const bool moved_checked = GetParam() == JoinedEnding::GoalMovedRechecked;
+  const bool scene_checked = GetParam() == JoinedEnding::SceneRechecked;
+  const bool moved_unchecked = GetParam() == JoinedEnding::GoalMovedUnchecked;
+  const bool framed = moved_checked || scene_checked || moved_unchecked;
+  const bool recheck = moved_checked || scene_checked;
+  const bool scene_kept = rebound_new || sent_old || joined_new || scene_checked || moved_unchecked;
+  const bool prepared_then_changed = sent_old || scene_checked || moved_unchecked;
   const CollisionWorldRevision new_world{2U, test_digest("blend-new-world")};
   auto storage = std::make_unique<ExecutionKernel>(
       planner_owner, test_execution_kernel_ports(context_owner), backend, clock_owner,
@@ -15570,9 +15593,29 @@ TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeover
   auto successor = make_test_request("blend_successor");
   successor.action_span = make_test_action_span();
   successor.target_mode = MotionTargetModeDTO::kRelative;
+  Pose3DTO frame;
+  frame.position_m = {0.25, -0.15, 0.2};
+  frame.orientation = {0.0, 0.0, 0.0, 1.0};
+  if (framed) {
+    successor.target_mode = MotionTargetModeDTO::kAbsolute;
+    successor.goal_frame_reference =
+        ReferenceDTO(ProgramFrameReferenceDTO{ControllableComponentId("component:test"), FrameRoleId("fixture")});
+    PoseGoalDTO goal;
+    goal.goal.position_m = {0.0, 0.0, 0.1};
+    goal.goal.orientation = {0.0, 0.0, 0.0, 1.0};
+    successor.motion = goal;
+    context.next_reference_pose = Result<Pose3DTO>::Ok(frame);
+    context.next_fk.position_m = {0.25, -0.15, 0.3};  // the joined path reaches the framed goal
+    context.next_fk.orientation = frame.orientation;
+  }
   auto next = prepared_motion_request(successor);
   next.execution_request.binding.controller_goal_id = ControllerGoalId{OperationNumber(955U), 1U, 1U};
-  std::get<ResolvedJointGoalDTO>(next.execution_request.motion).positions_rad = {1.0, 1.0};
+  if (!framed) std::get<ResolvedJointGoalDTO>(next.execution_request.motion).positions_rad = {1.0, 1.0};
+  const auto move_frame = [&] {
+    auto moved = frame;
+    moved.position_m.x_m += 0.01;  // well beyond 1e-4 m
+    context.next_reference_pose = Result<Pose3DTO>::Ok(moved);
+  };
   const auto& binding = next.execution_request.binding;
   context.addressed_publication_value = testing::make_test_observed_state_publication(
       binding, testing::make_test_controlled_state(binding, {0.0, 0.0}), clock.now());
@@ -15600,30 +15643,6 @@ TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeover
     context.next_validation.moving_replacement =
         MovingReplacementValidationEvidenceDTO{metrics(0.5), metrics(end - 0.5)};
   };
-  ASSERT_TRUE(robot.PrepareSpeculativeMotion(
-      81U, next.execution_request, first.value(), std::nullopt, {}, 0.1).ok());
-  ASSERT_TRUE(robot.JoinedPathStatus(81U).status == PreparedJoin::kReady);
-  planner.on_plan = [](int) { ADD_FAILURE() << "blend dispatch replanned"; };
-  // A moved since speculation. A's same endpoint must resolve both requests,
-  // and a different authored delta must not reuse the prepared curve.
-  context.addressed_publication_value = testing::make_test_observed_state_publication(
-      binding, testing::make_test_controlled_state(binding, {0.25, 0.25}), clock.now());
-  next.prepared_request_id = 81U;
-  auto changed = next;
-  std::get<ResolvedJointGoalDTO>(changed.execution_request.motion).positions_rad = {0.75, 0.75};
-  auto stale = std::make_shared<ExecutionDispatchToken>();
-  changed.replacement = ResolvedPreparedMotionReplacementContextDTO{source.value(), 0, {}, {}, stale};
-  auto refused = prepare_and_dispatch(robot, std::move(changed));
-  ASSERT_TRUE(refused.ok()) << ErrorJson(refused.error());
-  const auto observed = robot.ObservePreparedMotion(refused.value());
-  ASSERT_TRUE(observed.ok());
-  ASSERT_EQ(observed.value().state, ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed);
-  ASSERT_TRUE(robot.CancelPreparedMotion(refused.value()).ok());
-  const auto retired = robot.RetireCancelledPreparedMotion(refused.value());
-  ASSERT_TRUE(retired.ok() && retired.value());
-  EXPECT_EQ(stale->state(), ExecutionDispatchToken::State::kFenced);
-  EXPECT_EQ(backend->replacements, 0);
-  EXPECT_TRUE(robot.JoinedPathStatus(81U).status == PreparedJoin::kReady);
   // The fake publishes edits on its next getter. Drive it explicitly so that
   // the new projection and runtime policy reach the slots at the chosen point.
   const auto publish_scene = [&] {
@@ -15638,6 +15657,35 @@ TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeover
     ASSERT_TRUE(base && base->projection_revision);
     EXPECT_EQ(base->projection_revision->scene_revision, scene);
   };
+  // OD-670: B is planned and joined in a newer Scene than A was planned in.
+  if (joined_new) publish_scene();
+  ASSERT_TRUE(robot.PrepareSpeculativeMotion(
+      81U, next.execution_request, first.value(), std::nullopt, {}, 0.1, recheck).ok());
+  ASSERT_TRUE(robot.JoinedPathStatus(81U).status == PreparedJoin::kReady);
+  planner.on_plan = [](int) { ADD_FAILURE() << "blend dispatch replanned"; };
+  // A moved since speculation. A's same endpoint must resolve both requests,
+  // and a different authored delta must not reuse the prepared curve.
+  context.addressed_publication_value = testing::make_test_observed_state_publication(
+      binding, testing::make_test_controlled_state(binding, {0.25, 0.25}), clock.now());
+  next.prepared_request_id = 81U;
+  if (!framed) {
+    auto changed = next;
+    std::get<ResolvedJointGoalDTO>(changed.execution_request.motion).positions_rad = {0.75, 0.75};
+    auto stale = std::make_shared<ExecutionDispatchToken>();
+    changed.replacement = ResolvedPreparedMotionReplacementContextDTO{source.value(), 0, {}, {}, stale};
+    auto refused = prepare_and_dispatch(robot, std::move(changed));
+    ASSERT_TRUE(refused.ok()) << ErrorJson(refused.error());
+    const auto observed = robot.ObservePreparedMotion(refused.value());
+    ASSERT_TRUE(observed.ok());
+    ASSERT_EQ(observed.value().state, ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed);
+    ASSERT_TRUE(robot.CancelPreparedMotion(refused.value()).ok());
+    const auto retired = robot.RetireCancelledPreparedMotion(refused.value());
+    ASSERT_TRUE(retired.ok() && retired.value());
+    EXPECT_EQ(stale->state(), ExecutionDispatchToken::State::kFenced);
+    EXPECT_EQ(backend->replacements, 0);
+    EXPECT_TRUE(robot.JoinedPathStatus(81U).status == PreparedJoin::kReady);
+  }
+
   const auto commit_scene = [&, publish_scene] {
     robot.DiscardSpeculativeMotion(81U);
     EXPECT_NE(robot.JoinedPathStatus(81U).status, PreparedJoin::kReady);
@@ -15646,15 +15694,20 @@ TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeover
     publish_scene();
   };
   // The first retain in B's preparation follows installation of the armed
-  // token. The changed lease must fail the exact projection comparison.
+  // token. The owner's withdrawal fences it: B's rebind finds it stale.
   if (armed) collision_world_publisher.on_lease_retain = commit_scene;
+  // OD-670: B is rebound to a Scene newer than its join's; no withdrawal.
+  bool rebind_published = false;
+  if (rebound_new)
+    collision_world_publisher.on_lease_retain = [&, publish_scene] {
+      if (std::exchange(rebind_published, true)) return;
+      publish_scene();
+    };
   // An asynchronous world publication alone can land during goal conversion.
-  // The earlier projection sample and admission CAS are separate operations.
+  // The send recheck reads no Scene (OD-670); the publication still reaches
+  // the successor's runtime policy.
   if (sampled) backend->sample_then_publish = [&, publish_scene](const auto& recheck) {
-    const auto& reads = collision_world_publisher.published_runtime_bundle_call_count;
-    const int before = reads.load();
     EXPECT_FALSE(recheck());
-    EXPECT_GT(reads.load(), before);
     EXPECT_EQ(token->state(), ExecutionDispatchToken::State::kReserved);
     publish_scene();
   };
@@ -15662,12 +15715,13 @@ TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeover
     if (event.type != KernelEventType::kParticipantPrepared) return;
     const auto phase = event.details.find("phase");
     if (phase == event.details.end()) return;
-    if (phase->second == "replacement_preparation" && (armed || staged)) {
+    if (phase->second == "replacement_preparation" &&
+        (armed || staged || prepared_then_changed || moved_checked)) {
       preparation.set_value();
       return;
     }
     if (phase->second == "blend_response") {
-      if (staged) {
+      if (staged || moved_checked) {
         EXPECT_EQ(token->state(), ExecutionDispatchToken::State::kFenced);
       } else {
         EXPECT_EQ(token->blend_decision(), ExecutionDispatchToken::BlendDecision::kRejected);
@@ -15682,16 +15736,17 @@ TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeover
     applied.set_value();
   });
   next.replacement = ResolvedPreparedMotionReplacementContextDTO{source.value(), 0, {}, {}, token};
-  if (armed || staged) {
+  if (armed || staged || moved_checked) {
     const auto candidate = robot.PrepareMotion(next);
     ASSERT_TRUE(candidate.ok()) << ErrorJson(candidate.error());
     ASSERT_EQ(prepared_event.wait_for(std::chrono::seconds(5)), std::future_status::ready);
-    if (staged) {
+    if (staged || moved_checked) {
       const auto sealed = robot.ObservePreparedMotion(candidate.value());
       ASSERT_TRUE(sealed.ok() && sealed.value().participant);
       ASSERT_EQ(sealed.value().state, ResolvedPreparedMotionExecutionStateDTO::kPrepared);
       ASSERT_EQ(token->state(), ExecutionDispatchToken::State::kReserved);
-      commit_scene();
+      if (staged) commit_scene();
+      else move_frame();  // OD-671: B's goal frame moves between arm and send
       // Exercise even a dispatch request that raced the owner's withdrawal.
       ASSERT_TRUE(robot.DispatchPreparedMotion(
           candidate.value(), sealed.value().participant->prepared_contract_digest).ok());
@@ -15701,8 +15756,9 @@ TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeover
     ASSERT_TRUE(failed.ok() && failed.value().error);
     EXPECT_EQ(failed.value().state, ResolvedPreparedMotionExecutionStateDTO::kPreparationFailed);
     EXPECT_TRUE(HasReason(*failed.value().error,
-                          armed ? ErrorReason::motion_replacement_projection_mismatch
-                                : ErrorReason::motion_replacement_source_stale));
+                          armed           ? ErrorReason::prepared_execution_stale
+                          : moved_checked ? ErrorReason::motion_replacement_goal_moved
+                                          : ErrorReason::motion_replacement_source_stale));
     EXPECT_EQ(token->state(), ExecutionDispatchToken::State::kFenced);
     EXPECT_EQ(backend->replacements, 0);
     EXPECT_EQ(backend->adoptions, 0);
@@ -15716,9 +15772,24 @@ TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeover
     robot.unsubscribe_events(listener);
     return;
   }
-  const auto second = prepare_and_dispatch(robot, next);
+  const auto second = [&]() -> Result<std::uint64_t> {
+    if (!prepared_then_changed) return prepare_and_dispatch(robot, next);
+    // B is prepared against the old Scene; a newer one lands before its send
+    // (with GoalMovedUnchecked, one that also moves B's goal frame).
+    const auto candidate = robot.PrepareMotion(next);
+    if (!candidate.ok()) return candidate;
+    EXPECT_EQ(prepared_event.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    if (moved_unchecked) move_frame();
+    publish_scene();
+    return dispatch_when_prepared(robot, candidate.value());
+  }();
   ASSERT_TRUE(second.ok()) << ErrorJson(second.error());
   ASSERT_EQ(waiting.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+  if (scene_kept) {
+    ASSERT_TRUE(backend->sent_projection);
+    EXPECT_EQ(backend->sent_projection->scene_revision.revision_id,
+              prepared_then_changed ? test_projection_revision().scene_revision.revision_id : 2U);
+  }
   EXPECT_EQ(token->state(), ExecutionDispatchToken::State::kAdmitted);
   EXPECT_EQ(robot.get_status().execution_id, first.value());
   EXPECT_EQ(backend->adoptions, 0);
@@ -15727,14 +15798,17 @@ TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeover
   EXPECT_EQ(backend->replacement_hold_ends.load(), 0);
   EXPECT_EQ(backend->replacements, 1);
   if (sent) commit_scene();
-  if (GetParam() == JoinedEnding::Accepted || GetParam() == JoinedEnding::Rejected || sampled || sent) {
+  if (GetParam() == JoinedEnding::Accepted || GetParam() == JoinedEnding::Rejected || sampled || sent ||
+      scene_kept) {
     const bool accepted = GetParam() != JoinedEnding::Rejected;
     token->ObserveBlendResponse(accepted);
     backend->WakeWaiters();
     ASSERT_EQ(ready.wait_for(std::chrono::seconds(5)), std::future_status::ready);
     EXPECT_EQ(robot.get_status().execution_id, accepted ? second.value() : first.value());
     EXPECT_EQ(backend->adoptions, accepted ? 1 : 0);
-    if (sampled || sent) {
+    // After the hand-over B is checked against the latest Scene, like a
+    // motion already executing when it changed.
+    if (sampled || sent || scene_kept) {
       ASSERT_EQ(robot.get_status().execution_id, second.value());
       const auto checks = collision_runtime_engine->check_count.load();
       const auto ticks = robot.get_metrics().runtime_collision_ticks_completed;

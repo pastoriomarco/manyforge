@@ -305,7 +305,7 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
       std::uint64_t prepare_request_id, ExecuteRequestDTO request,
       std::optional<std::uint64_t> predecessor_execution_id,
       std::optional<SceneRevision> scene_revision, std::stop_token stop = {},
-      double blend_zone_m = 0.0) override;
+      double blend_zone_m = 0.0, bool blend_recheck_goal = false) override;
   PreparedJoinResult JoinedPathStatus(std::uint64_t prepare_request_id) const noexcept override;
   void DiscardSpeculativeMotion(
       std::optional<std::uint64_t> prepare_request_id = std::nullopt) noexcept override;
@@ -546,6 +546,9 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
       ResolvedPreparedMotionExecutionRequestDTO& candidate, const PreparedMotionSession& source);
   bool service_motion_replacement(std::stop_token stop_token, ActiveMotionExecution& current);
   Result<void> check_motion_replacement_scene(const PreparedMotionSession& session) const;
+  /// OD-671: B's authored goal resolved again in the latest Scene from A's
+  /// end; true when it moved or no longer resolves.
+  [[nodiscard]] bool blend_goal_moved(PreparedMotionSession& session);
 
   Result<PlanRequestDTO> make_plan_request(const ExecuteRequestDTO& request,
                                            const CollisionWorldLeaseInventory& projection_inventory,
@@ -595,14 +598,6 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
     }
     [[nodiscard]] const std::shared_ptr<const std::vector<CollisionRule>>& cell_rules() const {
       return cell_rules_;
-    }
-    [[nodiscard]] bool matches_runtime_projection() const noexcept {
-      try {
-        const auto published = publisher_ ? publisher_->published_runtime_collision_query_bundle() : nullptr;
-        return published && published->projection_revision == inventory_.projection_binding.projection_revision;
-      } catch (...) {
-        return false;
-      }
     }
 
    private:

@@ -2653,16 +2653,6 @@ void RunOwner::OnEvent(const RunEvent &event) {
 void RunOwner::OnFrame(const LinkFrame &frame) {
   if (OnBlendFrame(frame)) return;
   if (OnLateAnswerFrame(frame)) return;
-  if (const auto *l2 = frame.l2_fact(); l2 != nullptr && l2->fact_as_scene_revision() != nullptr) {
-    const auto *revision = l2->fact_as_scene_revision()->value();
-    const auto *projection = revision != nullptr ? revision->projection_revision() : nullptr;
-    const auto *scene = projection != nullptr ? projection->scene_revision() : nullptr;
-    for (auto &[robot, prep] : preparations_)
-      if (prep.scene && !SameSceneRevision(scene, *prep.scene)) {
-        NoteBlendWithdrawn(prep, link::P2BlendReasonCode::scene_changed_before_send);
-        DiscardMotionPreparation(prep);
-      }
-  }
   if (const link::L1FactFrame *fact = frame.l1_fact()) {
     switch (fact->fact_type()) {
       case link::L1Fact::run_scope:
@@ -3310,8 +3300,10 @@ void RunOwner::OnLeafEntered(const NodeAttempt &attempt) {
   if (const auto *committed = CommittedMotionFor(attempt.node_instance_id)) {
     link::SubmitMembersIn start;
     const bool blend_requested = committed->motion.blend_zone_m.value_or(0.0) > 0.0;
-    if (blend_requested && AllowMotionBlend(attempt))
+    if (blend_requested && AllowMotionBlend(attempt)) {
       start.blend_zone_m = committed->motion.blend_zone_m;
+      if (committed->motion.blend_recheck_goal) start.blend_recheck_goal = true;  // OD-671
+    }
     OutgoingRequest::L1 out;
     out.element.component_id = committed->motion.target.component_id;
     out.element.command_target_id = committed->motion.target.command_target_id;
@@ -3642,6 +3634,7 @@ void RunOwner::OnRequestSent(const NodeAttempt &attempt, const RequestRef reques
   record->request_type = link::L1Request::NONE;
   record->has_element = false;
   record->blend_zone_m.reset();
+  record->blend_recheck_goal = false;
   record->blend_blocked_by_publication = false;
   record->blend_look_ahead_stop.reset();
   record->blend_arm_sent = false;
@@ -3654,7 +3647,9 @@ void RunOwner::OnRequestSent(const NodeAttempt &attempt, const RequestRef reques
     // operation is addressed there.
     record->request_type = l1->body.type;
     if (l1->body.type == link::L1Request::target_submit) {
-      record->blend_zone_m = static_cast<const link::SubmitMembersIn *>(l1->body.value)->blend_zone_m;
+      const auto *submit = static_cast<const link::SubmitMembersIn *>(l1->body.value);
+      record->blend_zone_m = submit->blend_zone_m;
+      record->blend_recheck_goal = submit->blend_recheck_goal.value_or(false);
       record->blend_blocked_by_publication = sent.motion_blend_requested && !record->blend_zone_m &&
           PublishesMotionOutcome(attempt.node_instance_id) && HasImmediateBlendSuccessor(*record);
       // A zone the look-ahead cannot use is no silent exact stop: where the
@@ -6322,7 +6317,6 @@ void RunOwner::DiscardMotionPreparation(MotionPreparation &prep, const bool noti
   prep.candidate = nullptr;
   prep.predecessor = nullptr;
   prep.motion.reset();
-  prep.scene.reset();
   prep.ready = false;
   prep.joined_path_ready = false;
   prep.join_miss.reset();
@@ -6349,8 +6343,6 @@ bool RunOwner::HandlePreparationAnswer(const RequestRef request, const LinkFrame
       if (discard->value()->reason() == link::PreparationDiscardReason::stopped && prep.predecessor != nullptr)
         if (auto *source = Node(*prep.predecessor); source != nullptr && source->request == prep.attempted_after)
           source->blend_stopped = true;
-      if (discard->value()->reason() == link::PreparationDiscardReason::scene_changed)
-        NoteBlendWithdrawn(prep, link::P2BlendReasonCode::scene_changed_before_send);
       DiscardMotionPreparation(prep, prep.arm.has_value());
       return true;
     }
@@ -6452,8 +6444,9 @@ void RunOwner::PrepareImmediateMotions() {
   const std::uint64_t inputs_revision = setup_.store != nullptr ? setup_.store->revision() : 0U;
   for (auto &[robot, prep] : preparations_) {
     if (prep.candidate == nullptr || prep.committed) continue;
-    if (PreparationHeld(prep) || !SameSceneRevision(scene, *prep.scene)) {
-      if (!PreparationHeld(prep)) NoteBlendWithdrawn(prep, link::P2BlendReasonCode::scene_changed_before_send);
+    // OD-670: a Scene change withdraws no preparation; the runtime collision
+    // check follows the latest Scene.
+    if (PreparationHeld(prep)) {
       DiscardMotionPreparation(prep);
       continue;
     }
@@ -6530,6 +6523,7 @@ void RunOwner::PrepareImmediateMotions() {
       link::PrepareMembersIn members;
       if (blending) {
         blend.blend_zone_m = *source.blend_zone_m;
+        blend.blend_recheck_goal = source.blend_recheck_goal;  // OD-671
         members.blend = &blend;
       }
       Attribute(members, link::L1Request::target_prepare);
@@ -6550,7 +6544,6 @@ void RunOwner::PrepareImmediateMotions() {
         prep.predecessor = ids_[slot];
         prep.entry = &entry;
         prep.motion = std::move(resolved);
-        prep.scene = std::move(operation.expected_scene_revision);
         prep.inputs_revision = inputs_revision;
         ReadConfirmValues(prep, visible);
       }

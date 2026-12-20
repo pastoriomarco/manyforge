@@ -131,6 +131,17 @@ A join requires a controller lane that supports scheduled replacement and
 a feasible, validated path. A first move that publishes its outcome finishes
 exactly so that outcome can be acknowledged before the successor runs.
 Preparation alone does not start the next move.
+
+A Scene change while the next move is prepared does not cancel the blend:
+the runtime collision check follows the latest Scene through the joined
+path. The next move's goal is the one taken when it was prepared. To have it
+checked again, set `blend_recheck_goal` (**Re-check next goal before
+blending**) on the first move: just before the blend is sent, every frame the
+next move's goal uses (target, offset, goal frame) is resolved again against
+the latest Scene and robot states. If any moved, the blend is not made, the
+first move stops exactly at its target and the next move is planned again
+from there; Runtime and History show "The next motion's goal moved before it
+was sent". The setting applies only with a blend zone above 0.
 When the controller accepts the scheduled replacement, the first move
 completes successfully and the successor takes ownership of the joined path.
 If the join is unavailable, misses its send window, or is refused by the

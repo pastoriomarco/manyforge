@@ -1128,6 +1128,9 @@ struct ExecutionKernel::PreparedMotionSession final {
   bool conclusive_collision_failure{};
   bool prepared_used{};
   std::shared_ptr<SpeculativeMotion> blend_product;
+  /// OD-671: B's authored goal, kept at its rebind when its predecessor asks
+  /// the goal to be resolved again just before the blend is sent.
+  std::optional<ResolvedMotionSpecDTO> blend_goal_authored;
   std::optional<double> blend_cut_s;
   std::optional<double> blend_prefix_tcp_limit_mps;
   std::optional<double> blend_rejoin_s;
@@ -4570,6 +4573,7 @@ struct ExecutionKernel::SpeculativeMotion final {
   std::stop_source cancellation;
   std::optional<PreviewedTrajectory> ready;
   std::unique_ptr<JoinedPath> joined;
+  bool recheck_goal{};  // OD-671: the predecessor's blend_recheck_goal
   PreparedJoinResult join_miss{};
   std::shared_ptr<ExecutionDispatchToken> armed;
 };
@@ -4657,10 +4661,9 @@ std::unique_ptr<ExecutionKernel::JoinedPath> ExecutionKernel::prepare_joined_pat
     miss.failure = JoinFailure::frames;
     return {};
   }
-  if (prior.projection_binding.projection_revision != next.projection_binding.projection_revision) {
-    miss.failure = JoinFailure::collision_authority;
-    return {};
-  }
+  // OD-670: A may have been planned against an older Scene than B. The
+  // joined path is planned and validated in B's Scene; A's executing prefix
+  // and the joined path are monitored against the latest one.
   const auto* progress = execution_backend_.execution_progress_publication();
   if (!progress || !generation) {
     miss = {PreparedJoin::kMissedDeadline};
@@ -4917,9 +4920,45 @@ static Result<void> resolve_speculative_target(
   return Result<void>::Ok();
 }
 
+// OD-671: a goal whose resolution uses a frame (target, offset, goal frame).
+static bool has_frame_reference(const ExecuteRequestDTO& request) noexcept {
+  return request.target_reference || request.offset_reference || request.goal_frame_reference;
+}
+
+// OD-671: the same goal within 1e-4 m and 1e-3 rad (joint goals 1e-4 rad).
+static bool same_pose(const Pose3DTO& a, const Pose3DTO& b) noexcept {
+  const double dx = a.position_m.x_m - b.position_m.x_m;
+  const double dy = a.position_m.y_m - b.position_m.y_m;
+  const double dz = a.position_m.z_m - b.position_m.z_m;
+  const auto& p = a.orientation;
+  const auto& q = b.orientation;
+  const double dot = std::min(1.0, std::abs(p.x * q.x + p.y * q.y + p.z * q.z + p.w * q.w));
+  return std::sqrt(dx * dx + dy * dy + dz * dz) <= 1e-4 && 2.0 * std::acos(dot) <= 1e-3;
+}
+
+static bool same_goal(const ResolvedMotionSpecDTO& a, const ResolvedMotionSpecDTO& b) {
+  if (a.index() != b.index()) return false;
+  if (const auto* joints = std::get_if<ResolvedJointGoalDTO>(&a)) {
+    const auto& other = std::get<ResolvedJointGoalDTO>(b);
+    if (joints->joint_names != other.joint_names) return false;
+    for (std::size_t i = 0; i < joints->positions_rad.size(); ++i)
+      if (!(std::abs(joints->positions_rad[i] - other.positions_rad[i]) <= 1e-4)) return false;
+    return true;
+  }
+  if (const auto* pose = std::get_if<PoseGoalDTO>(&a))
+    return same_pose(pose->goal, std::get<PoseGoalDTO>(b).goal);
+  if (const auto* path = std::get_if<CartesianPathDTO>(&a)) {
+    const auto& other = std::get<CartesianPathDTO>(b).waypoints;
+    return path->waypoints.size() == other.size() &&
+           std::equal(path->waypoints.begin(), path->waypoints.end(), other.begin(), same_pose);
+  }
+  return a == b;
+}
+
 Result<void> ExecutionKernel::PrepareSpeculativeMotion(
     std::uint64_t id, ExecuteRequestDTO request, std::optional<std::uint64_t> predecessor,
-    std::optional<SceneRevision> scene, std::stop_token stop, double blend_zone_m) try {
+    std::optional<SceneRevision> scene, std::stop_token stop, double blend_zone_m,
+    bool blend_recheck_goal) try {
   const auto cancelled = [] {
     return Result<void>::Err(MakeError(kErrorExecutionAborted, ErrorReason::motion_preview_cancelled));
   };
@@ -4967,6 +5006,7 @@ Result<void> ExecutionKernel::PrepareSpeculativeMotion(
   slot->id = id;
   slot->run = request.binding.program_run_id;
   slot->predecessor = predecessor;
+  slot->recheck_goal = blend_recheck_goal;
 #ifdef MANYFORGE_QUALIFICATION_TIMING
   PlanningTrace planning_trace(slot->planning_trace);
   MF_TIMING(StopSpec, slot->planning_trace, MF_TIMING_ID(this), id, predecessor.value_or(0));
@@ -5992,13 +6032,16 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
       if (!retained.ok()) return Result<void>::Err(retained.error());
       prepared->retained_scene = std::move(retained.value());
       prepared->retained_scene.capture_cell_rules(cell_collision_rules());
+      // OD-670: B is bound to the current Scene. A newer Scene than the one
+      // the join was validated against does not refuse the blend; the
+      // runtime monitor checks B against the latest published Scene.
       auto& inventory = prepared->retained_scene.mutable_inventory();
-      if (inventory.projection_binding.projection_revision != slot.ready->scene_revision)
-        return Result<void>::Err(failed(ErrorReason::motion_replacement_projection_mismatch));
       const auto& first = joined.trajectory.waypoints.front();
       RobotStateDTO start{joined.trajectory.joint_names, first.positions_rad, first.velocities_rad_s};
       auto margins = install_contact_rules(request.collision_rules, *prepared->retained_scene.cell_rules(), inventory);
       if (!margins.ok()) return Result<void>::Err(margins.error());
+      // OD-671: keep the authored goal to resolve it again at the send.
+      if (slot.recheck_goal && has_frame_reference(request)) session->blend_goal_authored = request.motion;
       // The joined curve starts at A's origin. B's authored reference and
       // offset still resolve at the endpoint of the original unsplit A.
       auto resolved = resolve_speculative_target(request, inventory, observed_state_,
@@ -6009,8 +6052,9 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
           trajectory_cache_intent_identity(request) != slot.ready->intent_identity ||
           !cached_trajectory_matches_request_goal(kinematics_, joined.trajectory, request).compatible)
         return Result<void>::Err(failed(ErrorReason::prepared_execution_stale));
-      if (!inventory.bundle.policy ||
-          inventory.bundle.policy->revision != joined.validation.collision_policy_revision)
+      // A Scene change can move the policy revision too (OD-670): B's runtime
+      // policy is resolved from its rules against each published Scene.
+      if (!inventory.bundle.policy)
         return Result<void>::Err(failed(ErrorReason::motion_replacement_monitor_context_changed));
       // Start-in-margin release depends on the start pose. Carry exactly
       // the table validated for the join and compare it with A before send.
@@ -6019,7 +6063,8 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
       if (!plan.ok()) return Result<void>::Err(plan.error());
       ValidatedMotionPlan computed{
           PlanningSuccess{std::move(plan.value()),
-                          PlanResultDTO{joined.trajectory, {}, slot.ready->scene_revision}},
+                          PlanResultDTO{joined.trajectory, {},
+                                        inventory.projection_binding.projection_revision}},
           joined.validation};
       return stage(std::move(prepared), computed, nullptr);
     }
@@ -6266,6 +6311,21 @@ Result<void> ExecutionKernel::check_motion_replacement_scene(
   return Result<void>::Ok();
 }
 
+bool ExecutionKernel::blend_goal_moved(PreparedMotionSession& session) {
+  // Exactly as B's rebind resolved it: the latest retained Scene, the
+  // current robot states, the speculative start at A's end. Allocates
+  // (lease, frame resolution); runs only for a Program that asks it.
+  auto& request = session.replacement_execution->request;
+  const auto retained = retain_current_scene_snapshot_lease_inventory(session.execution_id, "goal_recheck");
+  if (!retained.ok()) return true;
+  auto armed = std::exchange(request.motion, *session.blend_goal_authored);
+  const auto resolved = resolve_speculative_target(request, retained.value().inventory(), observed_state_,
+                                                   reference_resolver_, clock_,
+                                                   &session.blend_product->joined->predecessor_end);
+  std::swap(request.motion, armed);  // B keeps the goal it was armed with
+  return !resolved.ok() || !same_goal(request.motion, armed);
+}
+
 bool ExecutionKernel::service_motion_replacement(const std::stop_token stop_token,
                                                  ActiveMotionExecution& current) {
   std::shared_ptr<PreparedMotionSession> pending;
@@ -6298,8 +6358,7 @@ bool ExecutionKernel::service_motion_replacement(const std::stop_token stop_toke
     // Each check runs only while every earlier one held (no projection or
     // scale work after the first failure). The successor's rules and
     // clearance take over at the hand-over (OD-658): no equality with A's.
-    if (!blend_refusal && !next.retained_scene.matches_runtime_projection())
-      blend_refusal = ErrorReason::motion_replacement_projection_mismatch;
+    // A newer Scene does not refuse (OD-670): B's policy slot follows it.
     if (!blend_refusal && !runtime_collision_query_session_.load(std::memory_order_acquire))
       blend_refusal = ErrorReason::motion_replacement_runtime_protection_stale;
     if (!blend_refusal) {
@@ -6309,6 +6368,10 @@ bool ExecutionKernel::service_motion_replacement(const std::stop_token stop_toke
                                                   *pending->replacement_projection))
         blend_refusal = ErrorReason::motion_replacement_runtime_protection_stale;
     }
+    // OD-671: the predecessor asked B's goal to be resolved again now. No
+    // lock is held; this runs on the executing worker, once, at the blend point.
+    if (!blend_refusal && pending->blend_goal_authored && blend_goal_moved(*pending))
+      blend_refusal = ErrorReason::motion_replacement_goal_moved;
     if (!blend_refusal && next.request.initial_runtime_scale) {
       std::lock_guard scale_lock(resolved_runtime_scale_mutex_);
       if (!accepted_resolved_runtime_scale_command_ ||
@@ -6424,14 +6487,12 @@ bool ExecutionKernel::service_motion_replacement(const std::stop_token stop_toke
     // protection changed, or a Stop revoked after that check. A Stop or claim
     // after the re-check finds the successor possibly sent and stops it with
     // the source (the participant's Stop fence).
-    const auto recheck = [this, stop_revocation, &pending, &blend,
+    const auto recheck = [this, stop_revocation,
                           epoch = *protection_epoch]() -> std::optional<ErrorDTO> {
       if (stop_revocation_generation_.load(std::memory_order_acquire) != stop_revocation)
         return MakeError(kErrorExecutionRejected, ErrorReason::motion_replacement_stop_revoked);
       if (runtime_collision_protection_epoch_.load(std::memory_order_acquire) != epoch)
         return MakeError(kErrorExecutionRejected, ErrorReason::motion_replacement_source_hazard_authority);
-      if (blend && !pending->replacement_execution->retained_scene.matches_runtime_projection())
-        return MakeError(kErrorExecutionRejected, ErrorReason::motion_replacement_projection_mismatch);
       return std::nullopt;
     };
     auto receipt = blend

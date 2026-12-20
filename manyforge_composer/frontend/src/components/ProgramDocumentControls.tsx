@@ -3,7 +3,9 @@ import type { WorkbenchNotice } from '../state/workbenchNotices';
 
 /**
  * The Warnings-panel notice for Scenario sources that changed outside the
- * Program: one notice, withdrawn when there are no diagnostics.
+ * Program: one notice, withdrawn when there are no diagnostics. It blocks
+ * nothing, so it can be acknowledged; its id names the exact changes, so a
+ * different change shows again after an acknowledgement.
  */
 export function scenarioSourceNotices(
   diagnostics: readonly ScenarioSourceDiagnostic[] | null | undefined,
@@ -13,15 +15,14 @@ export function scenarioSourceNotices(
   const title = edited
     ? 'Scenario files were edited outside ManyForge.'
     : 'Referenced sources changed since the last Save.';
+  const lines = diagnostics.map((diagnostic) => `${diagnostic.sourceId}: ${diagnostic.message}`);
   return [{
-    id: 'program.scenario-sources',
+    id: `program.scenario-sources:${[...lines].sort().join('|')}`,
     severity: 'warning',
     domain: 'program_authoring',
+    acknowledgeable: true,
     title,
-    message: title,
-    pinnedLines: [
-      ...diagnostics.map((diagnostic) => `${diagnostic.sourceId}: ${diagnostic.message}`),
-      'Apply will capture and validate the current source contents.',
-    ],
+    message: 'The next Save records the current contents; Apply captures and validates them.',
+    pinnedLines: lines,
   }];
 }

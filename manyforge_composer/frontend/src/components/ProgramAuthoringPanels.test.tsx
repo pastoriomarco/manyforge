@@ -688,6 +688,45 @@ describe('Program authoring panels', () => {
     expect(markup).toContain('it also waits until command_duration_s has passed since the command started');
   });
 
+  it('shows the blend goal re-check after the blend zone, disabled without a zone (OD-671)', () => {
+    const entry: CatalogEntry = { ...timer, id: 'motion.move_to_pose', parameters: [
+      { id: 'blend_zone_m', required: false, hasDefault: true, default: 0,
+        schema: { type: 'number', minimum: 0 }, schemaHash: 'sha256:zone' },
+      { id: 'blend_recheck_goal', required: false, hasDefault: true, default: false,
+        schema: { type: 'boolean' }, schemaHash: 'sha256:recheck' },
+    ] };
+    const reason = 'Applies only with a blend zone above 0.';
+    const render = (parameters: ProgramTreeNode['parameters']) => {
+      const node: ProgramTreeNode = { node_id: entry.id, instance_id: 'move', parameters, children: [] };
+      return renderToStaticMarkup(<ProgramPropertyEditor
+        roots={[node]} selectedId="move" catalogEntries={[entry]}
+        program={authoringProgram([node], [])}
+        busy={false} onMutate={vi.fn()} onUpdateNodePolicies={vi.fn()}
+      />);
+    };
+    const field = (markup: string) => {
+      const start = markup.indexOf('id="property-move-blend_recheck_goal"');
+      expect(start).toBeGreaterThanOrEqual(0);
+      const end = markup.indexOf('class="program-property', start + 1);
+      return markup.slice(start, end < 0 ? undefined : end);
+    };
+    const off = render({});
+    expect(off.indexOf('Blend zone (m)</label>')).toBeGreaterThanOrEqual(0);
+    expect(off.indexOf('Re-check next goal before blending</label>'))
+      .toBeGreaterThan(off.indexOf('Blend zone (m)</label>'));
+    expect(off).toContain(reason);
+    expect(field(off)).toMatch(/disabled=""/);
+    const on = render({ blend_zone_m: 0.02 });
+    expect(on).not.toContain(reason);
+    expect(on).toContain('if any moved, the blend is not made');
+    expect(field(on)).not.toMatch(/<select[^>]*disabled=""/);
+    const node: ProgramTreeNode = {
+      node_id: entry.id, instance_id: 'move', parameters: { blend_zone_m: 0.02 }, children: [],
+    };
+    const mutation = buildProgramParameterMutation(node, 'blend_recheck_goal', { kind: 'literal', value: true });
+    expect(mutation.args.parameters).toEqual({ blend_zone_m: 0.02, blend_recheck_goal: true });
+  });
+
   it('disables automatic retry fields for a literal relative move, with the reason', () => {
     // Fixture entries declare the retry parameters ahead of the catalog 2.6.0 bump.
     const retryParameters: CatalogEntry['parameters'] = [

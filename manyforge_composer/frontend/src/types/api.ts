@@ -865,7 +865,8 @@ export type ProgramBlendReasonCode =
   | 'joined_path_unavailable' | 'controller_rejected'
   | 'scene_changed_before_send' | 'collision_monitoring_changed_before_send'
   | 'send_window_missed' | 'controller_state_unconfirmed'
-  | 'motion_changed_before_send' | 'send_refused' | 'preparation_not_started';
+  | 'motion_changed_before_send' | 'send_refused' | 'preparation_not_started'
+  | 'goal_moved_before_send';
 
 export interface ProgramBlendReason {
   code: ProgramBlendReasonCode;

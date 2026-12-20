@@ -687,7 +687,8 @@ struct SequenceRig {
   explicit SequenceRig(const std::int64_t look_ahead, const bool preparation = false,
                        const std::optional<double> zone = std::nullopt,
                        const bool alternate = false, HistoryRecorder *history = nullptr,
-                       ValuePublisher *outcome_publisher = nullptr, const GapSetup *gap = nullptr)
+                       ValuePublisher *outcome_publisher = nullptr, const GapSetup *gap = nullptr,
+                       const bool recheck_goal = false)
       : rig(SequenceKeys(gap)),
         requests(engine.loop) {
     if (outcome_publisher != nullptr) {
@@ -751,6 +752,8 @@ struct SequenceRig {
       auto parameters = MoveParameters();
       if (zone)
         parameters.emplace_back("blend_zone_m", CanonicalValue(id == "m1" ? *zone : 0.015));
+      if (recheck_goal && id == "m1")
+        parameters.emplace_back("blend_recheck_goal", CanonicalValue(true));
       std::vector<SourcedParameter> sources;
       if (id == "m2") {
         constexpr auto kind = link::NodeParameters::motion_move_to_pose;
@@ -1052,25 +1055,6 @@ TEST(MotionPreparation, AnUnfinishedPreparationIsDiscardedBeforeFreshStart) {
   EXPECT_EQ(Member(rig.owner->StatusObject(), "motion_marks"), CanonicalValue(Object{}));
 }
 
-TEST(MotionPreparation, SceneChangePreparesAgainAfterThePriorRequestsDrain) {
-  SequenceRig rig(2, true);
-  rig.PublishScene(1);
-  rig.AcceptFirst();
-  rig.FirstAssessment();
-  ASSERT_EQ(rig.Requests("prepare").size(), 1U);
-  const auto original = rig.Requests("prepare").front()->request_id;
-
-  rig.PublishScene(2);
-  ASSERT_EQ(rig.Requests("discard_preparation").size(), 1U);
-  rig.Discarded(rig.Requests("discard_preparation").front()->request_id);
-  ASSERT_EQ(rig.Requests("prepare").size(), 1U);
-  rig.Ready(original);
-  const auto prepares = rig.Requests("prepare");
-  ASSERT_EQ(prepares.size(), 2U);
-  const auto &scene = Member(prepares.back()->members, "scene_revision").as_object();
-  EXPECT_EQ(Member(scene, "revision_id"), Int(2));
-}
-
 TEST(MotionPreparation, ChangedResolvedInputDiscardsAndPreparesAgain) {
   SequenceRig rig(2, true);
   rig.PublishScene(1);
@@ -1344,6 +1328,67 @@ TEST(MotionBlend, AJoinedBlendNamesBOnAsAttemptRow) {
   EXPECT_TRUE(BlendMisses(captured).empty());
 }
 
+// OD-671: A's blend_recheck_goal rides with its Start and with B's
+// preparation (the zone's path), where the Kernel resolves B's goal again
+// just before the blend is sent; absent, neither carries it.
+TEST(MotionBlend, ABlendGoalRecheckReachesTheStartAndThePreparation) {
+  for (const bool recheck : {false, true}) {
+    SCOPED_TRACE(recheck);
+    SequenceRig rig(2, true, 0.04, false, nullptr, nullptr, nullptr, recheck);
+    rig.PublishScene(1);
+    rig.AcceptFirst();
+    rig.FirstAssessment();
+    const auto submits = rig.Requests("submit");
+    ASSERT_FALSE(submits.empty());
+    const auto *start = link::schema_json::FindMember(submits.front()->members, "blend_recheck_goal");
+    if (recheck) {
+      ASSERT_NE(start, nullptr);
+      EXPECT_EQ(*start, CanonicalValue(true));
+    } else {
+      EXPECT_EQ(start, nullptr);
+    }
+    ASSERT_EQ(rig.Requests("prepare").size(), 1U);
+    const auto &blend = Member(rig.Requests("prepare").front()->members, "blend").as_object();
+    const auto *carried = link::schema_json::FindMember(blend, "blend_recheck_goal");
+    EXPECT_EQ(carried != nullptr && *carried == CanonicalValue(true), recheck);
+  }
+}
+
+// OD-670: a Scene change withdraws no preparation, before or after it is
+// ready and armed; the blend proceeds and the runtime collision check
+// follows the latest Scene.
+TEST(MotionBlend, ASceneChangeKeepsThePreparedAndArmedBlend) {
+  history_test::HistoryCapture captured;
+  FakeClock clock;
+  RecordingLog log;
+  HistoryRecorder history(captured, clock, [] { return std::int64_t{1'700'000'000'000'000'000}; },
+                          log, "0123456789abcdef");
+  SequenceRig rig(2, true, 0.04, false, &history);
+  rig.PublishScene(1);
+  rig.AcceptFirst();
+  rig.FirstAssessment();
+  ASSERT_EQ(rig.Requests("prepare").size(), 1U);
+  const auto prepare = rig.Requests("prepare").front()->request_id;
+  rig.PublishScene(2);
+  rig.FirstAssessment("executing", 3);
+  rig.Ready(prepare, true);
+  ASSERT_EQ(rig.Requests("arm").size(), 1U);
+  const auto b = rig.Requests("arm").front()->request_id;
+  rig.AcceptArm(b);
+  rig.PublishScene(3);
+  rig.FirstAssessment("executing", 4);
+  EXPECT_TRUE(rig.Requests("discard_preparation").empty());
+  EXPECT_TRUE(rig.Requests("disarm").empty());
+  EXPECT_EQ(rig.Requests("prepare").size(), 1U);
+  rig.EndMotion(rig.Submit("m1"), "target_submit", "succeeded", true);
+  EXPECT_EQ(rig.owner->NodeStatuses().at("m2"), "running");
+  EXPECT_EQ(rig.Submit("m2"), 0U);
+  const auto marks = Member(rig.owner->StatusObject(), "motion_marks").as_object();
+  EXPECT_EQ(Member(LastBlend(marks, "m1"), "joined"), CanonicalValue(true));
+  EXPECT_EQ(Member(LastBlend(marks, "m1"), "misses"), Int(0));
+  EXPECT_TRUE(BlendMisses(captured).empty());
+}
+
 TEST(MotionBlend, CollisionMissKeepsTheStandalonePreparationForB) {
   SequenceRig rig(2, true, 0.04);
   rig.PublishScene(1);
@@ -1458,12 +1503,12 @@ TEST(MotionBlend, F10DisarmsOnceAndNotStartedLeavesAnOrdinaryStart) {
   ASSERT_EQ(rig.Requests("arm").size(), 1U);
   const auto arm = rig.Requests("arm").front()->request_id;
   rig.AcceptArm(arm);
-  for (int i = 0; i != 2; ++i) {
-    Deliver(rig.engine.loop, CompleteFactOf(
-        RequestRef{LinkId::kExecutionHost, prepare}, "preparation_discarded",
-        {{"reason", Text("scene_changed")}}));
-    rig.engine.Settle();
-  }
+  // B's resolved input changes: B is withdrawn (one Disarm however often
+  // the owner looks again).
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(
+      rig.rig.store->WriteInput("speed", CanonicalValue(0.7), OperatorOrigin())));
+  for (std::uint64_t revision = 3U; revision != 5U; ++revision)
+    rig.FirstAssessment("executing", revision);
   ASSERT_EQ(rig.Requests("disarm").size(), 1U);
   EXPECT_EQ(Member(rig.Requests("disarm").front()->members, "request_id"), Int(arm));
   rig.EndMotion(arm, "target_arm", "not_started");
@@ -1474,7 +1519,7 @@ TEST(MotionBlend, F10DisarmsOnceAndNotStartedLeavesAnOrdinaryStart) {
   // records why it withdrew B (no silent exact end).
   const auto marks = Member(rig.owner->StatusObject(), "motion_marks").as_object();
   ASSERT_EQ(marks.size(), 1U);
-  EXPECT_EQ(Member(LastBlendReason(marks, "m1"), "code"), Text("scene_changed_before_send"));
+  EXPECT_EQ(Member(LastBlendReason(marks, "m1"), "code"), Text("motion_changed_before_send"));
   EXPECT_EQ(Member(LastBlend(marks, "m1"), "misses"), Int(1));
 }
 
@@ -1687,10 +1732,9 @@ TEST(MotionBlend, ADisarmedArmsMissIsRecordedOnceItsAnswerSettlesIt) {
     std::uint64_t arm{};
     ASSERT_NO_FATAL_FAILURE(SendArm(rig, prepare, arm));
     rig.AcceptArm(arm);
-    Deliver(rig.engine.loop, CompleteFactOf(
-        RequestRef{LinkId::kExecutionHost, prepare}, "preparation_discarded",
-        {{"reason", Text("scene_changed")}}));
-    rig.engine.Settle();
+    ASSERT_TRUE(std::holds_alternative<InputWrite>(
+        rig.rig.store->WriteInput("speed", CanonicalValue(0.7), OperatorOrigin())));
+    rig.FirstAssessment("executing", 3);
     ASSERT_EQ(rig.Requests("disarm").size(), 1U);
     rig.EndMotion(rig.Submit("m1"), "target_submit");
     EXPECT_TRUE(BlendMisses(captured).empty());
@@ -1699,7 +1743,7 @@ TEST(MotionBlend, ADisarmedArmsMissIsRecordedOnceItsAnswerSettlesIt) {
     const auto misses = BlendMisses(captured);
     ASSERT_EQ(misses.size(), 1U);
     EXPECT_EQ(Member(Member(misses.front()->as_object(), "facts").as_object(), "reason"),
-              Text(host_missed ? "speed_changed_before_commit" : "scene_changed_before_send"));
+              Text(host_missed ? "speed_changed_before_commit" : "motion_changed_before_send"));
     const auto marks = Member(rig.owner->StatusObject(), "motion_marks").as_object();
     EXPECT_EQ(Member(LastBlend(marks, "m1"), "misses"), Int(1));
     EXPECT_NE(rig.Submit("m2"), 0U);
@@ -1783,7 +1827,7 @@ TEST_P(PreparationInvalidation, AnInvalidatedPreparationCannotMarkOrChangeStart)
   if (ready_before_invalidation) rig.Ready(id);
   Deliver(rig.engine.loop, CompleteFactOf(
       RequestRef{LinkId::kExecutionHost, id}, "preparation_discarded",
-      {{"reason", Text(ready_before_invalidation ? "stopped" : "scene_changed")}}));
+      {{"reason", Text(ready_before_invalidation ? "stopped" : "executing_motion_failed")}}));
   rig.engine.Settle();
   if (!ready_before_invalidation) rig.Ready(id);
   EXPECT_EQ(Member(rig.owner->StatusObject(), "motion_marks"), CanonicalValue(Object{}));

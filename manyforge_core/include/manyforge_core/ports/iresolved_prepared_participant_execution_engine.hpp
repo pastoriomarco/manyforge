@@ -204,9 +204,11 @@ class IResolvedPreparedParticipantExecutionEngine {
 
   /// OD-603: computation on the preparation pool only. No execution identity,
   /// backend preparation or dispatch. Only robot motion engines support it.
+  /// The last argument (OD-671): the predecessor asks B's goal to be
+  /// resolved again just before the blend is sent.
   virtual Result<void> PrepareSpeculativeMotion(
       std::uint64_t, ExecuteRequestDTO, std::optional<std::uint64_t>,
-      std::optional<SceneRevision>, std::stop_token = {}, double = 0.0) {
+      std::optional<SceneRevision>, std::stop_token = {}, double = 0.0, bool = false) {
     return Result<void>::Err(ErrorCode::kUnsupportedCapability);
   }
   virtual PreparedJoinResult JoinedPathStatus(std::uint64_t) const noexcept { return {}; }

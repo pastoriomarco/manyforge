@@ -580,6 +580,7 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
   /// When set, the joined path's status at preparation (e.g. A unreported).
   std::optional<PreparedJoin> joined_status;
   double speculative_blend_zone{};
+  bool speculative_blend_recheck_goal{};
   bool SupportsScheduledReplacement() const noexcept override { return scheduled_replacement; }
   PreparedJoinResult JoinedPathStatus(std::uint64_t id) const noexcept override {
     if (joined_status && speculative_id == id) return {*joined_status};
@@ -589,8 +590,10 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
   std::optional<std::uint64_t> speculative_predecessor;
   std::function<void()> speculative_hook;
   Result<void> PrepareSpeculativeMotion(std::uint64_t id, ExecuteRequestDTO request,
-      std::optional<std::uint64_t> predecessor, std::optional<SceneRevision>, std::stop_token stop, double blend_zone_m) override {
+      std::optional<std::uint64_t> predecessor, std::optional<SceneRevision>, std::stop_token stop, double blend_zone_m,
+      bool blend_recheck_goal) override {
     speculative_blend_zone = blend_zone_m;
+    speculative_blend_recheck_goal = blend_recheck_goal;
     EXPECT_EQ(request.binding.program_run_id, ProgramRunNumber(1U));
     speculative_id = id;
     speculative_predecessor = predecessor;
