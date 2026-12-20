@@ -90,8 +90,8 @@ whose kind you change, start with the four fields unset, so they inherit.
 
 ## 6. Blending between moves
 
-Set `blend_zone_m` on Move to joint target, Move to pose, or Follow Cartesian
-path to request a continuous join when the immediately following move in
+Set `blend_zone_m` on Move to joint target, Move to pose, Follow Cartesian
+path, or Move until signal to request a continuous join when the immediately following move in
 the same branch is eligible and uses the same robot. Set **Look-ahead
 motions** in Program settings under **Execution timing** to a positive
 value (`look_ahead_motions`). A zone is a TCP distance in metres from the
@@ -114,9 +114,13 @@ controller accepts the joined path, and the next move's rules hold for the
 whole joined path from then on. A contact window such as "from 0.8 of the
 move" is measured over the next move's own part, from the hand-over to its
 end. If the corner needs a contact the next move does not allow, the join is
-refused before it is sent and the first move ends exactly. No move blends
-into a Move until signal or Probe search, which ends where its signal or
-contact stops it. Another robot's move between the two keeps the branch's
+refused before it is sent and the first move ends exactly. A Move until
+signal blends both ways, and its signal rule switches at the hand-over like
+the collision rules: see
+[When a move takes over a moving robot](INTERRUPTS.md#3-node-rules-move-until-signal-and-probe-search).
+Its zone takes effect only when an end without a trip continues to the next
+move (`on_no_signal: success`, the default) and it has no `stop_pose_key`.
+A Probe search never blends, in or out. Another robot's move between the two keeps the branch's
 order, so the first move ends exactly. The property editor notes when a zone can never take effect,
 and Runtime and History name the reason when a zone is not used during a
 run. Leave the zone unset or zero for an exact stop. `blend_radius_m` controls corners

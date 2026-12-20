@@ -689,6 +689,29 @@ stops first and the line starts from rest:
   the earlier or the new rule acts depends on whether the signal comes before
   or after the switch.
 
+**Blending a Move until signal.** A Move until signal may carry a blend zone
+(`blend_zone_m`, see [Blending between
+moves](MOTION_DEFAULTS.md#6-blending-between-moves)), and a move may blend
+into a Move until signal. The joined path is a take-over as above, at the
+point where the controller accepts the joined path (the hand-over):
+
+- The first move's rule watches until the hand-over and the next move's rule
+  from then on. The two may watch the same signal or different ones; with the
+  same signal the watch is continuous.
+- A trip before the hand-over stops the robot with the first move's
+  `stop_mode`; the first node ends `signal_trip` and the next move does not
+  start.
+- Without a trip, the first node ends `no_signal_trip` at the hand-over and
+  the Program continues to the next move without stopping. A later trip
+  belongs to the next move.
+- The zone takes effect only when an end without a trip continues to the next
+  move: `on_no_signal` is `success` (the default) and `stop_pose_key` is
+  omitted (the robot does not stop, so there is no stop pose). Probe search
+  never blends. The property editor notes a zone that cannot take effect.
+- On the Mock lane, a blended-into Move until signal starts its
+  `mock_simulation` script when it is prepared to take over, while the first
+  move still runs.
+
 In the Composer node editor, **When the signal trips** sets these fields in
 one Draft edit:
 

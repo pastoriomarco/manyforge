@@ -98,6 +98,12 @@ bool ResourceAddressedExecutionKernel::transfer_accepted_blend_locked(ActiveOper
   // No natural completion or D9 preemption was reported by the participant.
   // The token and the owner's blend_committed record establish this ending.
   finished.terminal_fact.reset();
+  // A move with a rule (Move until signal) ends here without a trip: a trip
+  // before the hand-over had stopped A and fenced B; from here on B's rules
+  // govern the joined path (OD-659 (2)). Its rules retire in
+  // apply_accepted_blend.
+  for (auto& rule : finished.io_rule_outcomes)
+    if (!rule.terminal_cause) rule.terminal_cause = MotionExecutionTerminalCause::kNoSignalTrip;
   next.state.state = next.state.participants.front().state = OperationStateKind::kExecuting;
   next.state.participants.front().prepared_used = true;
   const auto now = clock_.now();
@@ -697,8 +703,14 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
     if (blend) {
       if (blend->blend_decision() == ExecutionDispatchToken::BlendDecision::kAccepted)
         return Result<void>::Ok();  // the acceptance callback owns Apply
-      if (terminal(incumbent->state.state) || incumbent->pending_control ||
-          incumbent->state.stop_event_id || motion_admission_closed_locked())
+      if (terminal(incumbent->state.state) && candidate.takeover_awaits_source_report &&
+          !incumbent->pending_control && !incumbent->state.stop_event_id &&
+          !motion_admission_closed_locked())
+        // OD-662: A ended before its first progress report: the cut was
+        // never confirmable on A's controller state.
+        (void)blend->Fence(ErrorReason::stale_controller_state);
+      else if (terminal(incumbent->state.state) || incumbent->pending_control ||
+               incumbent->state.stop_event_id || motion_admission_closed_locked())
         (void)blend->Fence();
     }
     if (candidate.participants.empty() || incumbent->participants.empty())
@@ -797,6 +809,21 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
         MakeError("motion_takeover_owner_missing", ErrorReason::motion_takeover_owner_missing));
 
   if (candidate_execution_id == 0U) {
+    // OD-662: a blend whose source has not published its first progress
+    // report stays pending, unfenced; that report wakes the next advance.
+    if (blend && prepared_engine->AwaitMotionReplacementSource(source_id)) {
+      std::lock_guard lock(state_mutex_);
+      if (auto* pending = find_pending_motion_operation_locked(candidate_id)) {
+        pending->participants.front().prepare_in_flight = false;
+        pending->takeover_awaits_source_report = true;
+      }
+      return Result<void>::Ok();
+    }
+    if (blend) {
+      std::lock_guard lock(state_mutex_);
+      if (auto* pending = find_pending_motion_operation_locked(candidate_id))
+        pending->takeover_awaits_source_report = false;
+    }
     auto captured = prepared_engine->CaptureMotionReplacementSource(source_id);
     if (!captured.ok()) {
       {

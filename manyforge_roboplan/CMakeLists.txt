@@ -319,6 +319,12 @@ target_link_libraries(manyforge_roboplan_controller_launch_artifacts
   PUBLIC manyforge_roboplan_controller_robot_description
   PRIVATE manyforge::content_identity)
 
+# The one long-lived thread that spawns every child armed with
+# PR_SET_PDEATHSIG (controller launches, planner workers; OD-663).
+add_library(manyforge_roboplan_child_spawn_thread STATIC
+  src/child_spawn_thread.cpp)
+target_link_libraries(manyforge_roboplan_child_spawn_thread PRIVATE Threads::Threads)
+
 # Command and process ownership of the controller launches the
 # execution host starts per component (ROS-free).
 add_library(manyforge_roboplan_controller_launch_process
@@ -331,7 +337,7 @@ target_include_directories(manyforge_roboplan_controller_launch_process
     $<INSTALL_INTERFACE:include>)
 target_link_libraries(manyforge_roboplan_controller_launch_process
   PUBLIC manyforge_roboplan_controller_launch_artifacts manyforge::content_identity
-  PRIVATE Threads::Threads)
+  PRIVATE manyforge_roboplan_child_spawn_thread Threads::Threads)
 
 add_library(manyforge_roboplan_native_focused_adapters
   src/retained_focused_adapters.cpp)
@@ -749,6 +755,7 @@ target_link_libraries(manyforge_roboplan_process_candidate_client
     manyforge_roboplan_planner_backend
   PRIVATE
     manyforge_collision
+    manyforge_roboplan_child_spawn_thread
     manyforge_roboplan_worker_protocol
     Threads::Threads)
 
@@ -1302,7 +1309,8 @@ if(BUILD_TESTING)
     add_executable(test_roboplan_candidate_computer
       test/test_roboplan_candidate_computer.cpp)
     target_compile_definitions(test_roboplan_candidate_computer PRIVATE
-      COAL_DISABLE_HPP_FCL_WARNINGS)
+      COAL_DISABLE_HPP_FCL_WARNINGS
+      MANYFORGE_TEST_REPOSITORY_ROOT="${_MANYFORGE_REPOSITORY_SOURCE_ROOT}")
     target_link_libraries(test_roboplan_candidate_computer PRIVATE
       manyforge_roboplan_native_candidate
       roboplan_example_models::roboplan_example_models

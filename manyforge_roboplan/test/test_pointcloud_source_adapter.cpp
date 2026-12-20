@@ -71,7 +71,13 @@ class FakeProcess final : public IComponentProcess {
 };
 
 PointCloudSourceSettings Settings() {
-  return {"/front_stereo_camera/pointcloud", "universe", 200000, 0.1, 1.0};
+  return {.topic = "/front_stereo_camera/pointcloud",
+          .source_frame_id = "universe",
+          .max_points = 200000,
+          .minimum_period_s = 0.1,
+          .switch_node = {},
+          .switch_parameter = {},
+          .stream_budget_s = 1.0};
 }
 
 struct Fixture {

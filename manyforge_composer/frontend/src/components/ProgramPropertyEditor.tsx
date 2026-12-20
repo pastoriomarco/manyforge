@@ -1189,6 +1189,8 @@ export function ProgramPropertyEditor({
               {parameter.id === 'blend_zone_m' && (
                 <p className="program-form-hint">
                   Zero stops exactly. A positive TCP distance allows the move to blend into the next move of the same robot in the branch when possible.
+                  {selected.node_id === 'motion.move_until_signal'
+                    && ' A trip before the blended path takes over stops the robot and the next move does not start; without a trip this move ends there and a later trip is the next move\'s.'}
                 </p>
               )}
               {parameter.id === 'blend_zone_m' && blendZoneNotes(roots, selectedId).map((note) => (

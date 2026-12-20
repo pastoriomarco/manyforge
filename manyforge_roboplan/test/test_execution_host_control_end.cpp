@@ -1656,12 +1656,14 @@ std::string SentCell(const SentFacts &sent) {
   return {};
 }
 
-/// `cell` without the two members OD-510 (6) added.
+/// `cell` without the members OD-510 (6) added and the publication's rule
+/// catalog (checked on its own).
 std::string CellWithoutPublication(const std::string &cell) {
   const auto value = content_identity::parse_canonical_json(cell);
   CanonicalValue::Object rest;
   for (const auto &[name, member] : value.as_object())
-    if (name != "publication_generation" && name != "capacities") rest.emplace_back(name, member);
+    if (name != "publication_generation" && name != "capacities" && name != "rule_catalog")
+      rest.emplace_back(name, member);
   return content_identity::canonical_json(CanonicalValue(std::move(rest)));
 }
 
@@ -1731,6 +1733,16 @@ TEST(ExecutionHostCellFact, EachApplysReleasePublishesTheNewPublicationWithItsCa
   EXPECT_EQ(Member(installed, "capacities", "components"),
             bundle->value().cell_graph.controllable_components.size());
   EXPECT_EQ(CellWithoutPublication(installed), CellWithoutPublication(before));
+  // The rule catalog is the installed publication's (425ef7a): none before.
+  const auto before_value = content_identity::parse_canonical_json(before);
+  const auto *before_catalog = before_value.find_object_member("rule_catalog");
+  EXPECT_TRUE(before_catalog == nullptr || before_catalog->is_null());
+  const auto installed_value = content_identity::parse_canonical_json(installed);
+  const auto *installed_catalog = installed_value.find_object_member("rule_catalog");
+  ASSERT_NE(installed_catalog, nullptr);
+  ASSERT_TRUE(installed_catalog->is_object());
+  EXPECT_EQ(installed_catalog->find_object_member("retained_bundle_id")->as_string(),
+            bundle->retained_bundle_id().value());
 
   // A Program/Scene-only Apply: the same composition, a new publication.
   {

@@ -1,5 +1,6 @@
 #include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_roboplan/controller_launch_process.hpp>
+#include "child_spawn_thread.hpp"
 #include <manyforge_content_identity/content_identity.hpp>
 
 #include <manyforge_core/time/ischeduler.hpp>
@@ -16,7 +17,6 @@
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <fstream>
-#include <future>
 #include <iomanip>
 #include <poll.h>
 #include <pthread.h>
@@ -336,16 +336,8 @@ struct SpawnResult final {
   int exit_fd{-1};
 };
 
-struct SpawnRequest final {
-  std::vector<std::string> argv;
-  std::filesystem::path artifacts_root;
-  int parent_death_signal;
-  std::promise<SpawnResult> result;
-};
-
-/// fork+exec on one long-lived thread: PR_SET_PDEATHSIG fires when the
-/// thread that forked the child ends, so a short-lived builder thread must
-/// never be that parent.
+/// fork+exec; runs on the ChildSpawnThread (OD-663), whose life the
+/// launch's PR_SET_PDEATHSIG follows.
 [[nodiscard]] SpawnResult
 spawn_now(const std::vector<std::string> &argv,
           const std::filesystem::path &artifacts_root,
@@ -1267,7 +1259,6 @@ struct ControllerLaunchSupervisor::Spawner final {
   };
   ControllerLaunchSupervisor &owner;
   std::mutex mutex;
-  std::deque<SpawnRequest *> queue;
   std::vector<Stream> registrations;
   std::vector<Exit> exit_registrations;
   bool closing{false};
@@ -1349,7 +1340,7 @@ struct ControllerLaunchSupervisor::Spawner final {
   }
 
   void run() {
-    static_cast<void>(::pthread_setname_np(::pthread_self(), "mf_ctrl_spawn"));
+    static_cast<void>(::pthread_setname_np(::pthread_self(), "mf_ctrl_output"));
     sigset_t blocked;
     ::sigemptyset(&blocked);
     ::sigaddset(&blocked, SIGPIPE);
@@ -1359,7 +1350,6 @@ struct ControllerLaunchSupervisor::Spawner final {
     std::vector<Exit> exits;
     std::size_t cursor = 0U;
     while (true) {
-      SpawnRequest *request = nullptr;
       bool finish = false;
       {
         std::lock_guard lock(mutex);
@@ -1369,18 +1359,15 @@ struct ControllerLaunchSupervisor::Spawner final {
         for (auto &exit : exit_registrations)
           exits.push_back(std::move(exit));
         exit_registrations.clear();
-        if (!queue.empty()) {
-          request = queue.front();
-          queue.pop_front();
-        }
-        finish = closing && request == nullptr;
+        finish = closing;
       }
       std::vector<pollfd> descriptors{{wake_fd, POLLIN, 0}};
       for (const auto &stream : streams)
         if (stream.fd >= 0)
           descriptors.push_back({stream.fd, POLLIN, 0});
-      // Idle collectors sleep until child output, a spawn, or a producer's
-      // eventfd notice. Remaining bounded handoff work gets another fair turn.
+      // Idle collectors sleep until child output, a registration, or a
+      // producer's eventfd notice. Remaining bounded handoff work gets another
+      // fair turn.
       const auto pending =
           std::any_of(streams.begin(), streams.end(), [](const auto &stream) {
             return stream.output->has_pending();
@@ -1390,7 +1377,7 @@ struct ControllerLaunchSupervisor::Spawner final {
       for (const auto &exit : exits)
         descriptors.push_back({exit.fd, POLLIN, 0});
       static_cast<void>(::poll(descriptors.data(), descriptors.size(),
-                               finish || request || pending ? 0 : -1));
+                               finish || pending ? 0 : -1));
       consume_wake();
       // An exited leader: its unexpected-exit cleanup is requested now (no
       // status read triggers it); the watch ends with the exit.
@@ -1428,9 +1415,9 @@ struct ControllerLaunchSupervisor::Spawner final {
       exits.erase(std::remove_if(exits.begin(), exits.end(),
                                  [](const Exit &exit) { return exit.fd < 0; }),
                   exits.end());
-      // Fair bounded turns: at most 64KiB overall and 16KiB per child before
-      // the next queued spawn. Normal child writes may still backpressure if
-      // the OS/fork/exec scheduler delays this existing thread.
+      // Fair bounded turns: at most 64KiB overall and 16KiB per child per
+      // pass. Normal child writes may still backpressure if the OS scheduler
+      // delays this existing thread.
       std::size_t budget = 64U * 1024U;
       std::size_t forward_budget = 64U * 1024U;
       const auto count = streams.size();
@@ -1482,15 +1469,6 @@ struct ControllerLaunchSupervisor::Spawner final {
                     streams.end());
       if (finish)
         break;
-      if (request != nullptr) {
-        try {
-          request->result.set_value(
-              spawn_now(request->argv, request->artifacts_root,
-                        request->parent_death_signal));
-        } catch (...) {
-          request->result.set_exception(std::current_exception());
-        }
-      }
     }
     // Teardown never waits for a blocked sink or an escaped pipe writer.
     // Account every queued fragment before releasing its output owner.
@@ -1531,15 +1509,12 @@ struct ControllerLaunchSupervisor::Spawner final {
   SpawnResult spawn(const std::vector<std::string> &argv,
                     const std::filesystem::path &artifacts_root,
                     const int parent_death_signal = SIGTERM) {
-    SpawnRequest request{argv, artifacts_root, parent_death_signal, {}};
-    auto result = request.result.get_future();
     {
       std::lock_guard lock(mutex);
       if (closing) fail_closing();
-      queue.push_back(&request);
     }
-    notify();
-    return result.get();
+    return ChildSpawnThread::run(
+        [&] { return spawn_now(argv, artifacts_root, parent_death_signal); });
   }
 
   void register_output(
@@ -1609,8 +1584,6 @@ ControllerLaunchSupervisor::ControllerLaunchSupervisor(
 
 ControllerLaunchSupervisor::~ControllerLaunchSupervisor() {
   stop_all();
-  // Children stopped above; the spawner thread (their PDEATHSIG parent) may
-  // end now.
   spawner_.reset();
 }
 
@@ -1686,7 +1659,7 @@ ControllerLaunchSupervisor::ensure(const ControllerLaunchCommand &command,
             : found->second.counters;
     if (found != processes_.end())
       found->second.current.reset();
-    // Mark the start, spawn without the map lock (the spawner thread forks
+    // Mark the start, spawn without the map lock (the ChildSpawnThread forks
     // and execs), then publish and unmark under it. A failed start leaves the
     // slot as cleared above (or absent) and its error escapes as before.
     starting_.insert(component);

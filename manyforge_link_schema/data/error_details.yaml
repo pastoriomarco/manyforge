@@ -16811,9 +16811,14 @@ codes:
     - manyforge_program_engine/src/cycle_owner.cpp:1018
     note: N arm
   program_engine_internal_error:
+    arm: program_node
+    members:
+    - node_instance_id
+    - problem
     producers:
     - manyforge_program_engine/src/event_loop.cpp:477-480
     - manyforge_program_engine/src/engine_liveness.cpp:220
+    - manyforge_program_engine/src/run_owner.cpp:5715-5740
     note: carries external_text | P3 code; any std::exception::what() escaping a turn -> X (unexpected exception
       text) (§4)
     reasons:

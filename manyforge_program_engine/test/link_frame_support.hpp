@@ -74,7 +74,8 @@ inline CanonicalValue CellCapacities(const std::int64_t each = 8) {
                {"gripper_followers", IntegerValue(each)},
                {"gripper_presets", IntegerValue(each)},
                {"preset_coordinates", IntegerValue(each)},
-               {"gripper_description_bytes", IntegerValue(each)}
+               {"gripper_description_bytes", IntegerValue(each)},
+               {"rule_catalog_keys", IntegerValue(each)}
   });
 }
 

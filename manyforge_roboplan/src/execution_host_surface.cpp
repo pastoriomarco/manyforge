@@ -5887,8 +5887,9 @@ ReplyOutcome ExecutionCommandSurface::ReadVolatileMotionTrace(
       return RefuseKernel(snapshot.error());
     // The collector (manyforge_ros2_control_execution) hands its snapshot
     // over in canonical form; it is read into its schema table here, at the
-    // edge (the schema keeps its rows dynamic: `goals`, `controller_samples`,
-    // `scale_events` are [Value]).
+    // edge. Its rows (`goals`, `controller_samples`, `scale_events`) travel as
+    // their canonical JSON text (json_text), the size the recorder bounded,
+    // so the reply stays within the envelope above.
     namespace sj = link::schema_json;
     static const int table = sj::TableIndex("VolatileMotionTrace");
     const flatbuffers::Offset<link::VolatileMotionTrace> inline_trace(

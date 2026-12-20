@@ -3112,7 +3112,7 @@ void verify_catalog_node_semantics(
         require_string(require_member(execution, "owner_api", path), path);
     selected->preemption_priority = capture_preemption_priority(node, entry, node_id, path);
     if (node_id == "motion.move_to_joint_target" || node_id == "motion.move_to_pose" ||
-        node_id == "motion.follow_cartesian_path") {
+        node_id == "motion.follow_cartesian_path" || node_id == "motion.move_until_signal") {
       using Zone = core::ProgramExecutionNodeDTO::BlendZone;
       const auto *sources = find_member(node, "value_sources");
       if (sources && sources->find_object_member("blend_zone_m")) {

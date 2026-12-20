@@ -2206,6 +2206,10 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
   std::optional<OperationStateDTO> blend_acceptance{};
   OperationNode next_motion_takeover{};
   std::optional<PreparedMotionReplacementSourceDTO> takeover_source{};
+  /// OD-662: this blend's hand-over awaits its source's first progress
+  /// report. A source that ends first fences the blend as an unconfirmed
+  /// controller state (stale_controller_state).
+  bool takeover_awaits_source_report{};
   bool takeover_advance_in_flight{};
   std::optional<MotionTakeoverSpringFallbackDTO> motion_takeover_spring_fallback{};
   /// E13: a Stop covered this operation while it had a pending or queued

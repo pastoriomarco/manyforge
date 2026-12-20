@@ -303,7 +303,12 @@ TEST(AttemptInputs, ASourcedPoseInARuntimeObjectsFrameFollowsItsSource) {
   authored.value_sources.push_back(Source(authored, "value", SourceKind::kProgramParameter, "fixed"));
   auto refused = ResolveAttemptInputs(*store, catalog, authored);
   ASSERT_TRUE(std::holds_alternative<NodeFailure>(refused));
-  EXPECT_EQ(Member(PresentedDetails(std::get<NodeFailure>(refused)), "input_problem"), Text("unknown_reference"));
+  // The failure's input_problem is "invalid" or "missing"; its finding
+  // names the kind (an undeclared scene resource).
+  const CanonicalValue::Object details = PresentedDetails(std::get<NodeFailure>(refused));
+  EXPECT_EQ(Member(details, "input_problem"), Text("invalid"));
+  const CanonicalValue problem = Member(details, "problem");
+  EXPECT_EQ(Member(problem.as_object(), "problem"), Text("unknown_reference"));
 }
 
 TEST(AttemptInputs, UnknownAndMissingParametersAndACatalogProblemAreNamed) {

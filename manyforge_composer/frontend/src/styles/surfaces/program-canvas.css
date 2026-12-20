@@ -560,6 +560,8 @@
 .program-tree-react-flow .react-flow__controls {
   /* Same inset as every other command on a surface. */
   margin: var(--mf-surface-overlay-inset);
+  width: var(--program-canvas-zoom-width);
+  box-sizing: border-box;
   border: 1px solid var(--mf-border-neutral-32);
   box-shadow: 0 0.7rem 1.5rem var(--mf-shadow-neutral-00-a22);
 }
@@ -944,6 +946,11 @@
   height: 100%;
   min-height: 0;
   --program-canvas-control-height: var(--mf-toolbar-control-height);
+  /* The bottom band: zoom controls left, information and settings right, the
+     node action panel between them. Each side group has this fixed width. */
+  --program-canvas-zoom-width: 28px;
+  --program-canvas-corner-width: calc(2 * 2.2rem + 0.35rem);
+  --program-canvas-band-gap: 0.45rem;
 }
 
 .program-canvas-topbar {
@@ -978,6 +985,8 @@
   z-index: var(--mf-z-sticky);
   right: var(--mf-surface-overlay-inset);
   bottom: var(--mf-surface-overlay-inset);
+  width: var(--program-canvas-corner-width);
+  justify-content: flex-end;
 }
 
 .program-canvas-toolbar .canvas-view-controls {
@@ -1081,13 +1090,21 @@
   color: var(--mf-text-danger-81);
 }
 
+/* Between the zoom controls and the corner actions, never over either: it
+   keeps to the right and wraps its rows when the band is too narrow. */
 .program-tree-react-flow .program-tree-actions {
+  --program-canvas-band-left: calc(
+    var(--mf-surface-overlay-inset) + var(--program-canvas-zoom-width) + var(--program-canvas-band-gap)
+  );
+  --program-canvas-band-right: calc(
+    var(--mf-surface-overlay-inset) + var(--program-canvas-corner-width) + var(--program-canvas-band-gap)
+  );
   position: absolute;
   z-index: var(--mf-z-sticky);
-  right: var(--mf-surface-overlay-inset);
+  right: var(--program-canvas-band-right);
   bottom: var(--mf-surface-overlay-inset);
   width: max-content;
-  max-width: calc(100% - var(--program-canvas-control-height) - 1.9rem);
+  max-width: calc(100% - var(--program-canvas-band-left) - var(--program-canvas-band-right));
   border: 1px solid var(--mf-border-neutral-32);
   background: var(--mf-bg-neutral-07-a92);
   box-shadow: 0 0.7rem 1.5rem var(--mf-shadow-neutral-00-a22);

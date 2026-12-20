@@ -233,6 +233,15 @@ formats; such changes are listed explicitly.
   one no longer starts the other's source. The Composer's point-cloud
   status is `manyforge.viewer_pointcloud_status.v4`, with
   `points_demand_active`, `voxels_demand_active` and `points_rate_hz`.
+- Move until signal can now carry a blend zone, and a move can blend into a
+  Move until signal. The first move's signal rule watches until the hand-over
+  and the next move's rule from then on, with the same or another signal. A
+  trip before the hand-over stops the robot and the next move does not start.
+  Without a trip the first move ends `no_signal_trip` at the hand-over and the
+  Program continues without stopping. The zone takes effect only when
+  `on_no_signal` is `success` and `stop_pose_key` is omitted; Probe search
+  never blends. The `target_arm` request carries the Mock lane input script
+  of a blended-into Move until signal (`mock_simulation`).
 - A move with a contact collision rule can now blend, and a move can blend
   into one. Collision and contact rules switch at the hand-over: the next
   move's rules govern the joined path once the controller accepts it, with

@@ -32,3 +32,14 @@ and the model family's `accepted_package_uri_prefix` and `resource_root` name
 that folder. Upstream sources, revisions and licenses are recorded in
 `../uf850_xarm_gripper/README.md` and `../uf850_xarm_gripper/licenses/`
 (`xarm_ros2.LICENSE`).
+
+## Joint acceleration limits
+
+Every arm joint (`joint1` to `joint6`) has `acceleration="10.0"` rad/s² in its
+`<limit>`. This is the vendor planning value: `max_acceleration: 10.0` on all
+joints in `xarm_moveit_config/config/uf850/joint_limits.yaml` of xarm_ros2. It
+is about half the controller maximum: UFACTORY's hardware specification allows
+up to 1145 °/s² (about 20 rad/s²) per joint (UFACTORY 850 technical
+specifications, https://docs.850.ufactory.cc/8.technical_specifications.html).
+The `joint_limits.yaml` of `xarm_description` carries only effort, so the
+expanded upstream URDF had no acceleration limits; ManyForge adds them. The gripper joints declare none.

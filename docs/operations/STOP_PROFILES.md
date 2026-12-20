@@ -105,7 +105,8 @@ response.
 ## Stop settings for blending
 
 Check the Stop profiles that can apply to the move, including operator,
-fault and interrupt Stops. Hard deceleration and `spring_back_fast` are
+fault and interrupt Stops; a Move until signal's `stop_mode` is its
+interrupt Stop. Hard deceleration and `spring_back_fast` are
 compatible with a blend. For `soft_on_path`, allow natural completion on
 a short path and set the maximum time at least as long as the configured
 deceleration time. For `spring_back_hold`, include `spring_back_fast` as a

@@ -93,6 +93,14 @@ class IExecutionBackend : public IControlDomainExecutionPort {
     return Result<PreparedMotionReplacementSourceDTO>::Err(ErrorCode::kUnsupportedCapability);
   }
 
+  /// OD-662: whether CaptureReplacementSource's only refusal would be that the
+  /// source has no published progress sample yet (it is otherwise capturable).
+  [[nodiscard]] virtual bool ReplacementSourceAwaitsReport(
+      std::uint64_t /*execution_id*/, std::uint64_t /*execution_generation*/,
+      const ControllerGoalId& /*goal*/, const ContentDigest& /*digest*/) const {
+    return false;
+  }
+
   /// Owner-fenced host scaling hold, charged to the existing preparation
   /// deadline. Capture remains read-only; Stop freeze remains independently owned.
   virtual Result<void> BeginReplacementPreparationScaleHold(

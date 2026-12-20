@@ -861,6 +861,23 @@ bool ExecutionPortParticipant::ReplacementScaleInputsValidLocked(
   return !scale_frozen_;
 }
 
+bool ExecutionPortParticipant::SourceCapturableLocked(
+    const PreparedMotionReplacementSourceDTO& source) const {
+  return SourceMatchesLocked(source) && !execution_->terminal && !execution_->stopping &&
+         !execution_->critical_fault && stop_stages_in_flight_ == 0U &&
+         !helper_->HasPendingReplacement();
+}
+
+bool ExecutionPortParticipant::ReplacementSourceAwaitsReport(
+    const std::uint64_t execution_id, const std::uint64_t generation, const ControllerGoalId& goal,
+    const ContentDigest& digest) const {
+  std::lock_guard lock(mutex_);
+  if (!execution_) return false;
+  const PreparedMotionReplacementSourceDTO source{
+      execution_id, generation, goal, execution_->epoch, digest, {}, {}};
+  return SourceCapturableLocked(source) && !execution_->published_progress_sample;
+}
+
 Result<PreparedMotionReplacementSourceDTO> ExecutionPortParticipant::CaptureReplacementSource(
     const std::uint64_t execution_id, const std::uint64_t generation, const ControllerGoalId& goal,
     const ContentDigest& digest) const {
@@ -877,10 +894,7 @@ Result<PreparedMotionReplacementSourceDTO> ExecutionPortParticipant::CaptureRepl
   if (lane_.supports_scheduled_replacement && std::isfinite(period_ns) && period_ns >= 1.0 &&
       period_ns < static_cast<double>(std::numeric_limits<std::int64_t>::max()))
     source.controller_period_ns = static_cast<std::int64_t>(period_ns);
-  if (!SourceMatchesLocked(source) || execution_->terminal || execution_->stopping ||
-      execution_->critical_fault || stop_stages_in_flight_ != 0U ||
-      helper_->HasPendingReplacement() || !execution_->published_progress_sample)
-    return refuse();
+  if (!SourceCapturableLocked(source) || !execution_->published_progress_sample) return refuse();
   const auto& paired = *execution_->published_progress_sample;
   const auto& sample = paired.sample;
   source.progress = progress_.acquire();

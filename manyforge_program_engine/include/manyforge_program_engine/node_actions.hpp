@@ -535,6 +535,12 @@ class NodeActionFactory final : public LeafFactory {
   /// its resolved `inputs` and its execution's progress. Nullopt: none.
   [[nodiscard]] std::optional<link::Seq<link::TriggerRequestIn>> MotionTriggers(
       std::string_view node, const AttemptInputs &inputs, link_input::Arena &arena);
+  /// O4 (OD-659): on the Mock lane, interrupt move `node`'s input script as
+  /// B's arm carries it (`ArmMembers.mock_simulation`; the arm is B's first
+  /// Start), built in `arena` for `attempt` from its resolved `inputs`.
+  /// Null off the Mock lane, for another kind, or without rows.
+  [[nodiscard]] const link::MockIoNodeStartIn *MotionMockScript(
+      std::string_view node, const NodeAttempt &attempt, const AttemptInputs &inputs, link_input::Arena &arena);
 
   /// The E4 class of a node kind (contract §3.1); nullopt for a kind that is
   /// no leaf of the catalog.

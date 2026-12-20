@@ -299,7 +299,9 @@ TEST(OccupancyMonitor, ImagesTakenBeforeTheCellChangedAreSuperseded) {
             roboplan_backend::OccupancyMaskRefusal::kNone);
   rig.Offer();
   EXPECT_EQ(rig.Camera().dropped[Index(FrameDrop::kSuperseded)], 1U);
-  rig.clocks->Advance(10 * kMillisecond);
+  // Past the camera's next admission (30 Hz: one image per 33 ms is taken,
+  // a dropped one too).
+  rig.clocks->Advance(40 * kMillisecond);
   rig.Offer();
   EXPECT_EQ(rig.Camera().integrated, 1U);
 }
@@ -420,7 +422,9 @@ TEST(OccupancyMonitor, ClearEmptiesTheMapAndFencesOlderImages) {
   EXPECT_EQ(rig.monitor->Read().snapshot->collision, nullptr);
   EXPECT_EQ(rig.Camera().dropped[Index(FrameDrop::kCleared)], 1U);
   EXPECT_EQ(rig.drops->state_changes, 2);  // the publication and the Clear
-  rig.clocks->Advance(10 * kMillisecond);
+  // Past the camera's next admission (30 Hz: one image per 33 ms is taken,
+  // a dropped one too).
+  rig.clocks->Advance(30 * kMillisecond);
   rig.Offer();  // after the Clear: published at once again
   EXPECT_NE(rig.monitor->Read().snapshot->collision, nullptr);
 }
@@ -621,9 +625,9 @@ TEST(OccupancyMonitor, OneStampSampleDecidesDueAndTheNextWake) {
   const auto published = rig.monitor->Status().cameras[0].last_integrated_stamp_ns;
   rig.clocks->Advance(100 * kMillisecond);
   rig.Offer();  // pending, due at t + 0.5 s
-  // No further input; the stamp clock crosses the due time between two
-  // reads of one pass (ApplyClear's, then publication's).
-  rig.clocks->stamp_ns = published + 500 * kMillisecond - 2;
+  // No further input; the stamp clock crosses the due time right after the
+  // pass's one sample (no Clear pending: publication's only).
+  rig.clocks->stamp_ns = published + 500 * kMillisecond - 1;
   rig.clocks->stamp_step_ns = 1;
   const auto deadline = rig.monitor->Step();
   ASSERT_TRUE(deadline.has_value());  // never lost
@@ -685,12 +689,15 @@ TEST(OccupancyMonitor, AStampClockBehindTheMapKeepsItAndRefusesImagesUntilAClear
   rig.Offer();
   ASSERT_NE(rig.monitor->Read().snapshot->collision, nullptr);
   rig.clocks->stamp_ns = 3 * kSecond;  // a simulation reset
+  // Past the camera's next admission (30 Hz: one image per 33 ms is taken,
+  // a dropped one too).
+  rig.clocks->Advance(40 * kMillisecond);
   rig.Offer();
   EXPECT_EQ(rig.Camera().dropped[Index(FrameDrop::kInvalidStamp)], 1U);
   EXPECT_NE(rig.monitor->Read().snapshot->collision, nullptr);  // kept
   rig.monitor->RequestClear();  // the operator's Clear
   rig.monitor->Step();
-  rig.clocks->Advance(10 * kMillisecond);
+  rig.clocks->Advance(40 * kMillisecond);
   rig.Offer();
   EXPECT_EQ(rig.Camera().integrated, 2U);
 }
@@ -704,7 +711,9 @@ TEST(OccupancyMonitor, ALoadRetainingTheMapAtALowerStampIntegratesAgain) {
   ASSERT_EQ(rig.monitor->SetMask(incarnation, test::Checked(test::Mask(1, rig.clocks->stamp_ns))),
             roboplan_backend::OccupancyMaskRefusal::kNone);
   rig.monitor->Step();  // applies the Load's emptying at 3 s
-  rig.clocks->Advance(10 * kMillisecond);
+  // Past the camera's next admission (30 Hz: one image per 33 ms is taken,
+  // a dropped one too).
+  rig.clocks->Advance(40 * kMillisecond);
   rig.Offer();
   // Integration on restarts at the new epoch (not superseded by the old
   // `integrating since`).
@@ -730,7 +739,9 @@ TEST(OccupancyMonitor, AClearAfterTheClockRanBackDropsAMaskOfTheOldDomain) {
   // The world's mask set again for the new domain: images integrate.
   ASSERT_EQ(rig.monitor->SetMask(0, test::Checked(test::Mask(2, rig.clocks->stamp_ns))),
             OccupancyMaskRefusal::kNone);
-  rig.clocks->Advance(10 * kMillisecond);
+  // Past the camera's next admission (30 Hz: one image per 33 ms is taken,
+  // a dropped one too).
+  rig.clocks->Advance(40 * kMillisecond);
   rig.Offer();
   EXPECT_EQ(rig.Camera().integrated, 2U);
 }

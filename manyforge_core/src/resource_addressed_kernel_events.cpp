@@ -2079,6 +2079,12 @@ void ResourceAddressedExecutionKernel::on_engine_event(IResolvedParticipantExecu
     if (stop_wakeup.has_value()) stop_control_executor_->Publish(*stop_wakeup);
     return;
   }
+  if (event.type == KernelEventType::kReplacementSourceReported) {
+    // OD-662: an awaited hand-over source reported; the reconcile lane
+    // advances the pending hand-over (never here, inside the worker's call).
+    NotifyExecutionEventChange();
+    return;
+  }
   if (event.type == KernelEventType::kRecoveryAssessmentChanged) {
     // OD-396: the participant published a changed recovery assessment (e.g.
     // at "terminal_cleanup_completed"). Each active operation it serves owes

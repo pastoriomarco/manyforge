@@ -1984,6 +1984,37 @@ TEST(ProcessContainedCandidateClientTest,
   }
 }
 
+// The worker's parent-death signal (PR_SET_PDEATHSIG) follows the thread
+// that spawned it. The thread whose request started the worker ends (as a
+// motion's worker thread does); the worker lives on and the next request,
+// on another thread, uses it without a new start.
+TEST(ProcessContainedCandidateClientTest,
+     WorkerOutlivesTheThreadWhoseRequestStartedIt) {
+  SeparatedSceneRoots roots("worker-outlives-thread");
+  auto fixture = make_contact_fixture(roots.package_root);
+  auto process_config = config(MANYFORGE_ROBOPLAN_CANDIDATE_WORKER_PATH);
+  process_config.require_retained_projection = true;
+  ProcessContainedRoboPlanCandidateClient client(
+      fixture.model, fixture.binding,
+      RoboPlanCandidateComputerConfig{0x1234U, 65'536U, 0.01}, process_config);
+  ASSERT_TRUE(client.select_retained_projection(contact_projection("finger-contact")).ok());
+
+  std::thread first([&] {
+    const auto planned = client.compute(request(fixture), {});
+    EXPECT_TRUE(planned.ok()) << core::ErrorJson(planned.error());
+  });
+  first.join();
+  const auto workers = child_pids();
+  ASSERT_EQ(workers.size(), 1U);
+  // The signal of an ended spawning thread is sent after join returns: give
+  // it time to land before the next request.
+  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+
+  const auto planned = client.compute(request(fixture), {});
+  ASSERT_TRUE(planned.ok()) << core::ErrorJson(planned.error());
+  EXPECT_EQ(child_pids(), workers);
+}
+
 TEST(ProcessContainedCandidateClientTest,
      RealWorkerContactSelectionKeepsOtherBodiesAndObjectsStrict) {
   SeparatedSceneRoots roots("contact-unrelated");
@@ -2243,6 +2274,26 @@ map_world_projection(const std::string &map_frame, std::optional<double> probe_r
   return selected;
 }
 
+/// Selects the contact tool's world with the map body at "base". A model
+/// replacement clears the selection, so the next request needs it again.
+template <typename Client>
+void select_map_projection(Client &client) {
+  const auto selected = client.select_retained_projection(map_world_projection("base", std::nullopt));
+  if (!selected.ok()) throw std::runtime_error(core::ErrorJson(selected.error()));
+}
+
+/// The contact tool as a retained-projection client (as the execution host
+/// makes it): its model can be replaced, its worker starts at the first
+/// request (a fixed model's starts at construction), and the map body comes
+/// with the selected projection (select_map_projection), as
+/// `projected_map_name()`.
+[[nodiscard]] ProcessContainedRoboPlanCandidateClient
+retained_map_client(const ProcessFixture &fixture) {
+  auto process_config = config(MANYFORGE_ROBOPLAN_CANDIDATE_WORKER_PATH);
+  process_config.require_retained_projection = true;
+  return map_client(fixture, process_config);
+}
+
 TEST(ProcessContainedCandidateClientTest,
      OccupancyMapIsASealedMemfdOfItsSerializedBytes) {
   const std::vector<std::uint8_t> bytes{1U, 2U, 3U, 4U};
@@ -2456,9 +2507,14 @@ TEST(ProcessContainedCandidateClientTest,
   EXPECT_FALSE(ik_forbidden.result.ok());
   EXPECT_EQ(ik_forbidden.map_revision, std::optional<std::uint64_t>(revision));
 
+  EXPECT_EQ(child_pids(), workers);
+
   // Plan: a 10 mm margin refuses the clear goal; without it, it is reached.
+  // The probe moved (another scene body), so this selection starts a new
+  // worker; the rest runs on it.
   select(map_world_projection("base", kClear, false, 0.01));
   ASSERT_FALSE(plan_with_map(client, fixture).result.ok());
+  const auto clear_workers = child_pids();
   two_empty_revisions();
   select(map_world_projection("base", kClear, false));
   const auto unmargined = plan_with_map(client, fixture);
@@ -2470,7 +2526,7 @@ TEST(ProcessContainedCandidateClientTest,
   two_empty_revisions();
   const auto ik_unmargined = ik_with_map(client, fixture);
   ASSERT_TRUE(ik_unmargined.result.ok()) << core::ErrorJson(ik_unmargined.result.error());
-  EXPECT_EQ(child_pids(), workers);
+  EXPECT_EQ(child_pids(), clear_workers);
 }
 
 // A worker generation starts with the newest offered map: its first plan is
@@ -2478,13 +2534,14 @@ TEST(ProcessContainedCandidateClientTest,
 TEST(ProcessContainedCandidateClientTest,
      RealWorkerGenerationStartsWithTheOfferedOccupancyMap) {
   SeparatedSceneRoots roots("occupancy-start");
-  const auto fixture = map_fixture(roots.package_root);
-  auto client = map_client(fixture);
+  const auto fixture = make_contact_fixture(roots.package_root);
+  auto client = retained_map_client(fixture);  // No worker yet.
+  select_map_projection(client);
   ASSERT_TRUE(client.offer_occupancy_map(cell_map(5U, finger_goal(fixture)), ordered(5U)).ok());
   const auto first = plan_with_map(client, fixture);
   EXPECT_EQ(first.map_revision, std::optional<std::uint64_t>(5U));
   ASSERT_FALSE(first.result.ok());
-  EXPECT_TRUE(collides_with_map(first.result.error()))
+  EXPECT_TRUE(collides_with_map(first.result.error(), projected_map_name()))
       << core::ErrorJson(first.result.error());
 }
 
@@ -2814,8 +2871,9 @@ class OfferCountingClient final : public IRoboPlanCandidateClient {
 // beside its planning, so a request uses it once acknowledged.
 TEST(ProcessContainedCandidateClientTest, OfferingClientBringsTheCellsMapToTheWorker) {
   SeparatedSceneRoots roots("occupancy-offering");
-  const auto fixture = map_fixture(roots.package_root);
-  auto real = map_client(fixture);
+  const auto fixture = make_contact_fixture(roots.package_root);
+  auto real = retained_map_client(fixture);
+  select_map_projection(real);
   auto counting = std::make_unique<OfferCountingClient>(real);
   auto *recorded = counting.get();
   auto control = std::make_shared<CoreMapControl>();
@@ -2853,6 +2911,7 @@ TEST(ProcessContainedCandidateClientTest, OfferingClientBringsTheCellsMapToTheWo
   EXPECT_EQ(plan(), std::optional<std::uint64_t>(second));
 
   ASSERT_TRUE(replace_model(client, fixture.model).ok());
+  select_map_projection(client);
   static_cast<void>(plan());
   ASSERT_EQ(recorded->offers.size(), 3U);
   EXPECT_EQ(recorded->offers.back(), recorded->offers[1]);
@@ -2987,8 +3046,9 @@ TEST(ProcessContainedCandidateClientTest,
 TEST(ProcessContainedCandidateClientTest,
      AModelReplacementBetweenPreparationAndAdmissionNeverPlansWithoutTheMap) {
   SeparatedSceneRoots roots("occupancy-model-admission");
-  const auto fixture = map_fixture(roots.package_root);
-  auto real = map_client(fixture);
+  const auto fixture = make_contact_fixture(roots.package_root);
+  auto real = retained_map_client(fixture);
+  select_map_projection(real);
   auto counting = std::make_unique<OfferCountingClient>(real);
   auto *recorded = counting.get();
   auto control = std::make_shared<CoreMapControl>();
@@ -3008,17 +3068,18 @@ TEST(ProcessContainedCandidateClientTest,
   const auto blocked = admit_and_plan(client.before_request());
   EXPECT_EQ(blocked.map_revision, std::optional<std::uint64_t>(occupied));
   ASSERT_FALSE(blocked.result.ok());
-  EXPECT_TRUE(collides_with_map(blocked.result.error()))
+  EXPECT_TRUE(collides_with_map(blocked.result.error(), projected_map_name()))
       << core::ErrorJson(blocked.result.error());
   ASSERT_EQ(recorded->offers.size(), 1U);
 
   const auto prepared = client.before_request();
   EXPECT_EQ(recorded->offers.size(), 1U);  // The worker has it: nothing offered.
   ASSERT_TRUE(replace_model(client, fixture.model).ok());
+  select_map_projection(client);
   const auto replaced = admit_and_plan(prepared);
   EXPECT_EQ(replaced.map_revision, std::optional<std::uint64_t>(occupied));
   ASSERT_FALSE(replaced.result.ok());
-  EXPECT_TRUE(collides_with_map(replaced.result.error()))
+  EXPECT_TRUE(collides_with_map(replaced.result.error(), projected_map_name()))
       << core::ErrorJson(replaced.result.error());
   EXPECT_EQ(recorded->restores, 1);
   EXPECT_EQ(recorded->offers.size(), 1U);  // Restored, not offered.
@@ -3038,8 +3099,9 @@ TEST(ProcessContainedCandidateClientTest,
      ARestoreReplacesARetiredOfferAndLeavesANewerLiveOneAlone) {
   using Access = ProcessContainedCandidateClientTestAccess;
   SeparatedSceneRoots roots("occupancy-restore-channel");
-  const auto fixture = map_fixture(roots.package_root);
-  auto real = map_client(fixture);
+  const auto fixture = make_contact_fixture(roots.package_root);
+  auto real = retained_map_client(fixture);
+  select_map_projection(real);
   auto counting = std::make_unique<OfferCountingClient>(real);
   auto *recorded = counting.get();
   auto control = std::make_shared<CoreMapControl>();
@@ -3060,6 +3122,7 @@ TEST(ProcessContainedCandidateClientTest,
   // A replacement, then a request that starts the worker again before this
   // admission: the worker starts with the retired offer (no map).
   ASSERT_TRUE(replace_model(client, fixture.model).ok());
+  select_map_projection(client);
   EXPECT_FALSE(unadmitted().map_revision);
   ASSERT_GE(Access::occupancy_map_channel(real), 0);
   const auto restored = client.restore_occupancy_map_offer();
@@ -3070,11 +3133,12 @@ TEST(ProcessContainedCandidateClientTest,
   const auto delivered = unadmitted();
   EXPECT_EQ(delivered.map_revision, std::optional<std::uint64_t>(occupied));
   ASSERT_FALSE(delivered.result.ok());
-  EXPECT_TRUE(collides_with_map(delivered.result.error()))
+  EXPECT_TRUE(collides_with_map(delivered.result.error(), projected_map_name()))
       << core::ErrorJson(delivered.result.error());
 
   // Again, but a newer offer is made (live) before the older map's restore.
   ASSERT_TRUE(replace_model(client, fixture.model).ok());
+  select_map_projection(client);
   EXPECT_FALSE(unadmitted().map_revision);
   ASSERT_GE(Access::occupancy_map_channel(real), 0);
   ASSERT_EQ(control->publish(finger_goal(fixture) + Eigen::Vector3d(0.0, 0.0, 0.1)),
@@ -3106,8 +3170,9 @@ TEST(ProcessContainedCandidateClientTest,
      ARestoreAdvancesAnEarlierLiveOfferPublishedAcrossTheReplacement) {
   using Access = ProcessContainedCandidateClientTestAccess;
   SeparatedSceneRoots roots("occupancy-restore-race");
-  const auto fixture = map_fixture(roots.package_root);
-  auto real = map_client(fixture);
+  const auto fixture = make_contact_fixture(roots.package_root);
+  auto real = retained_map_client(fixture);
+  select_map_projection(real);
   auto counting = std::make_unique<OfferCountingClient>(real);
   auto *recorded = counting.get();
   auto slot = std::make_shared<PlannerOccupancyMapSlot>();
@@ -3150,7 +3215,7 @@ TEST(ProcessContainedCandidateClientTest,
   auto b_paused = b_held.get_future();
   const auto b_resumed = resume_b.get_future().share();
   std::future<std::uint64_t> a;
-  std::future<MapPlanned> b;
+  std::future<std::pair<MapPlanned, MapPlanned>> b;
   Resumer resumer_a{resume_a};  // After the futures: resumes before joins.
   Resumer resumer_b{resume_b};
   a = std::async(std::launch::async, [&] { return client.before_request(); });
@@ -3167,26 +3232,33 @@ TEST(ProcessContainedCandidateClientTest,
     b_held.set_value();
     b_resumed.wait();
   });
+  // B's request starts the new model's worker; the later unchanged request
+  // runs on the same thread, as a host's planning thread serves successive
+  // requests.
   b = std::async(std::launch::async, [&] {
     const auto prepared = client.before_request();
-    return admitted(prepared);
+    auto planned = admitted(prepared);
+    const auto offers_after_b = recorded->offers.size();
+    const auto restores_after_b = recorded->restores;
+    auto next = plan();
+    EXPECT_EQ(recorded->offers.size(), offers_after_b);
+    EXPECT_EQ(recorded->restores, restores_after_b);
+    return std::pair{std::move(planned), std::move(next)};
   });
   b_paused.wait();
   const auto offers_before = recorded->offers.size();
 
   ASSERT_TRUE(replace_model(client, fixture.model).ok());  // G retired.
+  select_map_projection(client);  // As the Apply selects its projection.
   resume_a.set_value();
   EXPECT_EQ(a.get(), g);  // A published live G in the new epoch.
   resume_b.set_value();   // B's offer is dropped; B admits and restores.
-  const auto planned = b.get();
+  const auto [planned, next] = b.get();
   ASSERT_TRUE(planned.result.ok()) << core::ErrorJson(planned.result.error());
   EXPECT_EQ(planned.map_revision, std::optional<std::uint64_t>(fresh));  // G+1, live.
-  EXPECT_EQ(recorded->restores, 1);
-  EXPECT_EQ(recorded->offers.size(), offers_before);
 
   // Recorded as offered: an unchanged request offers and restores nothing,
   // and plans with G+1.
-  const auto next = plan();
   ASSERT_TRUE(next.result.ok()) << core::ErrorJson(next.result.error());
   EXPECT_EQ(next.map_revision, std::optional<std::uint64_t>(fresh));
   EXPECT_EQ(recorded->offers.size(), offers_before);
@@ -3246,8 +3318,9 @@ TEST(ProcessContainedCandidateClientTest,
 TEST(ProcessContainedCandidateClientTest,
      AModelReplacementHandsOutItsRetiredOfferForReleaseAfterTheProjectionLock) {
   SeparatedSceneRoots roots("occupancy-retire-release");
-  const auto fixture = map_fixture(roots.package_root);
-  auto real = map_client(fixture);
+  const auto fixture = make_contact_fixture(roots.package_root);
+  auto real = retained_map_client(fixture);
+  select_map_projection(real);
   auto control = std::make_shared<CoreMapControl>();
   const auto open = [](const int descriptor) { return ::fcntl(descriptor, F_GETFD) != -1; };
   // X: the newest offer, held by the client only.

@@ -10,6 +10,7 @@
 #include <variant>
 #include <vector>
 
+#include <manyforge_core/io_rule_stop_response.hpp>
 #include <manyforge_core/types/io_signal.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/io_signal_catalog.hpp>
@@ -161,6 +162,11 @@ V stop_routes(const Target& target, const PreparedActivationMaterialization& can
         candidate.raw_artifacts);
     V::Array stages;
     V reason(nullptr);
+    // Available only when the I/O-rule Stop response itself would accept an
+    // entry in this chain (its own rule, every explicit stage considered): a
+    // pneumatic gripper's lone logical cancel stays listed but unavailable.
+    const auto entry = rows.ok() ? core::CheckIoRuleStopChainHasEntry(rows.value())
+                                 : core::Result<void>::Err(rows.error());
     if (rows.ok()) {
       for (const auto& stage : rows.value()) {
         stages.emplace_back(V::Object{
@@ -169,13 +175,18 @@ V stop_routes(const Target& target, const PreparedActivationMaterialization& can
             {"command_kind", V(std::string(core::to_string(stage.command_kind)))},
             {"stop_action_class", V(std::string(core::to_string(stage.stop_action_class)))}});
       }
-    } else {
-      reason = V(core::ErrorCanonicalValue(rows.error()));
+    }
+    if (!entry.ok()) {
+      // The stage reader and entry check leave their producer to the boundary
+      // (CauseOf); a selector fact is a typed error of its own (C18).
+      auto error = entry.error();
+      if (error.producer.empty()) error.producer = "program_reference_validator";
+      reason = V(core::ErrorCanonicalValue(error));
     }
     routes.emplace_back(V::Object{{"capability_id", V(binding->capability_id.value())},
         {"control_binding_id", V(binding->control_binding_id.value())},
         {"control_binding_revision", V(binding->control_binding_revision.value())},
-        {"control_route_id", V(desired.second.value())}, {"available", V(rows.ok())},
+        {"control_route_id", V(desired.second.value())}, {"available", V(entry.ok())},
         {"reason", std::move(reason)}, {"stages", V(std::move(stages))}});
   }
   return V(std::move(routes));

@@ -473,6 +473,7 @@ _BLEND_REASON_CODES = frozenset(
         "controller_state_unconfirmed",
         "motion_changed_before_send",
         "send_refused",
+        "preparation_not_started",
     }
 )
 

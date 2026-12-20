@@ -2871,7 +2871,10 @@ struct SpeedChange final {
   if (a0 != 0.0 || a1 != 0.0)
     shortest = std::max(shortest, minimum);
   double duration = std::max(shortest, 1.5 * std::abs(change) / acceleration);
-  if (!(duration > 0.0))
+  // No time to change (an unbounded acceleration: a model without
+  // acceleration limits): a step. A duration whose cube underflows is one
+  // too; its cubic would not be finite (its length NaN).
+  if (!(duration > 0.0) || !std::isnormal(duration * duration * duration))
     return make(0.0);
   // With the end accelerations the peak differs: fit the duration to it.
   if (const double peak = make(duration).extremes().steepest; peak > 0.0)

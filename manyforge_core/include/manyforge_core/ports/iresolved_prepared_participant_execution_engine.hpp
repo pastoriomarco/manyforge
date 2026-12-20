@@ -21,7 +21,12 @@
 namespace manyforge::core {
 
 /// Qualification of the optional join. Standalone preparation succeeded independently.
-enum class PreparedJoin { kNone, kReady, kMissedDeadline, kCollision, kUnavailable };
+/// kSourceUnreported: A's own execution (a fresh dispatch, or a path adopted
+/// at a blend) has published no progress yet, so the cut cannot be checked
+/// yet; not a missed deadline. A preparation reports such a built joined
+/// path ready (the arm awaits the report, OD-662); the arm and send checks
+/// refuse it.
+enum class PreparedJoin { kNone, kReady, kMissedDeadline, kCollision, kUnavailable, kSourceUnreported };
 using JoinFailure = link::ErrorDetailsPlanningFailureJoinFailure;
 struct PreparedJoinResult final {
   PreparedJoin status{PreparedJoin::kNone};
@@ -239,6 +244,12 @@ class IResolvedPreparedParticipantExecutionEngine {
                                                            std::uint64_t /*candidate_id*/) {
     return Result<bool>::Err(ErrorCode::kUnsupportedCapability);
   }
+
+  /// OD-662: true while the incumbent is otherwise capturable but has no
+  /// published progress sample yet (its only capture refusal). The engine then
+  /// emits `kReplacementSourceReported` once, at the publication that ends the
+  /// wait (or when the source stops awaiting it). Never blocks.
+  virtual bool AwaitMotionReplacementSource(std::uint64_t /*execution_id*/) { return false; }
 
   /// Read one exact incumbent source without changing preparation or effects.
   virtual Result<PreparedMotionReplacementSourceDTO> CaptureMotionReplacementSource(

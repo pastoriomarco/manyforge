@@ -402,6 +402,8 @@ namespace {
     switch (accepted->value_type()) {
       case link::L1Accepted::target_submit:
         return accepted->value_as_target_submit()->mock_simulation();
+      case link::L1Accepted::target_arm:
+        return accepted->value_as_target_arm()->mock_simulation();
       case link::L1Accepted::io_register_io_watch:
         return accepted->value_as_io_register_io_watch()->mock_simulation();
       default:
@@ -2656,8 +2658,10 @@ void RunOwner::OnFrame(const LinkFrame &frame) {
     const auto *projection = revision != nullptr ? revision->projection_revision() : nullptr;
     const auto *scene = projection != nullptr ? projection->scene_revision() : nullptr;
     for (auto &[robot, prep] : preparations_)
-      if (prep.scene && !SameSceneRevision(scene, *prep.scene))
+      if (prep.scene && !SameSceneRevision(scene, *prep.scene)) {
+        NoteBlendWithdrawn(prep, link::P2BlendReasonCode::scene_changed_before_send);
         DiscardMotionPreparation(prep);
+      }
   }
   if (const link::L1FactFrame *fact = frame.l1_fact()) {
     switch (fact->fact_type()) {
@@ -2700,9 +2704,10 @@ void RunOwner::OnFrame(const LinkFrame &frame) {
   if (!request.has_value())
     return;
   const RequestRef ref{frame.link(), *request};
-  // D24, O4: a read taken ahead is sent as the run's (AheadContext); its
-  // answer is the run owner's until the tree enters its node.
-  if (OnAheadAnswer(ref, &frame))
+  // D24, O4: a read taken ahead, or B's I/O confirm read (OD-651), is sent
+  // as the run's (AheadContext); its answer is the run owner's until the
+  // tree enters its node.
+  if (OnConfirmReadAnswer(ref, &frame) || OnAheadAnswer(ref, &frame))
     return;
   const auto node = NodeOfRequest(ref);
   if (!node.has_value())
@@ -3641,6 +3646,8 @@ void RunOwner::OnRequestSent(const NodeAttempt &attempt, const RequestRef reques
   record->blend_look_ahead_stop.reset();
   record->blend_arm_sent = false;
   record->blend_stopped = false;
+  record->blend_reported = false;
+  record->blend_withdrawn.reset();
   if (const auto *l1 = std::get_if<OutgoingRequest::L1>(&sent.frame)) {
     // The element the request went to (its robot): an owner recovery of its
     // operation is addressed there.
@@ -3653,17 +3660,9 @@ void RunOwner::OnRequestSent(const NodeAttempt &attempt, const RequestRef reques
       // walk stopped is recorded as the miss at A's end (look_ahead_stopped).
       // Without a look-ahead (look_ahead_motions 0) it names no node.
       if (sent.motion_blend_requested && !record->blend_zone_m && !record->blend_blocked_by_publication &&
-          preparation_factory_ != nullptr && !HasImmediateBlendSuccessor(*record)) {
-        const auto &entries = LookAheadOf(record->slot);
-        const auto own = std::find_if(entries.begin(), entries.end(), [&](const LookAheadEntry &entry) {
-          return entry.component_id == l1->element.component_id &&
-                 entry.command_target_id == l1->element.command_target_id;
-        });
-        if (own == entries.end())
-          record->blend_look_ahead_stop = std::string();
-        else if (const auto &visible = own->Visible(active_writers_); !visible.immediate_blend_successor)
-          record->blend_look_ahead_stop = visible.stops_at;
-      }
+          preparation_factory_ != nullptr && !HasImmediateBlendSuccessor(*record))
+        record->blend_look_ahead_stop =
+            BlendLookAheadStop(*record, l1->element.component_id, l1->element.command_target_id);
     }
     record->has_element = true;
     AssignOptional(record->component_id, l1->element.component_id);
@@ -5452,6 +5451,7 @@ void RunOwner::ArmMotion(MotionPreparation &prep) {
   // Contract §3.3, §3.4: B's triggers, fixed at its Start (the arm), and
   // the gap's `effects[]` and `confirm[]` in tree order.
   members.triggers = preparation_factory_->MotionTriggers(*prep.candidate, prep.motion->inputs, arena);
+  members.mock_simulation = preparation_factory_->MotionMockScript(*prep.candidate, attempt, prep.motion->inputs, arena);
   std::size_t effect_count = 0U;
   std::size_t confirm_count = 0U;
   for (const GapMember &member : gap.members) {
@@ -5707,7 +5707,7 @@ void RunOwner::CommittedGapDisagrees(const NodeAttempt &attempt) {
   // and B committed on that route, but at the commit it succeeded: the host
   // and the engine disagree about the same value. A defect: the engine's
   // component fault (its internal error, latched once, never cleared; it
-  // fences commands and the host stops the cell), its cause naming the node
+  // fences commands and the host stops the cell), its details naming the node
   // and both results; the run ends with it (History: the run's reason; the
   // node's attempt record keeps its real result). Never another branch.
   const std::string path = "node[" + attempt.node_instance_id + "].attempt[" +
@@ -5721,10 +5721,15 @@ void RunOwner::CommittedGapDisagrees(const NodeAttempt &attempt) {
   finding.problem = link::ProblemKind::mismatch;
   finding.expected = {link::ProblemExpectedForm::token, &expected};
   finding.actual = {link::ProblemActualForm::text, &actual};
+  // OD-661: the fault's own details name the node and both results (they
+  // reach History); its cause stays lean (OD-547 (3)): code and reason.
+  link::HistNullableStringIdentityIn node_instance_id;
+  node_instance_id.value = attempt.node_instance_id;
   link::ErrorDetailsProgramNodeIn details;
+  details.node_instance_id = &node_instance_id;
   details.problem = &finding;
-  const TypedError disagreement = TypedError::Encode(codes::kProgramNodeFailed, ErrorReason::value_mismatch, details);
-  TypedError fault = TypedError::Make(codes::kProgramEngineInternalError, std::nullopt, {.cause = &disagreement.error()});
+  const TypedError disagreement = TypedError::Make(codes::kProgramNodeFailed, ErrorReason::value_mismatch);
+  TypedError fault = TypedError::Encode(codes::kProgramEngineInternalError, details, {.cause = &disagreement.error()});
   if (setup_.fault_latch != nullptr)
     setup_.fault_latch->LatchInternalError(fault);
   // The run's reason, kept now. Precedence as the engine's fault latch
@@ -6095,8 +6100,9 @@ void RunOwner::RecordBlendMiss(const NodeAttempt &attempt, const link::P2BlendRe
       }
     }
   }
-  const auto *source = std::as_const(*this).Node(attempt.node_instance_id);
-  if (source != nullptr && source->attempt == attempt.node_attempt_id) {
+  if (auto *source = Node(attempt.node_instance_id);
+      source != nullptr && source->attempt == attempt.node_attempt_id) {
+    source->blend_reported = true;
     auto &result = blend_results_[attempt.node_instance_id];
     result.joined = false;
     result.code = reason;
@@ -6115,6 +6121,7 @@ void RunOwner::RecordBlendMiss(const NodeAttempt &attempt, const link::P2BlendRe
 }
 
 void RunOwner::RecordBlendJoin(const NodeAttempt &attempt) {
+  if (auto *source = Node(attempt); source != nullptr) source->blend_reported = true;
   auto &result = blend_results_[attempt.node_instance_id];
   result.joined = true;
   result.node.clear();
@@ -6130,29 +6137,43 @@ void RunOwner::RecordUnarmedBlendEnd(const NodeRecord &record, const link::Submi
        !record.blend_look_ahead_stop) ||
       record.blend_stopped || record.cancelled || RunEnding() || run_ == nullptr || run_->halted() ||
       result.outcome() != link::MotionOutcome::succeeded ||
-      result.ended_by() != link::MotionEndedBy::target || !record.component_id)
+      (result.ended_by() != link::MotionEndedBy::target &&
+       result.ended_by() != link::MotionEndedBy::end_reached) ||
+      !record.component_id)
     return;
   const auto &node = *ids_[record.slot];
   if (scope_.held_nodes.contains(node) || scope_.stopping_nodes.contains(node) ||
       scope_.faulted_nodes.contains(node))
     return;
   const NodeAttempt attempt{setup_.program_run_id, node, record.attempt, image_of_slot_[record.slot]};
+  const auto *assessment = record.rows.assessment.get();
+  const auto *operation = result.operation() != nullptr ? result.operation()
+      : assessment != nullptr ? assessment->operation() : nullptr;
+  std::optional<std::uint64_t> operation_id;
+  if (operation != nullptr && operation->operation_id() != 0U)
+    operation_id = operation->operation_id();
+  const auto look_ahead_miss = [&](const std::string &stop) {
+    RecordBlendMiss(attempt, link::P2BlendReasonCode::look_ahead_stopped, operation_id, std::nullopt, false,
+                    std::nullopt, stop.empty() ? std::nullopt : std::optional(stop));
+  };
   if (record.blend_look_ahead_stop) {
     // The zone could not take effect: no motion of this robot to blend into.
-    const auto *assessment = record.rows.assessment.get();
-    const auto *operation = result.operation() != nullptr ? result.operation()
-        : assessment != nullptr ? assessment->operation() : nullptr;
-    std::optional<std::uint64_t> operation_id;
-    if (operation != nullptr && operation->operation_id() != 0U)
-      operation_id = operation->operation_id();
-    RecordBlendMiss(attempt, link::P2BlendReasonCode::look_ahead_stopped, operation_id, std::nullopt, false,
-                    std::nullopt, record.blend_look_ahead_stop->empty()
-                        ? std::nullopt : std::optional(*record.blend_look_ahead_stop));
+    look_ahead_miss(*record.blend_look_ahead_stop);
     return;
   }
+  // A Stop of A is its own record; a blend it fenced is no miss.
+  const bool stopped = operation != nullptr && operation->stop_event_id().has_value();
   const bool eligible = record.blend_blocked_by_publication ? HasImmediateBlendSuccessor(record)
                                                             : AllowMotionBlend(attempt);
-  if (!eligible) return;
+  if (!eligible) {
+    // OD-652, no silent exact end: the next motion was blendable at A's Start
+    // but is not at its end (the walk now stops short of it). A next motion
+    // still blendable but held, stopping or faulted is the Stop's record.
+    if (stopped || record.blend_reported) return;
+    if (const auto stop = BlendLookAheadStop(record, *record.component_id, record.command_target_id.value_or("")))
+      look_ahead_miss(*stop);
+    return;
+  }
   auto reason = record.blend_blocked_by_publication ? link::P2BlendReasonCode::tree_not_there_yet
                                                     : link::P2BlendReasonCode::not_prepared_in_time;
   std::optional<link::ErrorDetailsPlanningFailureJoinFailure> join_failure;
@@ -6164,34 +6185,73 @@ void RunOwner::RecordUnarmedBlendEnd(const NodeRecord &record, const link::Submi
   // there can be no F13 for that attempt.
   const bool arm_pending = same_predecessor && prep->second.arm &&
       !prep->second.arm->operation_id && !prep->second.arm->disarming;
-  if (record.blend_arm_sent && !arm_pending) return;
+  if (record.blend_arm_sent && !arm_pending) {
+    // An admitted arm: the host answers with B's commit or a miss (F13). An
+    // arm the run owner withdrew (Disarm: a scene or B's motion changed) gets
+    // neither, so its reason is recorded here.
+    const bool host_answers = same_predecessor && prep->second.arm && !prep->second.arm->disarming;
+    if (host_answers || stopped || record.blend_reported || !record.blend_withdrawn) return;
+    RecordBlendMiss(attempt, *record.blend_withdrawn, operation_id, std::nullopt, true);
+    return;
+  }
+  const bool prepared = same_predecessor && prep->second.ready;
+  // B's preparation never started after this request: its inputs did not
+  // resolve, no scene revision was known, A was never seen executing, or the
+  // robot's preparation slot was busy.
+  const bool started = prep != preparations_.end() && prep->second.started_after == record.request;
+  if (!record.blend_blocked_by_publication && !started && !record.blend_withdrawn)
+    reason = link::P2BlendReasonCode::preparation_not_started;
   if (!record.blend_blocked_by_publication && arm_pending && prep->second.ready) {
     // OD-652: B was prepared and its arm sent; A ended exactly before the arm
     // was admitted, so B's send window passed. A pending admission is no
     // evidence of a preparation timeout.
     reason = link::P2BlendReasonCode::send_window_missed;
+  } else if (!record.blend_blocked_by_publication && !prepared && record.blend_withdrawn) {
+    // B's preparation was withdrawn (a scene or B's motion changed) and not
+    // ready again by A's end: that change is the reason.
+    reason = *record.blend_withdrawn;
   }
-  if (!record.blend_blocked_by_publication && !arm_pending && same_predecessor && prep->second.ready) {
-    // Standalone readiness does not say why the joined path was unsuitable.
+  if (!record.blend_blocked_by_publication && !arm_pending && prepared) {
     // Keep the preparation for Start even when the element supplied a miss.
-    if (!prep->second.join_miss) return;
-    reason = *prep->second.join_miss;
-    reason_node = prep->second.join_miss_node;
-    if (reason == link::P2BlendReasonCode::joined_path_unavailable) {
-      join_failure = prep->second.join_failure;
-      join_error = &prep->second.join_error;
+    if (prep->second.join_miss) {
+      reason = *prep->second.join_miss;
+      reason_node = prep->second.join_miss_node;
+      if (reason == link::P2BlendReasonCode::joined_path_unavailable) {
+        join_failure = prep->second.join_failure;
+        join_error = &prep->second.join_error;
+      }
+    } else if (prep->second.joined_path_ready) {
+      // OD-652, no silent exact end: B's joined path was ready but its arm
+      // was not sent before A ended (an I/O confirm read or the gap still
+      // pending): B's send window passed.
+      reason = link::P2BlendReasonCode::send_window_missed;
+    } else {
+      // B is ready standalone; the element found no joined path and named
+      // no check (OD-652: still a miss, never a silent exact end).
+      reason = link::P2BlendReasonCode::joined_path_unavailable;
     }
   }
-  const auto *assessment = record.rows.assessment.get();
-  const auto *operation = result.operation() != nullptr ? result.operation()
-      : assessment != nullptr ? assessment->operation() : nullptr;
-  if (operation != nullptr && operation->stop_event_id().has_value()) return;
-  std::optional<std::uint64_t> operation_id;
-  if (operation != nullptr && operation->operation_id() != 0U)
-    operation_id = operation->operation_id();
-  const bool prepared = same_predecessor && prep->second.ready;
+  if (stopped) return;
   RecordBlendMiss(attempt, reason, operation_id, std::nullopt, prepared, join_failure, reason_node, std::nullopt,
                   join_error != nullptr ? *join_error : TypedError());
+}
+
+std::optional<std::string> RunOwner::BlendLookAheadStop(const NodeRecord &record, const std::string_view component,
+                                                        const std::string_view target) const {
+  const auto &entries = LookAheadOf(record.slot);
+  const auto own = std::find_if(entries.begin(), entries.end(), [&](const LookAheadEntry &entry) {
+    return entry.component_id == component && entry.command_target_id == target;
+  });
+  if (own == entries.end()) return std::string();
+  const auto &visible = own->Visible(active_writers_);
+  if (visible.immediate_blend_successor) return std::nullopt;
+  return visible.stops_at;
+}
+
+void RunOwner::NoteBlendWithdrawn(const MotionPreparation &prep, const link::P2BlendReasonCode reason) {
+  if (prep.predecessor == nullptr) return;
+  if (auto *source = Node(*prep.predecessor); source != nullptr && source->request == prep.attempted_after)
+    source->blend_withdrawn = reason;
 }
 
 bool RunOwner::PreparationHeld(const MotionPreparation &prep) const {
@@ -6272,6 +6332,8 @@ bool RunOwner::HandlePreparationAnswer(const RequestRef request, const LinkFrame
       if (discard->value()->reason() == link::PreparationDiscardReason::stopped && prep.predecessor != nullptr)
         if (auto *source = Node(*prep.predecessor); source != nullptr && source->request == prep.attempted_after)
           source->blend_stopped = true;
+      if (discard->value()->reason() == link::PreparationDiscardReason::scene_changed)
+        NoteBlendWithdrawn(prep, link::P2BlendReasonCode::scene_changed_before_send);
       DiscardMotionPreparation(prep, prep.arm.has_value());
       return true;
     }
@@ -6367,6 +6429,7 @@ void RunOwner::PrepareImmediateMotions() {
   for (auto &[robot, prep] : preparations_) {
     if (prep.candidate == nullptr || prep.committed) continue;
     if (PreparationHeld(prep) || !SameSceneRevision(scene, *prep.scene)) {
+      if (!PreparationHeld(prep)) NoteBlendWithdrawn(prep, link::P2BlendReasonCode::scene_changed_before_send);
       DiscardMotionPreparation(prep);
       continue;
     }
@@ -6383,8 +6446,10 @@ void RunOwner::PrepareImmediateMotions() {
       });
       if (!current || current->target.component_id != prep.motion->target.component_id ||
           current->target.command_target_id != prep.motion->target.command_target_id ||
-          current->payload != prep.motion->payload || guard_moved)
+          current->payload != prep.motion->payload || guard_moved) {
+        NoteBlendWithdrawn(prep, link::P2BlendReasonCode::motion_changed_before_send);
         DiscardMotionPreparation(prep);
+      }
       else {
         prep.inputs_revision = inputs_revision;
         prep.attempted_inputs_revision = inputs_revision;
@@ -6418,6 +6483,11 @@ void RunOwner::PrepareImmediateMotions() {
       if (visible.window.empty() || prep.prepare || prep.discard || already_attempted ||
           scope_.held_nodes.contains(visible.window.front()))
         continue;
+      // An interrupt move starts from a preparation only when it is blended
+      // into (OD-659): its exact Start plans afresh (ConsumeMotionPreparation).
+      const bool blending = visible.immediate_blend_successor && source.blend_zone_m.has_value();
+      if (!blending && setup_.program->Node(visible.window.front())->interrupt_motion)
+        continue;
       prep.attempted_after = source.request;
       prep.attempted_scene = ReadSceneRevision(*scene);
       prep.attempted_inputs_revision = inputs_revision;
@@ -6434,7 +6504,7 @@ void RunOwner::PrepareImmediateMotions() {
       scene_in.scene_id = scene->scene_id()->string_view();
       link::PreparationBlendIn blend;
       link::PrepareMembersIn members;
-      if (visible.immediate_blend_successor && source.blend_zone_m) {
+      if (blending) {
         blend.blend_zone_m = *source.blend_zone_m;
         members.blend = &blend;
       }
@@ -6449,6 +6519,7 @@ void RunOwner::PrepareImmediateMotions() {
       out.body = {link::L1Request::target_prepare, &members};
       auto sent = requests_.Send(setup_.program_run_id, OutgoingRequest{out, true, true}, *this);
       if (const auto *request = std::get_if<RequestRef>(&sent)) {
+        prep.started_after = source.request;
         prep.prepare = *request;
         prep.awaiting_result = true;
         prep.candidate = &visible.window.front();
@@ -6521,12 +6592,14 @@ bool RunOwner::OnConfirmReadAnswer(const RequestRef request, const LinkFrame *fr
                                    [&](const ConfirmRead &entry) { return entry.request == request; });
     if (read == prep.confirm_reads.end())
       continue;
+    NodeCarry *carry = preparation_factory_->CarryOf(read->attempt.node_instance_id);
+    if (carry == nullptr || !carry->ahead.has_value() || carry->ahead->read != request) {
+      read->request.reset();
+      return false;  // the node took its own read over (entered meanwhile): its answers are its leaf's
+    }
     if (frame != nullptr && !frame->is_result() && frame->refusal() == nullptr)
       return true;  // accepted, or a fact before the result: the result follows (R1)
     read->request.reset();
-    NodeCarry *carry = preparation_factory_->CarryOf(read->attempt.node_instance_id);
-    if (carry == nullptr || !carry->ahead.has_value() || carry->ahead->read != request)
-      return true;  // the node took its own read over (entered meanwhile)
     // Judged as a value taken ahead is (AheadAnswerOf), then given back: the
     // node is not decided ahead; it reads again at its entry when B does not
     // commit. A refused or lost read gives no value.

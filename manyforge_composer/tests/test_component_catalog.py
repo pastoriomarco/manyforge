@@ -506,7 +506,13 @@ def test_robot_controller_entries_come_from_the_robot_controller_models() -> Non
 
 def test_sensor_entries_come_from_the_sensor_models() -> None:
     catalog = component_catalog(None)
-    [entry] = [entry for entry in catalog["entries"] if entry["kind"] == "sensor"]
+    sensors = [entry for entry in catalog["entries"] if entry["kind"] == "sensor"]
+    # Example scenarios add their own sensor rows; the models give these two.
+    assert sorted(entry["entryId"] for entry in sensors
+                  if entry["entryId"].startswith("model/")) == [
+        "model/manyforge.occupancy_map", "model/manyforge.pointcloud_source",
+    ]
+    [entry] = [e for e in sensors if e["entryId"] == "model/manyforge.pointcloud_source"]
     assert entry["entryId"] == "model/manyforge.pointcloud_source"
     assert entry["componentId"] == "pointcloud_source"
     assert entry["componentProfileId"] == "manyforge.pointcloud_source"
@@ -634,7 +640,7 @@ def test_the_assistant_model_is_offered_like_a_sensor(monkeypatch) -> None:
 
     entries = catalog_module._lane_free_entries(sources)
 
-    assert [entry["kind"] for entry in entries] == ["sensor", "assistant"]
+    assert sorted(entry["kind"] for entry in entries) == ["assistant", "sensor", "sensor"]
     entry = entries[-1]
     assert entry["entryId"] == "model/manyforge.assistant"
     assert entry["componentId"] == "assistant"

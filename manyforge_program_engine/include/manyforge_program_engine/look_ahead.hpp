@@ -34,8 +34,9 @@
 //   D38), not counted;
 // - at the motion that would exceed the window (`window_full`), not counted;
 // - at a motion of the robot whose end position is its result (Move until
-//   signal, Probe search, an active contact rule: `end_position`), counted;
-//   also at once when the executing motion is one;
+//   signal, Probe search: `end_position`), counted; also at once when the
+//   executing motion is one. A Move until signal with a zone whose end
+//   without a trip continues to the next node is none (OD-659);
 // - at a Parallel's entry, and at the end of a Parallel branch
 //   (`parallel_boundary`, at the Parallel);
 // - at the end of the root branch, and at the end of a loop body (Repeat:
@@ -113,7 +114,8 @@ struct LookAheadEntry {
   /// but a Parallel or a loop's end), and every leaf between them is a gap
   /// leaf (model §2.5 "Eligibility": not a motion, timing `in_flow`,
   /// `decide_ahead` or `confirm_at_blend`; the walk already stopped at
-  /// anything else). Not after an Inverter over an assumed success.
+  /// anything else). Not after an Inverter over an assumed success, and
+  /// never a Probe search.
   bool immediate_blend_successor{false};
   /// S5.1/S5.2: with `immediate_blend_successor`, the leaves between A and
   /// `window.front()`, in tree order: the gap an arm carries (model §2.5).

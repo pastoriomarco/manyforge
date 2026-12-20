@@ -1,0 +1,24 @@
+{
+  "ur5e_robotiq_2f_85": {
+    "source": "Derived per-joint values documented in manyforge_example_models/models/ur5e/README.md (Joint acceleration limits); UR publishes none",
+    "joints": {
+      "shoulder_pan_joint": 7.5,
+      "shoulder_lift_joint": 2.0,
+      "elbow_joint": 10.0,
+      "wrist_1_joint": 10.0,
+      "wrist_2_joint": 10.0,
+      "wrist_3_joint": 10.0
+    }
+  },
+  "uf850_xarm_gripper": {
+    "source": "xarm_ros2 xarm_moveit_config/config/uf850/joint_limits.yaml, max_acceleration 10.0 on every joint",
+    "joints": {
+      "joint1": 10.0,
+      "joint2": 10.0,
+      "joint3": 10.0,
+      "joint4": 10.0,
+      "joint5": 10.0,
+      "joint6": 10.0
+    }
+  }
+}

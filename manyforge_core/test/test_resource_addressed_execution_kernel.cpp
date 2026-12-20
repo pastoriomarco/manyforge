@@ -23237,6 +23237,116 @@ TEST(ResourceAddressedExecutionKernelTest, BlendAcceptanceOrdersStopAndDoesNotPr
   }
 }
 
+// OD-662: a blend armed before its source's first published progress report
+// stays pending and unfenced; that report captures the source and the blend
+// joins. A source that ends first is a clean miss; a Stop fences the waiting
+// blend and works as before. Through the production take-over path.
+TEST(ResourceAddressedExecutionKernelTest, BlendArmedBeforeTheSourcesFirstReportWaitsForIt) {
+  enum class Case { kReported, kSourceEnded, kStop };
+  for (const auto which : {Case::kReported, Case::kSourceEnded, Case::kStop}) {
+    SCOPED_TRACE(static_cast<int>(which));
+    FakeClock clock;
+    ManualScheduler scheduler;
+    FakeParticipantEngine engine;
+    FakeOperationJournal journal;
+    engine.supports_motion_replacement = true;
+    engine.scheduled_replacement = true;
+    engine.joined_ready = true;
+    auto row = registration(
+        make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular), engine,
+        false, {}, false, false, true);
+    row.motion_takeover_preparation_budget_s = 1.0;
+    MotionInterruptStopProfileDTO hard;
+    hard.profile_id = "blend_hard";
+    hard.stop_mode = MotionInterruptStopMode::kHardDeceleration;
+    hard.jerk_limits_enabled = false;
+    row.default_operator_stop_profile = hard;
+    row.default_fault_stop_profile = hard;
+    ResourceAddressedExecutionKernelConfig config{kTestApplicationStartId, CellId("cell.test"), 8U};
+    config.manager_liveness_required_set = EmptyManagerLivenessSet();
+    auto kernel = make_uncaptured_kernel({row}, clock, scheduler, journal, std::move(config));
+    ASSERT_TRUE(claim_program_execution(*kernel).ok());
+    ASSERT_TRUE(kernel->register_program_run_capture(takeover_capture({3U, 9U, 5U, 10U})).ok());
+    start_program_motion(*kernel);
+    const auto a = kernel->execute(takeover_intent(0U, "blend.source"));
+    ASSERT_TRUE(a.ok()) << ErrorJson(a.error());
+    engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+    const auto source = a.value().operation_id;
+    auto plan = takeover_intent(1U, "blend.prepare");
+    plan.participants.front().execution_scope.reset();
+    // B's preparation finished before A's first report (live: A itself
+    // adopted at a blend, B prepared at that hand-over): no cut has passed,
+    // so the built joined path is ready; the arm below checks it.
+    if (which == Case::kReported) engine.joined_status = PreparedJoin::kSourceUnreported;
+    const auto ready = kernel->prepare_motion(plan, 7U, source, ProgramNodeInstanceId("move.1"), {}, 0.02);
+    engine.joined_status.reset();
+    ASSERT_TRUE(ready.ok()) << ErrorJson(ready.error());
+    ASSERT_EQ(ready.value().status, PreparedJoin::kReady);
+
+    // A sent, no progress report yet: B arms and waits, unfenced, uncaptured.
+    engine.replacement_source_awaits_report.store(true);
+    auto token = std::make_shared<ExecutionDispatchToken>();
+    const auto b = kernel->arm_motion(takeover_intent(1U, "blend.arm"), 7U, source, token);
+    ASSERT_TRUE(b.ok()) << ErrorJson(b.error());
+    const auto successor = b.value().operation_id;
+    ASSERT_TRUE(kernel->reconcile_subordinate_state().ok());
+    EXPECT_GE(engine.await_replacement_source_calls.load(), 1);
+    EXPECT_EQ(engine.capture_replacement_source_calls.load(), 0);
+    EXPECT_FALSE(engine.replacement_request);
+    EXPECT_EQ(token->state(), ExecutionDispatchToken::State::kReserved);
+    EXPECT_EQ(kernel->blend_disposition(successor, token), BlendDisposition::kWaiting);
+
+    if (which == Case::kSourceEnded) {
+      engine.emit_transition(ExecutionState::kExecuting, ExecutionState::kCompleted);
+      ASSERT_TRUE(kernel->reconcile_subordinate_state().ok());
+      EXPECT_EQ(engine.capture_replacement_source_calls.load(), 0);
+      EXPECT_FALSE(engine.replacement_request);
+      EXPECT_FALSE(token->TryAdmit());
+      EXPECT_EQ(kernel->blend_disposition(successor, token), BlendDisposition::kMissed);
+      // The miss names its cause: A's controller state never confirmed the
+      // cut (the host records controller_state_unconfirmed).
+      EXPECT_EQ(token->refusal(), ErrorReason::stale_controller_state);
+      EXPECT_FALSE(kernel->get_operation_state(successor).ok());
+      const auto ended = kernel->get_operation_state(source);
+      ASSERT_TRUE(ended.ok());
+      EXPECT_EQ(ended.value().state, OperationStateKind::kCompleted);
+      EXPECT_FALSE(ended.value().preemption);
+      continue;
+    }
+    if (which == Case::kStop) {
+      const auto stopped = kernel->stop_all({{TestRequestKey("blend.await.stop"), "test"}, {}});
+      ASSERT_EQ(stopped.covered.size(), 1U);
+      EXPECT_EQ(stopped.covered.front().operation_id, source);
+      EXPECT_FALSE(token->TryAdmit());
+      ASSERT_TRUE(kernel->reconcile_subordinate_state().ok());
+      EXPECT_EQ(engine.capture_replacement_source_calls.load(), 0);
+      EXPECT_EQ(kernel->blend_disposition(successor, token), BlendDisposition::kStopped);
+      EXPECT_FALSE(kernel->get_operation_state(successor).ok());
+      EXPECT_EQ(engine.replacement_owner_commits, 0);
+      continue;
+    }
+
+    // The first report wakes the hand-over: captured, prepared, joined.
+    engine.emit_replacement_source_reported();
+    ASSERT_TRUE(kernel->reconcile_subordinate_state().ok());
+    EXPECT_EQ(engine.capture_replacement_source_calls.load(), 1);
+    ASSERT_TRUE(engine.replacement_request);
+    EXPECT_EQ(engine.replacement_request->replacement->blend_token, token);
+    ASSERT_TRUE(kernel->reconcile_subordinate_state().ok());
+    ASSERT_TRUE(engine.replacement_snapshot);
+    ASSERT_TRUE(token->TryAdmit());
+    ASSERT_EQ(token->ObserveBlendResponse(true), ExecutionDispatchToken::BlendDecision::kAccepted);
+    engine.deliver_event(KernelEvent{KernelEventType::kParticipantPrepared,
+        engine.replacement_snapshot->execution_id, 0, {}, {}, std::nullopt,
+        {{"phase", "replacement_commit_safe_point"}}});
+    EXPECT_EQ(kernel->blend_disposition(successor, token), BlendDisposition::kCommitted);
+    EXPECT_EQ(engine.replacement_owner_commits, 1);
+    const auto joined = kernel->get_operation_state(successor);
+    ASSERT_TRUE(joined.ok());
+    EXPECT_EQ(joined.value().state, OperationStateKind::kExecuting);
+  }
+}
+
 // OD-651 round 2: the fences that compete for an armed blend's token (a
 // confirm miss at B's send, a Stop, a Disarm, a scale change), through the
 // real Kernel to the disposition the host's F13 reads (FinishBlend): in every
@@ -25366,10 +25476,14 @@ struct IoRuleIntegrationFixture final {
                                     std::optional<std::size_t> success_through_index = {},
                                     bool controller_cancel_entry = false,
                                     bool independent_companion = false,
-                                    std::optional<double> takeover_budget_s = std::nullopt) {
+                                    std::optional<double> takeover_budget_s = std::nullopt,
+                                    bool blendable = false) {
     second_is_fault_ = second_is_fault;
-    auto resolved = controller_cancel_entry ? registration_with_collision_cancel(binding, engine)
-                                            : registration(binding, engine);
+    // A robot that joins paths (OD-659 tests) also needs a blend-compatible
+    // controlled Stop stage: soft on path that may finish a short path.
+    auto resolved = controller_cancel_entry
+                        ? registration_with_collision_cancel(binding, engine)
+                        : registration(binding, engine, false, {}, false, false, blendable);
     // A robot that allows a moving take-over (OD-223 tests).
     // The robot's engine must support the moving replacement as well, as in
     // the other moving take-over tests.
@@ -25380,6 +25494,18 @@ struct IoRuleIntegrationFixture final {
     profile = *resolved.default_operator_stop_profile;
     profile.profile_id = "io.search.nominal";
     profile.allow_natural_completion_on_short_path = false;
+    // A robot that joins paths (OD-659 tests): scheduled replacement, a
+    // joined path ready, blend-compatible default Stop profiles.
+    if (blendable) {
+      engine.scheduled_replacement = true;
+      engine.joined_ready = true;
+      MotionInterruptStopProfileDTO hard;
+      hard.profile_id = "blend_hard";
+      hard.stop_mode = MotionInterruptStopMode::kHardDeceleration;
+      hard.jerk_limits_enabled = false;
+      resolved.default_operator_stop_profile = hard;
+      resolved.default_fault_stop_profile = hard;
+    }
     IoConditionDefinitionDTO expression;
     expression.inputs.push_back(
         {program_io_descriptor().signal_id, IoConditionValueKind::kBoolean});
@@ -29179,6 +29305,54 @@ TEST(ResourceAddressedExecutionKernelTest,
                 .io_rule_outcomes.front()
                 .terminal_cause,
             MotionExecutionTerminalCause::kSignalTrip);
+}
+
+// OD-659: a Move until signal blended into the next move ends without a trip
+// at the hand-over: its outcome is `no_signal_trip` there and its rule
+// retires; a later signal is the next move's and stops nothing of A.
+TEST(ResourceAddressedExecutionKernelTest, IoRuleBlendSourceEndsWithoutATripAtTheHandover) {
+  IoRuleIntegrationFixture fixture(false, false, 18, false, false, false, false, 0, {}, {}, false,
+                                   false, 1.0, true);
+  ASSERT_NO_FATAL_FAILURE(StartRuleTakeoverRun(fixture));
+  const auto a = ExecuteTakeoverMotion(fixture, 0U, "io.blend.source",
+                                       MotionInterruptActivationMode::kRequireInactiveAtArm);
+  ASSERT_TRUE(a.ok()) << ErrorJson(a.error());
+  const auto source = a.value().operation_id;
+  const auto old_registration = RuleRegistration(fixture, source);
+  ASSERT_TRUE(old_registration);
+  auto plan = takeover_intent(1U, "io.blend.prepare");
+  plan.participants.front().execution_scope.reset();
+  const auto ready =
+      fixture.kernel->prepare_motion(plan, 7U, source, ProgramNodeInstanceId("move.1"), {}, 0.02);
+  ASSERT_TRUE(ready.ok()) << ErrorJson(ready.error());
+  ASSERT_EQ(ready.value().status, PreparedJoin::kReady);
+  auto token = std::make_shared<ExecutionDispatchToken>();
+  const auto b = fixture.kernel->arm_motion(takeover_intent(1U, "io.blend.arm"), 7U, source, token);
+  ASSERT_TRUE(b.ok()) << ErrorJson(b.error());
+  const auto successor = b.value().operation_id;
+  ASSERT_TRUE(fixture.kernel->reconcile_subordinate_state().ok());
+  ASSERT_TRUE(fixture.engine.replacement_snapshot);
+  ASSERT_TRUE(token->TryAdmit());
+  // A still watches until the hand-over.
+  EXPECT_EQ(ServiceRuleState(fixture, *old_registration), IoRuleRegistrationState::kArmed);
+  ASSERT_EQ(token->ObserveBlendResponse(true), ExecutionDispatchToken::BlendDecision::kAccepted);
+  const auto execution = fixture.engine.replacement_snapshot->execution_id;
+  fixture.engine.deliver_event(KernelEvent{KernelEventType::kParticipantPrepared, execution, 0, {}, {},
+                                           std::nullopt, {{"phase", "replacement_preparation"}}});
+  fixture.engine.deliver_event(KernelEvent{KernelEventType::kParticipantPrepared, execution, 0, {}, {},
+                                           std::nullopt, {{"phase", "replacement_commit_safe_point"}}});
+  EXPECT_EQ(fixture.kernel->blend_disposition(successor, token), BlendDisposition::kCommitted);
+  const auto ended = fixture.kernel->get_operation_state(source).value();
+  EXPECT_EQ(ended.state, OperationStateKind::kCompleted);
+  ASSERT_EQ(ended.participants.front().io_rule_outcomes.size(), 1U);
+  const auto& outcome = ended.participants.front().io_rule_outcomes.front();
+  EXPECT_EQ(outcome.terminal_cause, MotionExecutionTerminalCause::kNoSignalTrip);
+  EXPECT_EQ(outcome.evidence.state, IoRuleRegistrationState::kRetired);
+  EXPECT_EQ(ServiceRuleState(fixture, *old_registration), IoRuleRegistrationState::kRetired);
+  ASSERT_TRUE(fixture.Publish(2, true).ok());
+  ASSERT_TRUE(fixture.kernel->ProcessIoRuleEvidence().ok());
+  EXPECT_EQ(fixture.engine.translate_stop_stage_calls, 0);
+  EXPECT_EQ(fixture.kernel->get_operation_state(successor).value().state, OperationStateKind::kExecuting);
 }
 
 // Signal already active at the send, "must be inactive at start": the

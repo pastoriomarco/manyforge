@@ -35,6 +35,7 @@ import {
 import { DraftTextInput, DraftTextarea } from '../common/DraftInputs';
 import {
   defaultMotionPoseValue,
+  defaultSceneShapeValue,
   ProgramManualFillPreviewContext,
   ProgramSpecializedEditor,
   isMotionReferenceSchema,
@@ -222,6 +223,8 @@ export function defaultSchemaValue(schema: CatalogJsonSchema): JsonValue {
   if (schema.enum?.length) return schema.enum[0] as JsonValue;
   const pose = defaultMotionPoseValue(schema);
   if (pose !== undefined) return pose;
+  const shape = defaultSceneShapeValue(schema);
+  if (shape !== undefined) return shape;
   if (schema.type === 'boolean') return false;
   if (schema.type === 'number' || schema.type === 'integer') return 0;
   if (schema.type === 'array') return [];
@@ -360,7 +363,23 @@ function FixedTupleEditor({
   onInvalidChange,
 }: ProgramSchemaValueEditorProps) {
   const length = schema.minItems ?? schema.maxItems ?? 0;
-  const values = Array.isArray(value) ? value : Array.from({ length }, () => 0);
+  // A stored list shorter than the tuple (e.g. one just added as []) leaves its
+  // missing positions empty; the tuple commits once every position holds a number.
+  const fromValue = (current: JsonValue | undefined): Array<number | undefined> => (
+    Array.isArray(current)
+      ? Array.from({ length }, (_unused, index) => (
+        typeof current[index] === 'number' ? current[index] as number : undefined))
+      : Array.from({ length }, () => 0)
+  );
+  const [values, setValues] = useState(() => fromValue(value));
+  const [seen, setSeen] = useState(value);
+  if (seen !== value && JSON.stringify(seen) !== JSON.stringify(value)) {
+    setSeen(value);
+    setValues(fromValue(value));
+  }
+  const complete = (candidate: Array<number | undefined>): candidate is number[] => (
+    candidate.every((item) => item !== undefined)
+  );
   const labels = numericLabels(path, length);
   const { firstError, report } = useChildErrors();
   useInvalidReport(firstError, onInvalidChange);
@@ -386,13 +405,16 @@ function FixedTupleEditor({
                   );
                   if (itemMessage) return itemMessage;
                   candidate[index] = Number(text);
-                  return firstCatalogSchemaValidationMessage(schema, candidate, path);
+                  return complete(candidate)
+                    ? firstCatalogSchemaValidationMessage(schema, candidate, path)
+                    : null;
                 }}
                 onInvalidChange={(message) => report(String(index), message)}
                 onCommit={(text) => {
                   const candidate = [...values];
                   candidate[index] = Number(text);
-                  onCommit(candidate);
+                  setValues(candidate);
+                  if (complete(candidate)) onCommit(candidate);
                 }}
               />
             </SourceableLeaf>

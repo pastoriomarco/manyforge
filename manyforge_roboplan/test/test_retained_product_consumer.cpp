@@ -7248,7 +7248,11 @@ TEST(RetainedProductCrossConsumer,
   core::RuntimeCollisionQuerySession session(
       {arm_joint_names, arm_joint_names, home, std::move(indices), {}},
       *mesh_projection, runtime_engine, 100'000'000);
-  const auto prepare_error = session.prepare(session.acquire_bundle());
+  // prepare() binds the policy slot acquire_bundle() reads, so the initial
+  // bundle comes from the publisher, as in the Kernel.
+  const auto initial_bundle = mesh_projection->published_runtime_collision_query_bundle();
+  ASSERT_NE(initial_bundle, nullptr);
+  const auto prepare_error = session.prepare(initial_bundle);
   ASSERT_FALSE(prepare_error.has_value()) << core::ErrorJson(*prepare_error);
 
   const auto body_id = core::CollisionBodyId("scene/new-mesh/shape/0");
@@ -7271,6 +7275,19 @@ TEST(RetainedProductCrossConsumer,
   const auto tick = [&] {
     clock.advance(period);
     scheduler.advance_to(clock.now());
+  };
+  // A synchronous read (snapshot()) publishes the new base world at once;
+  // the session's policy slot follows on the projection's builder pass
+  // (publish_runtime_collision_policies), and until then the monitor keeps
+  // the previous complete world. Wait for that pass before ticking.
+  const auto await_session_world = [&](const core::CollisionWorldSnapshotPtr& world) {
+    for (const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+         std::chrono::steady_clock::now() < deadline;
+         std::this_thread::sleep_for(std::chrono::milliseconds(1))) {
+      const auto bundle = session.acquire_bundle();
+      if (bundle && bundle->world == world) return true;
+    }
+    return false;
   };
   monitor.start();
   tick();
@@ -7331,6 +7348,7 @@ f 5 7 8
   ASSERT_NE(std::find_if(added_world->bodies.begin(), added_world->bodies.end(),
                          [&](const auto& body) { return body.body_id == body_id; }),
             added_world->bodies.end());
+  ASSERT_TRUE(await_session_world(added_world));
   tick();
   ASSERT_EQ(ticks.size(), 2U);
   EXPECT_EQ(ticks.back().engine_status, core::CollisionEngineStatus::kOk);
@@ -7350,6 +7368,7 @@ f 5 7 8
   const auto moved_world = mesh_projection->snapshot();
   ASSERT_NE(moved_world, nullptr);
   EXPECT_GT(moved_world->revision.revision_id, added_world->revision.revision_id);
+  ASSERT_TRUE(await_session_world(moved_world));
   tick();
   ASSERT_EQ(ticks.size(), 3U);
   EXPECT_EQ(ticks.back().engine_status, core::CollisionEngineStatus::kOk);

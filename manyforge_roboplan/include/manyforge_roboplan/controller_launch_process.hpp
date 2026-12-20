@@ -220,7 +220,7 @@ inline constexpr std::size_t kLaunchOutputTailBytes = 4096U;
 /// One started launch process. Its own process group holds the whole
 /// `ros2 launch` tree; stopping signals the group. On parent death the canonical
 /// Mock/Isaac controller launch roles receive SIGINT, other roles SIGTERM
-/// (PR_SET_PDEATHSIG; starts happen on the supervisor's long-lived thread).
+/// (PR_SET_PDEATHSIG; starts happen on the process-wide ChildSpawnThread).
 /// Its controllers are loaded by the execution host (`controller_load`), not
 /// by processes of the launch.
 

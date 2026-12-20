@@ -34,3 +34,10 @@ Provenance:
 Licensing:
 - See `licenses/Universal_Robots_ROS2_Description.LICENSE`
 - See `licenses/ros2_robotiq_gripper.LICENSE`
+
+## Joint acceleration limits
+
+The arm joints carry the same `acceleration` values as the bare model `../ur10e`
+(`<limit acceleration>`); the derivation and its caveats are in the
+"Joint acceleration limits" section of `../ur10e/README.md`. The gripper joints
+declare none.

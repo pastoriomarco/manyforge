@@ -94,8 +94,12 @@ std::unique_ptr<IoSignalSubsystem> service(FakeClock& clock) {
   return signals;
 }
 
+/// An unknown state carries its typed cause (UpdateRuleStates refuses one
+/// without).
 Result<void> rule_state(IoSignalSubsystem& signals, IoGlobalRuleState state, std::uint64_t sequence) {
-  std::vector<IoRuleStateSlotDTO> states{{1U, state, sequence, std::nullopt}};
+  std::optional<ErrorDTO> reason;
+  if (state == IoGlobalRuleState::kUnknown) reason = MakeError("io_rule_source_disabled");
+  std::vector<IoRuleStateSlotDTO> states{{1U, state, sequence, std::move(reason)}};
   return signals.UpdateRuleStates(states);
 }
 

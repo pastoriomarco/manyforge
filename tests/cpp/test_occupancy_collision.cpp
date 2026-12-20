@@ -7,6 +7,7 @@
 // its depth is the deepest over every occupied leaf; a mesh is its surface;
 // an empty or far map changes nothing.
 
+#include <execinfo.h>
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <unistd.h>
@@ -19,6 +20,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
@@ -67,8 +69,26 @@
 namespace {
 thread_local bool counting_allocations = false;
 thread_local std::size_t counted_allocations = 0U;
-inline void note_allocation() noexcept {
-  if (counting_allocations) ++counted_allocations;
+// Opt-in diagnosis (MANYFORGE_ALLOC_TRACE=1): the first 40 counted
+// allocations print their size and a raw backtrace to stderr. The tracer's own
+// allocations are neither counted nor traced.
+thread_local bool tracing_allocation = false;
+inline void note_allocation(std::size_t size) noexcept {
+  if (!counting_allocations || tracing_allocation) return;
+  ++counted_allocations;
+  static const bool trace = [] {
+    const char* value = std::getenv("MANYFORGE_ALLOC_TRACE");
+    return value != nullptr && value[0] == '1';
+  }();
+  if (!trace || counted_allocations > 40U) return;
+  tracing_allocation = true;
+  char line[64];
+  const int length = std::snprintf(line, sizeof line, "== allocation %zu: %zu bytes\n",
+                                   counted_allocations, size);
+  if (length > 0) (void)!::write(2, line, static_cast<std::size_t>(length));
+  void* frames[48];
+  ::backtrace_symbols_fd(frames, ::backtrace(frames, 48), 2);
+  tracing_allocation = false;
 }
 }  // namespace
 
@@ -81,28 +101,28 @@ void* __libc_memalign(std::size_t, std::size_t);
 void __libc_free(void*);
 
 void* malloc(std::size_t size) noexcept {
-  note_allocation();
+  note_allocation(size);
   return __libc_malloc(size);
 }
 void* calloc(std::size_t count, std::size_t size) noexcept {
-  note_allocation();
+  note_allocation(count * size);
   return __libc_calloc(count, size);
 }
 void* realloc(void* memory, std::size_t size) noexcept {
-  note_allocation();
+  note_allocation(size);
   return __libc_realloc(memory, size);
 }
 void free(void* memory) noexcept { __libc_free(memory); }
 void* aligned_alloc(std::size_t alignment, std::size_t size) noexcept {
-  note_allocation();
+  note_allocation(size);
   return __libc_memalign(alignment, size);
 }
 void* memalign(std::size_t alignment, std::size_t size) noexcept {
-  note_allocation();
+  note_allocation(size);
   return __libc_memalign(alignment, size);
 }
 int posix_memalign(void** out, std::size_t alignment, std::size_t size) noexcept {
-  note_allocation();
+  note_allocation(size);
   void* memory = __libc_memalign(alignment, size);
   if (memory == nullptr) return ENOMEM;
   *out = memory;
@@ -549,7 +569,10 @@ TEST(OccupancyRig, TheDeepestLeafOverEveryGeometryWinsInCanonicalPairOrder) {
       }
       auto source = std::make_shared<MapSource>();
       source->publish(tree_of(in_map));
-      const auto world = rig.world(source, non_identity ? turned : core::Pose3DTO{});
+      // Another map pose is other world content: another revision (the
+      // rig's engines share one scene cache, keyed by revision).
+      const auto world =
+          rig.world(source, non_identity ? turned : core::Pose3DTO{}, non_identity ? 2U : 1U);
       const auto engine = rig.engine();
 
       // Validation: the pair's evidence is its deepest leaf over both boxes.
@@ -684,7 +707,10 @@ TEST(OccupancyRig, AVoxelInsideAClosedMeshIsNotReportedAsMoveItDoes) {
   EXPECT_NE(observation_of(tick, arm_map), nullptr);
 
   // The experimental hull mode fills the link's mesh: the voxel is inside.
+  // Its own scene cache: bound (the carried mesh loaded) before its tick.
   const auto hull_engine = rig.engine(/*hulls=*/true);
+  ASSERT_EQ(hull_engine->prepare_runtime_snapshot(world),
+            core::RuntimeCollisionQueryPrepareStatus::kReady);
   const auto hull_tick = hull_engine->check_runtime(
       world, {height, 0, 50'000'000, core::CollisionDistanceRequestMode::kNone, {}});
   EXPECT_NE(observation_of(hull_tick, shell_link), nullptr);
@@ -783,6 +809,9 @@ TEST(OccupancyRig, ATickAndTwoValidatorsShareOneRealPinThroughRetirement) {
   const coal::OcTree* const pinned_tree = pinned->collision;
   const auto pinned_boxes = pinned_tree->toBoxes().size();
   const auto tick_engine = rig.engine();
+  // The tick never loads resources: its scene is bound first, as when armed.
+  ASSERT_EQ(tick_engine->prepare_runtime_snapshot(world),
+            core::RuntimeCollisionQueryPrepareStatus::kReady);
   const auto first = rig.engine();
   const auto second = rig.engine();
 
@@ -1111,6 +1140,9 @@ TEST(OccupancyRig, DistinctPinnedRevisionsStayCheckableWhileTheMapTurnsOver) {
   std::array<std::unique_ptr<ManyForgeCollisionEngine>, 3> engines{rig.engine(), rig.engine(),
                                                                    rig.engine()};
   const auto tick_engine = rig.engine();
+  // The tick never loads resources: its scene is bound first, as when armed.
+  ASSERT_EQ(tick_engine->prepare_runtime_snapshot(world),
+            core::RuntimeCollisionQueryPrepareStatus::kReady);
 
   std::atomic<int> failures{0};
   std::latch started(4);  // One completed check by each validator and the tick.
@@ -1192,6 +1224,8 @@ TEST(OccupancyRig, ALoadMaskedViewIsWhatTheEngineChecks) {
   auto gated = std::make_shared<GatedSource>(real.source);
   const auto world = rig.world(gated);
   const auto engine = rig.engine();
+  ASSERT_EQ(engine->prepare_runtime_snapshot(world),
+            core::RuntimeCollisionQueryPrepareStatus::kReady);
   const std::array<double, 1> pressed{kPressed};
   const core::RuntimeCollisionQueryRequest plain{pressed, 0, 50'000'000,
                                                  core::CollisionDistanceRequestMode::kNone, {}};
@@ -1233,6 +1267,8 @@ TEST(OccupancyRig, AQueryTakesAndReleasesItsMapPinUnderTheSceneLock) {
   ASSERT_EQ(real.insert({{0.0, 0.0, -0.005}}), occupancy::Error::kNone);
   const auto world = rig.world(real.source);
   const auto engine = rig.engine();
+  ASSERT_EQ(engine->prepare_runtime_snapshot(world),
+            core::RuntimeCollisionQueryPrepareStatus::kReady);
   std::vector<std::thread> joined_later;
   std::atomic<int> probes{0};
   std::atomic<int> lock_free{0};
@@ -1266,6 +1302,9 @@ TEST(OccupancyRig, OneEngineHoldsOneRevisionHoweverManyThreadsQueryIt) {
   ASSERT_EQ(real.insert({{0.0, 0.0, -0.005}}), occupancy::Error::kNone);
   const auto world = rig.world(real.source);
   const auto engine = rig.engine();
+  // The tick never loads resources: its scene is bound first, as when armed.
+  ASSERT_EQ(engine->prepare_runtime_snapshot(world),
+            core::RuntimeCollisionQueryPrepareStatus::kReady);
   std::atomic<int> failures{0};
   std::latch started(2);
   int refused = 0;

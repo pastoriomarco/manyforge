@@ -328,6 +328,9 @@ table ArmMembers {
   triggers:[TriggerRequest] (omittable, capacity: 8);
   confirm:[ArmConfirm] (omittable, capacity: "runtime:armed_items");
   effects:[ArmEffect] (omittable, capacity: "runtime:armed_items");
+  /// An interrupt move's Mock lane input script, as SubmitMembers (the arm
+  /// is B's first Start).
+  mock_simulation:MockIoNodeStart (omittable);  // OD-496 (18): signals runtime:io_signals
 }
 
 /// Disarm addresses the arm request, before B is sent.
@@ -787,12 +790,15 @@ table IoQueryTargetResult {
 /// Closed blend reason and status shared with the Program status projection.
 /// OD-652: a refusal at B's send names the class of the check that refused
 /// it (appended codes); `send_refused` for one no class names;
-/// `not_prepared_in_time` only when B was not prepared by the send point.
+/// `not_prepared_in_time` only when B's preparation started and was not ready
+/// by the send point; `preparation_not_started` when it never started (B's
+/// inputs did not resolve, no scene revision yet, A ended before it was
+/// executing, or the robot's preparation slot was busy).
 enum P2BlendReasonCode : ubyte {
   look_ahead_stopped, tree_not_there_yet, not_prepared_in_time, joined_path_in_collision,
   value_changed_too_late, speed_changed_before_commit, joined_path_unavailable, controller_rejected,
   scene_changed_before_send, collision_monitoring_changed_before_send, send_window_missed,
-  controller_state_unconfirmed, motion_changed_before_send, send_refused
+  controller_state_unconfirmed, motion_changed_before_send, send_refused, preparation_not_started
 }
 table P2BlendReason {
   code:P2BlendReasonCode;

@@ -555,6 +555,7 @@ TEST_F(CellValueSourceTest, BeforeAnyScenarioOneInformationLineAndNoSource) {
 
 // A creation from older host reads drops (test_a_creation_from_older_host_reads_drops).
 TEST_F(CellValueSourceTest, AFollowAskedForDuringAnotherRunsAfterItAndOlderReadsDrop) {
+  Hold();             // the host's F8 catalog of publication 5 (OD-650 round 4)
   source_->Follow();  // reads in flight
   source_->Follow();  // asked for meanwhile: runs after the first
   Pump();

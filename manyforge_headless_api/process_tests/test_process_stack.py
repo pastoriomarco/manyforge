@@ -2427,12 +2427,14 @@ def test_lane_free_cell_runs_a_program_with_data_exchange_a_wait_and_a_stop(
                 (state,) = [row for row in _component_states(stack.execution_run_root)
                             if row["component_id"] == "station"]
                 if kept:
-                    # Kept by the host with its adapter and state: no
-                    # prepare or enable. A replaced component is a finding.
-                    assert state["lifecycle"] == "enabled", state
+                    # Kept by the host: Load disables it and, still
+                    # prepared, does not prepare it again (OD-488 (28),
+                    # OD-599 (2)). A replaced component is a finding.
+                    assert state["lifecycle"] == "prepared", state
+                    assert state["last_action"]["action"] == "disable", state
                 else:
                     _run_component_action(stack.execution_run_root, "station", "prepare")
-                    _run_component_action(stack.execution_run_root, "station", "enable")
+                _run_component_action(stack.execution_run_root, "station", "enable")
                 return composer.program_applied()
 
             def start(scenario_id: str, applied: dict) -> int:
@@ -2448,12 +2450,21 @@ def test_lane_free_cell_runs_a_program_with_data_exchange_a_wait_and_a_stop(
                 started = _started_run(*_runner_command_end(headless, reply, timeout_seconds=10.0))
                 return started["capture"]["program_run_id"]
 
-            def exchanges(run_id: int) -> list[dict]:
-                page = headless.history(params=(
-                    ("application_start_id", stack.application_start_id),
-                    ("program_run_id", str(run_id)),
-                    ("event_types", "data_exchange_finished"),
-                ))
+            def exchanges(run_id: int, count: int) -> list[dict]:
+                # History follows the run asynchronously (the execution
+                # host's events are ingested after the run state moves):
+                # wait for the expected number of records.
+                deadline = time.monotonic() + 10.0
+                while True:
+                    page = headless.history(params=(
+                        ("application_start_id", stack.application_start_id),
+                        ("program_run_id", str(run_id)),
+                        ("event_types", "data_exchange_finished"),
+                    ))
+                    if len(page["events"]) >= count:
+                        break
+                    assert time.monotonic() < deadline, page
+                    time.sleep(0.05)
                 return sorted(
                     (headless.history_detail(row["sequence"])["event"]["payload"]["journal_payload"]
                      for row in page["events"]),
@@ -2489,14 +2500,15 @@ def test_lane_free_cell_runs_a_program_with_data_exchange_a_wait_and_a_stop(
                 "group_ids": ["all"],
                 "reason": "lane-free Stop during the wait",
             })
-            _runner_command_succeeded(composer, stopped)
+            # A selection Stop is answered by the Kernel's acceptance, not a runner row.
+            assert stopped["ok"] is True, stopped
             assert runs.wait_held_or_ended(composer, run_id) == "held"
             # Held, the run does not write.
-            assert [row["node_instance_id"] for row in exchanges(run_id)] == ["cell.read"]
+            assert [row["node_instance_id"] for row in exchanges(run_id, 1)] == ["cell.read"]
             runs.resume_all(composer, run_id)
             terminal = ended(run_id)
             assert terminal["state"] == "succeeded", terminal
-            read_record, write_record = exchanges(run_id)
+            read_record, write_record = exchanges(run_id, 2)
             assert read_record["node_instance_id"] == "cell.read", read_record
             assert write_record["node_instance_id"] == "cell.write", write_record
             for record in (read_record, write_record):
@@ -2511,7 +2523,7 @@ def test_lane_free_cell_runs_a_program_with_data_exchange_a_wait_and_a_stop(
             run_id = start("lane_free_process_reloaded", applied)
             terminal = ended(run_id)
             assert terminal["state"] == "succeeded", terminal
-            assert [row["node_instance_id"] for row in exchanges(run_id)] == ["cell.read_again"]
+            assert [row["node_instance_id"] for row in exchanges(run_id, 1)] == ["cell.read_again"]
 
 
 _PERCEPTION_SKIP = pytest.mark.skipif(

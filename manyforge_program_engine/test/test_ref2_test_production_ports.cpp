@@ -288,7 +288,8 @@ using manyforge::link::schema_json::FindMember;
 
 /// `parameters` (an AbsoluteMove) for `node_id`: an interrupt move
 /// (motion.move_until_signal, motion.probe_search) has no target mode, no
-/// references, no automatic retry, preemption or blend members, and its goal
+/// references, no automatic retry or preemption members, no blend zone
+/// (Probe search has none; the cases send none to either), and its goal
 /// is a stored pose with its frame (node_parameters.fbs
 /// MotionMoveUntilSignalParameters, MotionProbeSearchParameters; StoredPose
 /// `frame_ref` required): the robot's base frame, which sends no goal frame

@@ -82,8 +82,15 @@ class ExecutionSampleAssociation final {
     }
     newest_sample_ = sample.source_stamp_ns;
     Raise(sample.source_stamp_ns);
-    if (reanchor_ && !reanchor_s_ && std::isfinite(sample.cursor_s)) {
-      const double factor = reanchor_->scaled ? sample.applied_factor.value_or(1.0) : 1.0;
+    // Stock JTC (6.11) writes a goal's trajectory before it publishes the
+    // goal handle, and its update latches the handle before it reads the
+    // trajectory: every cycle that reports this goal's feedback runs the
+    // installed goal, so a sample not older than that feedback is the
+    // installed goal's. A factor of 0 (paused) measures nothing yet.
+    const double factor =
+        reanchor_ && reanchor_->scaled ? sample.applied_factor.value_or(1.0) : 1.0;
+    if (reanchor_ && !reanchor_s_ && std::isfinite(sample.cursor_s) && std::isfinite(factor) &&
+        factor > 0.0) {
       reanchor_s_ = scheduled_reanchor_s(sample.cursor_s, factor, sample.source_stamp_ns,
                                          reanchor_->scheduled_stamp_ns) +
                     reanchor_->offset_s;

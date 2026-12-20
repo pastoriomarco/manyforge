@@ -1670,7 +1670,12 @@ Result<PreparedJoinResult> ResourceAddressedExecutionKernel::prepare_motion(
   const ScopeExit release([&] { --slot->borrows; });
   auto result = engine->PrepareSpeculativeMotion(prepare_request_id, std::move(request.value()),
       execution, intent.expected_scene_revision, stop, blend_zone_m);
-  const auto joined = result.ok() ? engine->JoinedPathStatus(prepare_request_id) : PreparedJoinResult{};
+  auto joined = result.ok() ? engine->JoinedPathStatus(prepare_request_id) : PreparedJoinResult{};
+  // The joined path is built and A has not reported yet: no cut has passed,
+  // so it is ready. The arm awaits A's first report and checks the cut on
+  // it (OD-662, prepare_motion_replacement); a source that never reports
+  // misses there.
+  if (joined.status == PreparedJoin::kSourceUnreported) joined = {PreparedJoin::kReady};
   {
     std::lock_guard lock(state_mutex_);
     if (slot->request == prepare_request_id) {

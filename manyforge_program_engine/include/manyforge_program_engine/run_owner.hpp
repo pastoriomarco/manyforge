@@ -614,6 +614,13 @@ class RunOwner final : public RunObserver,
     std::optional<std::string> blend_look_ahead_stop;
     bool blend_arm_sent{false};
     bool blend_stopped{false};
+    /// OD-652: this request's blend result is recorded (a join or a miss):
+    /// A's exact end adds no second record.
+    bool blend_reported{false};
+    /// Why the run owner withdrew B's preparation or arm after this request
+    /// (a scene or B's resolved motion changed): the host answers a withdrawn
+    /// arm with neither a commit nor a miss, so A's exact end records it.
+    std::optional<link::P2BlendReasonCode> blend_withdrawn;
     /// The element the node's own request went to (its robot): an owner
     /// recovery of its operation is addressed there (`has_element`).
     bool has_element{false};
@@ -1244,6 +1251,11 @@ class RunOwner final : public RunObserver,
     std::optional<BlendArm> arm;
     std::optional<CommittedMotion> committed;
     std::optional<RequestRef> attempted_after;
+    /// The source request after which a prepare was last sent (an attempt
+    /// whose inputs did not resolve sends none): at A's end, B's
+    /// preparation started (`not_prepared_in_time`) or never did
+    /// (`preparation_not_started`).
+    std::optional<RequestRef> started_after;
     std::optional<intent::SceneRevision> attempted_scene;
     std::uint64_t attempted_inputs_revision{};
     const LookAheadEntry *entry{nullptr};
@@ -1386,6 +1398,13 @@ class RunOwner final : public RunObserver,
   /// join is no History record).
   void RecordBlendJoin(const NodeAttempt &attempt);
   void RecordUnarmedBlendEnd(const NodeRecord &record, const link::SubmitResult &result);
+  /// Where the look-ahead of `record`'s robot stops short of a blendable
+  /// next motion (`look_ahead_stopped`): empty without a look-ahead entry;
+  /// nullopt when the next motion is blendable.
+  [[nodiscard]] std::optional<std::string> BlendLookAheadStop(const NodeRecord &record, std::string_view component,
+                                                              std::string_view target) const;
+  /// The run owner withdraws `prep` for `reason`: noted on its A (above).
+  void NoteBlendWithdrawn(const MotionPreparation &prep, link::P2BlendReasonCode reason);
   [[nodiscard]] bool HasImmediateBlendSuccessor(const NodeRecord &record) const;
   [[nodiscard]] bool PublishesMotionOutcome(std::string_view node) const;
   /// OD-652: a motion's last blend result as A in this run: joined, or not

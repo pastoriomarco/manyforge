@@ -577,9 +577,12 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
 
   bool scheduled_replacement{false};
   bool joined_ready{false};
+  /// When set, the joined path's status at preparation (e.g. A unreported).
+  std::optional<PreparedJoin> joined_status;
   double speculative_blend_zone{};
   bool SupportsScheduledReplacement() const noexcept override { return scheduled_replacement; }
   PreparedJoinResult JoinedPathStatus(std::uint64_t id) const noexcept override {
+    if (joined_status && speculative_id == id) return {*joined_status};
     return {joined_ready && speculative_id == id ? PreparedJoin::kReady : PreparedJoin::kNone};
   }
   std::optional<std::uint64_t> speculative_id;
@@ -839,6 +842,20 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
       emit_transition(prior.state, prepared_cancel_terminal_state);
     }
     return Result<void>::Ok();
+  }
+
+  bool AwaitMotionReplacementSource(std::uint64_t /*execution_id*/) override {
+    ++await_replacement_source_calls;
+    return replacement_source_awaits_report.load();
+  }
+
+  /// OD-662: the source's first progress report (ExecutionKernel's
+  /// `kReplacementSourceReported`).
+  void emit_replacement_source_reported() {
+    replacement_source_awaits_report.store(false);
+    deliver_event(KernelEvent{KernelEventType::kReplacementSourceReported, next_execution_id, 0,
+                              ExecutionState::kExecuting, ExecutionState::kExecuting, std::nullopt,
+                              {}});
   }
 
   Result<PreparedMotionReplacementSourceDTO> CaptureMotionReplacementSource(
@@ -1781,6 +1798,9 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
   std::atomic<int> dispatch_prepared_motion_calls{};
   std::atomic<int> cancel_prepared_motion_calls{};
   mutable std::atomic<int> capture_replacement_source_calls{};
+  /// OD-662: the source has no published progress report yet.
+  std::atomic<bool> replacement_source_awaits_report{false};
+  std::atomic<int> await_replacement_source_calls{};
   std::atomic<int> commit_replacement_calls{};
   std::atomic<int> replacement_owner_commits{};
   /// OD-175 test points and knobs of the take-over hand-over: after "prove"

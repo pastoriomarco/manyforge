@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <unistd.h>
 #include <string>
+#include <variant>
 
 namespace manyforge::roboplan_backend {
 // The existing handle test peer observes the real close state under its mutex.
@@ -154,13 +155,29 @@ TEST_F(RetirementFixture, UniqueHandleQuiescesBeforeRetiredSlotReclaimed) {
   EXPECT_EQ(reclaimed, 1);
 }
 
-/// A map control nothing reads here: only its lifetime matters.
+/// A map control nothing reads here but the planner feed's initial (empty)
+/// encoding, which MakeOccupancyMapHost makes: only its lifetime matters.
 class UnreadControl final : public IOccupancyMapControl {
  public:
+  UnreadControl() {
+    occupancy_map::Config config;
+    config.frame = frame_;
+    config.resolution_m = 0.05;
+    config.min_m = {-1.0, -1.0, -1.0};
+    config.max_m = {1.0, 1.0, 1.0};
+    config.max_nodes = 1U << 16U;
+    config.max_snapshots = 2U;
+    auto created = occupancy_map::Map::Create(config);
+    if (!std::holds_alternative<std::unique_ptr<occupancy_map::Map>>(created))
+      throw std::runtime_error("occupancy map refused its configuration");
+    map_ = std::move(std::get<std::unique_ptr<occupancy_map::Map>>(created));
+  }
   [[nodiscard]] OccupancyMapView Read() const noexcept override { std::abort(); }
   [[nodiscard]] std::uint64_t Incarnation() const noexcept override { return 0U; }
   [[nodiscard]] std::size_t MaxSerializedBytes() const noexcept override { return 0U; }
-  [[nodiscard]] occupancy_map::SnapshotPin Empty() const noexcept override { std::abort(); }
+  [[nodiscard]] occupancy_map::SnapshotPin Empty() const noexcept override {
+    return map_->Empty();
+  }
   [[nodiscard]] const std::string &Frame() const noexcept override { return frame_; }
   [[nodiscard]] CheckedOccupancyMask CheckMask(std::shared_ptr<const OccupancyMask>) const override {
     std::abort();
@@ -178,6 +195,7 @@ class UnreadControl final : public IOccupancyMapControl {
 
  private:
   std::string frame_{"cell"};
+  std::unique_ptr<occupancy_map::Map> map_;
 };
 
 /// A map as the host makes it (MakeOccupancyMapHost): its planner feed

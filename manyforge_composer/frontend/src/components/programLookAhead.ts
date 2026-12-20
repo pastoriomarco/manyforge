@@ -54,6 +54,7 @@ const BLEND_REASONS: Record<ProgramBlendReason['code'], string> = {
   controller_state_unconfirmed: "The robot's current motion could not be confirmed when the next motion was sent",
   motion_changed_before_send: 'The current motion changed before the next motion was sent',
   send_refused: 'The next motion could not be sent',
+  preparation_not_started: "The next motion's preparation did not start before this motion ended",
 };
 
 /** Whether `code` is a typed blend reason code this client knows. */

@@ -1488,6 +1488,22 @@
   overflow-y: auto;
 }
 
+/* A zero-height anchor under the inspector header: a transient notice floats
+   over the fields and never moves them (as .robot-control-preview-notice). */
+.program-inspector-overlay-anchor {
+  position: relative;
+  z-index: var(--mf-z-controls);
+  flex: 0 0 0;
+  height: 0;
+}
+
+.program-inspector-overlay-anchor > .notice {
+  position: absolute;
+  inset: 0.4rem 0.45rem auto;
+  margin: 0;
+  pointer-events: none;
+}
+
 .program-inspector-empty {
   min-height: 100%;
 }

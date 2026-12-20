@@ -26,6 +26,8 @@ Object CellValue() {
           // OD-510 (6): the targets reply's publication, with the host's capacities.
           {"publication_generation", IntegerValue(1)},
           {"capacities", CellCapacities()},
+          // OD-650 round 4: no rule catalog installed.
+          {"rule_catalog", CanonicalValue()},
           {"rule_holds", Arr({})},
           {"runtime_faults", Obj({{"operation_journal_write_fault", CanonicalValue()},
                                   {"program_runner_loss", CanonicalValue()},

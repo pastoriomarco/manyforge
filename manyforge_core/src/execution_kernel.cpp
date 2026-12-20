@@ -3918,6 +3918,8 @@ void ExecutionKernel::async_execute_worker(
         }
       }
 
+      // OD-662: a hand-over awaiting this execution's first progress report.
+      report_awaited_replacement_source(exec_id);
       // The response may have arrived in A's wait. Observe it before
       // publishing A's snapshot or applying any of A's local limits.
       if (completed && motion_state.pending_blend_response)
@@ -4590,6 +4592,9 @@ PreparedJoinResult ExecutionKernel::JoinedPathStatus(std::uint64_t id) const noe
   const auto* progress = execution_backend_.execution_progress_publication();
   if (!progress) return {PreparedJoin::kMissedDeadline};
   const auto cursor = progress->acquire();
+  // A cursor of an older generation: A has not reported yet (its
+  // predecessor's generation still shows, or was retired at the hand-over).
+  if (cursor.execution_generation < generation) return {PreparedJoin::kSourceUnreported};
   return {cursor.valid && !cursor.terminal && cursor.execution_generation == generation &&
          cursor.trajectory_time_ns >= 0 && static_cast<double>(cursor.trajectory_time_ns) / 1e9 < cut
              ? PreparedJoin::kReady : PreparedJoin::kMissedDeadline};
@@ -4675,8 +4680,16 @@ std::unique_ptr<ExecutionKernel::JoinedPath> ExecutionKernel::prepare_joined_pat
   miss.failure = JoinFailure::connector;
   for (int n = 0; n < attempts && !stop.stop_requested(); ++n) {
     const auto cursor = progress->acquire();
-    if (!cursor.valid || cursor.terminal || cursor.execution_generation != generation ||
-        cursor.trajectory_time_ns < 0) {
+    // A source that has not published its first report (adopted at a blend:
+    // its predecessor's generation was retired at the hand-over; or a fresh
+    // Start: its predecessor's terminal marker still shows) is at no cut yet.
+    // Any older generation's cursor says nothing about A. Arm and send
+    // recheck the cut on A's own cursor, the arm awaiting its first report
+    // (OD-662).
+    const bool unreported = cursor.execution_generation < generation;
+    if (!unreported &&
+        (!cursor.valid || cursor.terminal || cursor.execution_generation != generation ||
+         cursor.trajectory_time_ns < 0)) {
       miss = {PreparedJoin::kMissedDeadline};
       return {};
     }
@@ -4712,7 +4725,7 @@ std::unique_ptr<ExecutionKernel::JoinedPath> ExecutionKernel::prepare_joined_pat
         !(switch_s > cut && switch_s < path.waypoints.back().time_from_start_s))
       return {};
     lower = cut;
-    if (static_cast<double>(cursor.trajectory_time_ns) / 1e9 >= cut) {
+    if (!unreported && static_cast<double>(cursor.trajectory_time_ns) / 1e9 >= cut) {
       miss = {PreparedJoin::kMissedDeadline};
       continue;
     }
@@ -6723,46 +6736,82 @@ void ExecutionKernel::ApplyPreparedMotionReplacement(const std::uint64_t candida
   pending->replacement_observation->phase = PreparedMotionReplacementPhaseDTO::kCommitted;
 }
 
-Result<PreparedMotionReplacementSourceDTO> ExecutionKernel::CaptureMotionReplacementSource(
+Result<ExecutionKernel::ReplacementSourceIdentity> ExecutionKernel::replacement_source_identity(
     const std::uint64_t execution_id) const {
   std::shared_ptr<PreparedMotionSession> session;
   {
     std::lock_guard lock(prepared_motion_session_mutex_);
     session = active_prepared_motion_session_;
   }
-  if (!session) {
-    return Result<PreparedMotionReplacementSourceDTO>::Err(ErrorCode::kMissingReference);
-  }
+  if (!session) return Result<ReplacementSourceIdentity>::Err(ErrorCode::kMissingReference);
   // Capture the immutable dispatch identity together. The backend checks
   // that exact generation, goal and digest under its own participant lock.
-  std::shared_ptr<const PreparedOperationParticipantDTO> participant;
-  ControllerGoalId goal;
-  std::uint64_t generation{};
+  ReplacementSourceIdentity identity;
   {
     std::lock_guard lock(session->mutex);
     if (session->execution_id != execution_id ||
         session->state != ResolvedPreparedMotionExecutionStateDTO::kDispatched ||
         !session->last_dispatched_participant || session->backend_execution_generation == 0U)
-      return Result<PreparedMotionReplacementSourceDTO>::Err(
+      return Result<ReplacementSourceIdentity>::Err(
           MakeError(kErrorExecutionRejected, ErrorReason::motion_replacement_source_stale));
-    participant = session->last_dispatched_participant;
-    goal = session->authority.execution_request.binding.controller_goal_id;
-    generation = session->backend_execution_generation;
+    identity.digest = session->last_dispatched_participant->prepared_contract_digest;
+    identity.goal = session->authority.execution_request.binding.controller_goal_id;
+    identity.generation = session->backend_execution_generation;
   }
   const auto status = sm_.status();
   if (status.execution_id != execution_id || status.state != ExecutionState::kExecuting ||
       status.fact ||
       addressed_stop_fence_execution_id_.load(std::memory_order_acquire) == execution_id) {
-    return Result<PreparedMotionReplacementSourceDTO>::Err(
+    return Result<ReplacementSourceIdentity>::Err(
         MakeError(kErrorExecutionRejected, ErrorReason::motion_replacement_source_stale));
   }
-  auto captured = execution_backend_.CaptureReplacementSource(
-      execution_id, generation, goal, participant->prepared_contract_digest);
+  return Result<ReplacementSourceIdentity>::Ok(std::move(identity));
+}
+
+bool ExecutionKernel::replacement_source_awaits_report(const std::uint64_t execution_id) const {
+  const auto identity = replacement_source_identity(execution_id);
+  return identity.ok() &&
+         execution_backend_.ReplacementSourceAwaitsReport(
+             execution_id, identity.value().generation, identity.value().goal,
+             identity.value().digest);
+}
+
+bool ExecutionKernel::AwaitMotionReplacementSource(const std::uint64_t execution_id) {
+  // Stored before the check (seq_cst): a publication the check misses is
+  // followed by the worker's read of this value (OD-662).
+  replacement_source_awaited_execution_id_.store(execution_id, std::memory_order_seq_cst);
+  if (replacement_source_awaits_report(execution_id)) return true;
+  auto expected = execution_id;
+  (void)replacement_source_awaited_execution_id_.compare_exchange_strong(
+      expected, 0U, std::memory_order_seq_cst);
+  return false;
+}
+
+void ExecutionKernel::report_awaited_replacement_source(const std::uint64_t execution_id) {
+  if (replacement_source_awaited_execution_id_.load(std::memory_order_seq_cst) != execution_id)
+    return;
+  if (replacement_source_awaits_report(execution_id)) return;
+  auto expected = execution_id;
+  if (!replacement_source_awaited_execution_id_.compare_exchange_strong(
+          expected, 0U, std::memory_order_seq_cst))
+    return;
+  emit_event({KernelEventType::kReplacementSourceReported, execution_id, clock_.now(), {}, {},
+              std::nullopt, {}});
+}
+
+Result<PreparedMotionReplacementSourceDTO> ExecutionKernel::CaptureMotionReplacementSource(
+    const std::uint64_t execution_id) const {
+  const auto identity = replacement_source_identity(execution_id);
+  if (!identity.ok()) return Result<PreparedMotionReplacementSourceDTO>::Err(identity.error());
+  const auto generation = identity.value().generation;
+  const auto& goal = identity.value().goal;
+  const auto& digest = identity.value().digest;
+  auto captured = execution_backend_.CaptureReplacementSource(execution_id, generation, goal, digest);
   if (!captured.ok()) return captured;
   const auto& source = captured.value();
   if (source.execution_id != execution_id ||
       source.execution_generation != generation || source.goal != goal ||
-      source.prepared_contract_digest != participant->prepared_contract_digest ||
+      source.prepared_contract_digest != digest ||
       source.binding_epoch != source.controller_sample.binding_epoch || !source.progress.valid ||
       source.progress.terminal ||
       source.progress.execution_generation != source.execution_generation ||

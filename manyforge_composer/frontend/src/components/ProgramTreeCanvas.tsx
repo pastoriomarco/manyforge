@@ -860,6 +860,9 @@ export function ProgramTreeCanvas({
       layout.map((node) => [node.id, node.position]),
     );
     setPresentationPositions(nextPositions);
+    // While nodes are collapsed the canvas shows its own automatic layout;
+    // drags there override it, so aligning drops them too.
+    setCollapsedDrag({});
     if (!authoringDisabled) {
       void onMutate('tree_draft_update_positions', { positions: nextPositions });
     }

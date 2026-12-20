@@ -26,6 +26,7 @@
 #include <manyforge_core/detail/qualification_timing.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_roboplan/process_contained_candidate_client.hpp>
+#include "child_spawn_thread.hpp"
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1587,8 +1588,10 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
                                      const_cast<char *>(parent_pid.c_str()),
                                      nullptr};
     pid_t child = -1;
-    const int spawned = ::posix_spawn(&child, executable.c_str(), &actions,
-                                      nullptr, arguments.data(), environ);
+    const int spawned = ChildSpawnThread::run([&] {
+      return ::posix_spawn(&child, executable.c_str(), &actions, nullptr,
+                           arguments.data(), environ);
+    });
     if (spawned != 0) {
       throw std::runtime_error("could not spawn planner worker: " +
                                std::string(std::strerror(spawned)));

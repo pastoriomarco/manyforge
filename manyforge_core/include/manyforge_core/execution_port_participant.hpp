@@ -227,6 +227,9 @@ class ExecutionPortParticipant final : public IExecutionBackend {
   Result<PreparedMotionReplacementSourceDTO> CaptureReplacementSource(
       std::uint64_t execution_id, std::uint64_t execution_generation, const ControllerGoalId& goal,
       const ContentDigest& digest) const override;
+  [[nodiscard]] bool ReplacementSourceAwaitsReport(
+      std::uint64_t execution_id, std::uint64_t execution_generation, const ControllerGoalId& goal,
+      const ContentDigest& digest) const override;
   Result<void> BeginReplacementPreparationScaleHold(
       const PreparedMotionReplacementSourceDTO& source, std::uint64_t candidate_id,
       std::int64_t preparation_deadline_ns, std::stop_token cancellation) override;
@@ -305,6 +308,9 @@ class ExecutionPortParticipant final : public IExecutionBackend {
       const ExecutionGoalObservationDTO& predecessor) const noexcept;
   [[nodiscard]] bool BlendGoalsLiveLocked() const;
   [[nodiscard]] bool SourceMatchesLocked(const PreparedMotionReplacementSourceDTO& source) const;
+  /// Every CaptureReplacementSource check that precedes its published-sample
+  /// check (OD-662).
+  [[nodiscard]] bool SourceCapturableLocked(const PreparedMotionReplacementSourceDTO& source) const;
   [[nodiscard]] PreparedMotionReplacementObservationDTO ObserveReplacementLocked() const;
   [[nodiscard]] ExecutionPortCommandResultDTO CancelExecution(Execution& execution,
       std::unique_lock<std::mutex>& lock, std::chrono::steady_clock::time_point deadline);

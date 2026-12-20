@@ -169,6 +169,18 @@ void AnswerApplied(CycleRig &rig) {
 
 /// The run start through its open (CycleRig::Start with the fixture's identities).
 void Start(CycleRig &rig) {
+  // OD-650 round 4: the run is described with F8's rule catalog, installed
+  // for the fixture's Applied selection (CatalogNames: its bundle, graph and
+  // binding; the rig's own F8 names the rig's "bundle"/"graph"/"binding").
+  rig.PostFact("cell", {},
+               {{"admission_generation", IntegerValue(41)},
+                {"authoring_allowed", CanonicalValue(true)},
+                {"publication_generation", IntegerValue(CycleRig::kRigPublication)},
+                {"rule_catalog", Obj({{"retained_bundle_id", Text(kBundle)},
+                                      {"graph_revision", Text(kGraph)},
+                                      {"program_binding_id", Text(kBinding)},
+                                      {"rule_ids", CanonicalValue(CanonicalValue::Array{})},
+                                      {"read_keys", CanonicalValue(CanonicalValue::Array{})}})}});
   rig.Post(1U, "start_run",
            {{"request_key", Text(kStartKey)},
             {"expected_applied_record_digest", Text(kAppliedRecord)},

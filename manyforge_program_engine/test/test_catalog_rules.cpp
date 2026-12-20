@@ -30,7 +30,9 @@ using Object = CanonicalValue::Object;
            {"required", Flag(true)},
            {"schema", Obj({{"type", Text("key_value")},
                            {"value_type_from_key", Text("key")},
-                           {"value_types", Arr({Text("bool"), Text("int64")})}})}}),
+                           // `string`: a scene_resource key's value is a text
+                           // (AKeyTypedSceneResourceValueFollowsItsProvenance).
+                           {"value_types", Arr({Text("bool"), Text("int64"), Text("string")})}})}}),
       Obj({{"id", Text("tolerance")}, {"required", Flag(false)}}),
       Obj({{"id", Text("timeout_s")},
            {"required", Flag(false)},

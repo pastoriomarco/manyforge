@@ -19,8 +19,8 @@
   "files": [
     {
       "path": "README.md",
-      "sha256": "a251859c1109b5b33d1ad5e189d9e3a73732ec639154b65a8df1f6d84bd3b855",
-      "size_bytes": 2337
+      "sha256": "21a2f6310419d32477873cc9c2f2fe7906b6eeb3d5883d8922fbfaffbfe5953b",
+      "size_bytes": 2609
     },
     {
       "path": "licenses/Universal_Robots_ROS2_Description.LICENSE",
@@ -214,8 +214,8 @@
     },
     {
       "path": "ur5e_robotiq_2f_85.urdf",
-      "sha256": "16318e983ff913c4e1f5854929e2dc72dbc83767dc780b16adedc3564525bc0a",
-      "size_bytes": 19067
+      "sha256": "a68ea398b724ec78cccb84f6d4e882147b90e34b075856fc00ffb63761b4ccfb",
+      "size_bytes": 19199
     }
   ],
   "model_id": "ur5e_robotiq_2f_85",

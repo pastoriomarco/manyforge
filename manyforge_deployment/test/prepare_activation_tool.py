@@ -37,6 +37,7 @@ from manyforge_behavior.model_source_capture import (
 from manyforge_behavior.model_source_preparation import prepare_captured_model_source
 from manyforge_behavior.project_paths import ProjectPathRule
 from manyforge_composer.backend.authoring_forest import derive_candidate
+from manyforge_composer.backend.deployment_intent import validate_deployment_intent
 from manyforge_headless_api.activation_preparer import (
     _model_preparation_profiles,
     _prepare_model_closure,
@@ -144,6 +145,13 @@ def _request(
     return request
 
 
+def load_scenario_deployment(scenario_path: Path) -> dict[str, object]:
+    """A Scenario's deployment.yaml as Load sees it: GUI saves keep the
+    authoring order; Load normalizes it (validate_deployment_intent)."""
+    path = scenario_path / "deployment.yaml"
+    return validate_deployment_intent(load_strict_json_yaml(path), source=str(path))
+
+
 def _scenario_request(
     workspace: Path, scenario: str
 ) -> tuple[Path, dict[str, object], dict[str, object]]:
@@ -151,9 +159,7 @@ def _scenario_request(
     manifest = load_strict_json_yaml(scenario_path / "scenario.yaml")
     document: dict[str, object] = {
         "scenario_id": manifest["scenario_id"],
-        "deployment_draft": load_strict_json_yaml(
-            scenario_path / "deployment.yaml"
-        ),
+        "deployment_draft": load_scenario_deployment(scenario_path),
         "program_draft": load_strict_json_yaml(scenario_path / "program.yaml"),
     }
     if manifest.get("api_version") != "manyforge.scenario.project.v3":
@@ -1725,6 +1731,12 @@ def _check_ros_valid(
         "controllable_component_id": robot_component["owner"],
         "lane": robot_lane,
     }]
+    # Both publish under the robot's prefix: the mounted tool has no
+    # publishing process of its own.
+    expected_configuration["published_frame_prefixes"] = sorted(
+        ({"controllable_component_id": row, "frame_prefix": robot_component.get("frame_prefix", "")}
+         for row in (component_id, tool_id)),
+        key=lambda row: row["controllable_component_id"])
     assert {**runtime["configuration"], "controller_profiles": _without_descriptions(
         runtime["configuration"]["controller_profiles"]),
         "gripper_target_configurations": _without_grip_body_links(

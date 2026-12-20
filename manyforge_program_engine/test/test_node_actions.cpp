@@ -90,6 +90,14 @@ TEST(MotionNode, RuntimeObjectBindingsComeFromTheAttemptSnapshot) {
     WriteNodeResult(*rig.store, "selected", Text("part-1"), "select");
     WriteNodeResult(*rig.store, "offset", Text("fixture"), "select");
     auto parameters = MoveParameters();
+    // A relative goal is stated in the base frame (MotionPayloadOf refuses
+    // any other goal frame with a relative mode: goal.frame_ref mismatch).
+    for (auto &[member, value] : parameters)
+      if (member == "goal")
+        value = Obj({{"frame_ref", Obj({{"kind", Text("target_frame")},
+                                        {"frame", Obj({{"component_id", Text("arm")}, {"frame_id", Text("base")}})}})},
+                     {"position_m", Arr({Num(0.1), Num(0.0), Num(0.0)})},
+                     {"orientation", Obj({{"xyzw", Arr({Num(0.0), Num(0.0), Num(0.0), Num(1.0)})}})}});
     parameters.emplace_back("target_mode", Text("relative"));
     const auto reference = [](const char* key) {
       return Obj({{"type", Text("runtime_object")}, {"runtime_object_id", Text(key)}});

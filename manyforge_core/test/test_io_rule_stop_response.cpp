@@ -42,6 +42,35 @@ TEST(IoRuleStopResponse, DeclarationSelectionRejectsDuplicateAndUnqualifiedMetad
   EXPECT_FALSE(ResolveIoRuleStopEntryIndex(rows, {}).ok());
 }
 
+// A chain offers an I/O-rule Stop only when the entry rule accepts one of its
+// stages; the refusal is the default entry's own typed reason.
+TEST(IoRuleStopResponse, ChainHasEntryFollowsTheEntryRule) {
+  EXPECT_TRUE(CheckIoRuleStopChainHasEntry(qualified_rows()).ok());
+  const IoRuleStopEntryRowDTO logical_cancel{
+      StopEscalationStageId("gripper_logical_cancel"), StopEscalationStageKind::kNominal,
+      StopContainmentCommandKind::kLogicalCancel, StopActionClass::kControlled};
+  // Pneumatic gripper (manyforge.gripper_logical_cancellation): no entry, no floor.
+  const std::vector<IoRuleStopEntryRowDTO> pneumatic{logical_cancel};
+  const auto refused = CheckIoRuleStopChainHasEntry(pneumatic);
+  ASSERT_FALSE(refused.ok());
+  EXPECT_TRUE(HasReason(refused.error(), ErrorReason::io_rule_stop_entry_not_qualified));
+  // Positional gripper (manyforge.gripper_position_cancellation): the default
+  // entry is refused, the explicit software_hard floor is an eligible entry.
+  const std::vector<IoRuleStopEntryRowDTO> positional{
+      logical_cancel,
+      {StopEscalationStageId("software_hard"), StopEscalationStageKind::kSoftwareHard,
+       StopContainmentCommandKind::kRegistered, StopActionClass::kSoftwareHard}};
+  EXPECT_FALSE(ResolveIoRuleStopEntryIndex(positional, {}).ok());
+  EXPECT_TRUE(CheckIoRuleStopChainHasEntry(positional).ok());
+  // A controlled entry without a reachable floor offers nothing.
+  auto no_floor = qualified_rows();
+  no_floor.pop_back();
+  const auto floorless = CheckIoRuleStopChainHasEntry(no_floor);
+  ASSERT_FALSE(floorless.ok());
+  EXPECT_TRUE(
+      HasReason(floorless.error(), ErrorReason::io_rule_stop_entry_skips_software_floor));
+}
+
 TEST(IoRuleStopResponse, SuccessThresholdIsQualifiedBetweenEntryAndSoftwareFloor) {
   const auto rows = qualified_rows();
   EXPECT_EQ(ResolveIoRuleSuccessThroughIndex(rows, {}, {}).value(), 0U);

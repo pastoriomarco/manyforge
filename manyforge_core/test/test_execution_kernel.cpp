@@ -546,6 +546,84 @@ TEST_F(ExecutionKernelTest, SpeculativeMotionUsesDispatchedPredecessorGoalWithou
   EXPECT_TRUE(robot.CancelPreparedMotion(second.value()).ok());
 }
 
+// A source adopted at a blend has no cursor until its first report. B's
+// joined path prepared in that gap is computed (no cut has passed), and it is
+// ready once the source reports before the cut; it no longer ends as
+// "not prepared in time" at once.
+TEST_F(ExecutionKernelTest, SpeculativeJoinBeforeTheSourcesFirstReportIsPrepared) {
+  auto backend = std::make_shared<ReplacementObservationExecution>();
+  backend->enable_execution_progress_publication();
+  backend->publish_progress_at_dispatch = false;
+  const auto storage = std::make_unique<ExecutionKernel>(
+      planner_owner, test_execution_kernel_ports(context_owner), backend, clock_owner,
+      scheduler, cache_owner);
+  auto& robot = *storage;
+  configure_runtime_collision_monitoring(robot, collision_world_publisher_owner,
+                                         collision_engine, collision_runtime_engine);
+  auto curve = [](double from, double to) {
+    auto path = make_test_trajectory_from({from, from}, {to, to});
+    for (auto& point : path.waypoints) {
+      point.velocities_rad_s = {0.0, 0.0};
+      point.accelerations_rad_s2 = {0.0, 0.0};
+    }
+    return path;
+  };
+  planner.next_result.trajectory = curve(0.0, 1.0);
+  auto first = prepare_and_dispatch(robot, make_test_request("join_source"));
+  ASSERT_TRUE(first.ok());
+  {
+    std::unique_lock lock(backend->observations_mutex);
+    ASSERT_TRUE(backend->observations_changed.wait_for(
+        lock, std::chrono::seconds(5), [&] { return backend->polls > 0; }));
+  }
+  ASSERT_FALSE(backend->execution_progress_publication()->acquire().valid);
+  auto next = prepared_motion_request(make_test_request("join_successor"));
+  std::get<ResolvedJointGoalDTO>(next.execution_request.motion).positions_rad = {2.0, 2.0};
+  int joins = 0;
+  planner.on_plan = [&](int) {
+    const auto& blend = planner.last_request.blend;
+    planner.next_result = {};
+    if (!blend) {
+      planner.next_result.trajectory = curve(1.0, 2.0);
+      return;
+    }
+    if (blend->minimum_cut_s != 0.0) return;
+    auto path = build_quintic_trajectory_splice(blend->active, blend->successor, 0.0, 0.5, 0.25, 0.5);
+    ASSERT_TRUE(path.ok()) << ErrorJson(path.error());
+    planner.next_result.trajectory = std::move(path.value());
+    planner.next_result.blend_split = BlendSplitDTO{0.5, 1.0};
+    ++joins;
+  };
+  context.on_validate = [&] {
+    context.next_validation = ValidationResultDTO{true, {}};
+    if (!context.last_validation_options.retained_prefix) return;
+    const auto end = planner.next_result.trajectory->waypoints.back().time_from_start_s;
+    const auto metrics = [](double duration) {
+      return TrajectoryValidationMetricsDTO{duration, {0.0, 0.0}, {0.0, 0.0}, 0.0};
+    };
+    context.next_validation.trajectory_metrics = metrics(end);
+    context.next_validation.moving_replacement =
+        MovingReplacementValidationEvidenceDTO{metrics(0.5), metrics(end - 0.5)};
+  };
+  ASSERT_TRUE(robot.PrepareSpeculativeMotion(
+      86U, next.execution_request, first.value(), std::nullopt, {}, 0.1).ok());
+  EXPECT_EQ(joins, 1);
+  // No cursor yet: the arm-time check waits for the report. The miss says
+  // so (the source is unreported), never a missed deadline: the cut may be
+  // far ahead (live: a 12 s move, B prepared at its hand-over).
+  EXPECT_EQ(robot.JoinedPathStatus(86U).status, PreparedJoin::kSourceUnreported);
+  backend->publish_execution_progress(100'000'000);
+  EXPECT_EQ(robot.JoinedPathStatus(86U).status, PreparedJoin::kReady);
+  backend->publish_execution_progress(600'000'000);
+  EXPECT_EQ(robot.JoinedPathStatus(86U).status, PreparedJoin::kMissedDeadline);
+  robot.DiscardSpeculativeMotion(86U);
+  planner.on_plan = {};
+  context.on_validate = {};
+  context.next_validation = ValidationResultDTO{true, {}};
+  backend->complete();
+  ASSERT_TRUE(robot.wait_for_completion(2'000'000'000));
+}
+
 TEST_F(ExecutionKernelTest, SpeculativeJoinShrinksAfterValidationAndPreservesExactSuccessor) {
   collision_world_publisher.current_snapshot = std::make_shared<const CollisionWorldSnapshot>(
       make_clearance_test_world(*collision_world_publisher.current_snapshot, {"box"}));
@@ -5592,11 +5670,6 @@ TEST_F(ExecutionKernelTest, CollisionLookahead_AbortRecordsTheMapRevisionItCheck
     config.runtime_collision_lookahead_workers_declared = true;
     config.runtime_collision_lookahead_min_waypoints_for_parallel = 2;
     auto local_collision_world_owner = std::make_shared<MockCollisionWorldPublisher>();
-    if (map_revision) {
-      auto world = std::make_shared<CollisionWorldSnapshot>(*local_collision_world_owner->current_snapshot);
-      world->occupancy_map_source = std::make_shared<const FixedMapSource>(*map_revision);
-      local_collision_world_owner->current_snapshot = std::move(world);
-    }
     auto local_validation_engine = std::make_shared<MockCollisionEngine>();
     auto local_runtime_engine = std::make_shared<MockCollisionEngine>();
     auto local_lookahead_engine = std::make_shared<MockCollisionEngine>();
@@ -5611,6 +5684,12 @@ TEST_F(ExecutionKernelTest, CollisionLookahead_AbortRecordsTheMapRevisionItCheck
     configure_runtime_collision_monitoring(controlled_kernel, local_collision_world_owner,
                                            local_validation_engine, local_runtime_engine,
                                            {local_lookahead_engine});
+    // After the monitoring setup, which installs a fresh test world.
+    if (map_revision) {
+      auto world = std::make_shared<CollisionWorldSnapshot>(*local_collision_world_owner->current_snapshot);
+      world->occupancy_map_source = std::make_shared<const FixedMapSource>(*map_revision);
+      local_collision_world_owner->current_snapshot = std::move(world);
+    }
     controlled_kernel.subscribe_events([&](const KernelEvent& event) {
       {
         std::lock_guard<std::mutex> lock(events_mu);
@@ -5658,7 +5737,12 @@ TEST_F(ExecutionKernelTest, CollisionLookahead_AbortRecordsTheMapRevisionItCheck
     const auto* facts = aborted_of(error);
     ASSERT_NE(facts, nullptr);
     ASSERT_TRUE(facts->lookahead);
-    EXPECT_EQ(facts->lookahead->occupancy_map_revision.has_value(), map_revision.has_value());
+    // Only a pass that reached the collision check pins a map: an abort for
+    // another reason (a stale cursor, the deadline) would pass vacuously
+    // without a map and fail here with one.
+    EXPECT_TRUE(HasReason(error, ErrorReason::runtime_lookahead_collision)) << ErrorJson(error);
+    ASSERT_EQ(facts->lookahead->occupancy_map_revision.has_value(), map_revision.has_value())
+        << ErrorJson(error);
     if (map_revision) {
       EXPECT_EQ(facts->lookahead->occupancy_map_revision.value(), *map_revision);
     }
@@ -12301,6 +12385,39 @@ TEST_F(PortParticipantKernelTest, OwnerRebuildWithoutRetainedGoalUsesOwnerOnlyMa
   EXPECT_FALSE(pkernel->get_recovery_assessment().eligible_close);
   EXPECT_TRUE(port->commands().empty());
   EXPECT_TRUE(next->commands().empty());
+}
+
+// OD-662: before its first published progress sample a live source awaits
+// that report (its only capture refusal); after it, the capture succeeds. An
+// ended source no longer awaits.
+TEST_F(PortParticipantKernelTest, ReplacementSourceAwaitsOnlyItsFirstPublishedReport) {
+  const auto product = DirectBackendProduct();
+  Sample(0.0, 0.0, 0.0);
+  const ControllerGoalId old{ControllerGoalId{OperationNumber(909U), 1U, 1U}};
+  const auto handle = participant->Dispatch(product, old);
+  pclock.advance(10'000'000);
+  Executing(old);
+  ASSERT_FALSE(handle.wait_for_completion(0));
+  const auto awaits = [&] {
+    return participant->ReplacementSourceAwaitsReport(1U, handle.execution_generation, old,
+                                                      product.prepared_contract_digest);
+  };
+  EXPECT_TRUE(awaits());
+  const auto early = participant->CaptureReplacementSource(1U, handle.execution_generation, old,
+                                                           product.prepared_contract_digest);
+  ASSERT_FALSE(early.ok());
+  EXPECT_TRUE(HasReason(early.error(), ErrorReason::motion_replacement_source_unavailable));
+  // Another identity is not awaited (its capture refuses for good).
+  EXPECT_FALSE(participant->ReplacementSourceAwaitsReport(
+      1U, handle.execution_generation + 1U, old, product.prepared_contract_digest));
+  Sample(0.5, 0.25, 0.5);
+  ASSERT_FALSE(handle.wait_for_completion(0));
+  EXPECT_FALSE(awaits());
+  EXPECT_TRUE(participant->CaptureReplacementSource(1U, handle.execution_generation, old,
+                                                    product.prepared_contract_digest).ok());
+  port->FinishGoal(old, ExecutionGoalResult::kSucceeded, std::nullopt, pclock.now());
+  ASSERT_TRUE(handle.wait_for_completion(0));
+  EXPECT_FALSE(awaits());
 }
 
 TEST_F(PortParticipantKernelTest, OwnerRebuildKeepsPreparedSuccessorWithoutNewRefusal) {

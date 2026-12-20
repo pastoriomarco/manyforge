@@ -83,7 +83,8 @@ struct CapturedNode {
   /// look-ahead stop `blocking_node` names the others (model §2.4 Reasons).
   std::vector<std::string> accepted_timings;
   /// `tool_or_scene`, `end_position` or empty (the catalog's
-  /// `later_motions_depend`).
+  /// `later_motions_depend`); empty for a Move until signal whose zone may
+  /// take effect (captured_program.cpp ContinuesWithoutTrip).
   std::string later_motions_depend;
   /// A value write's written key (`logic.set_value` `key`,
   /// `geometry.offset_pose` `output_key`); empty otherwise.

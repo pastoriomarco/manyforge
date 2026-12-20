@@ -39,12 +39,35 @@ describe('blendZoneNotes', () => {
     const parallel = [sequence('root', [sequence('cycle', [move('b', { blend_zone_m: 0.05 })])], 'parallel')];
     expect(blendZoneNotes(parallel, 'b')).toEqual([]);
   });
-  it('names the next move whose end is its result (Move until signal, Probe search)', () => {
-    const roots = [sequence('root', [
+  it('names a next Probe search, which never blends; a next Move until signal is blended into', () => {
+    const probe = [sequence('root', [
+      move('pick_approach', { blend_zone_m: 0.02 }),
+      { ...move('pick_touch', {}), node_id: 'motion.probe_search' },
+    ])];
+    expect(blendZoneNotes(probe, 'pick_approach')).toEqual([
+      'The next move pick_touch is a Probe search, which never blends: this move stops exactly.',
+    ]);
+    const signal = [sequence('root', [
       move('pick_approach', { blend_zone_m: 0.02 }),
       { ...move('pick_touch', {}), node_id: 'motion.move_until_signal' },
     ])];
-    expect(blendZoneNotes(roots, 'pick_approach')[0]).toMatch(/^The next move pick_touch ends where its signal or contact stops it/);
+    expect(blendZoneNotes(signal, 'pick_approach')).toEqual([]);
+  });
+
+  it('notes a Move until signal whose end without a trip does not continue or writes a stop pose', () => {
+    const until = (id: string, parameters: Record<string, JsonValue>): ProgramTreeNode => (
+      { ...move(id, parameters), node_id: 'motion.move_until_signal' });
+    const chain = (first: ProgramTreeNode) => [sequence('root', [first, until('second', {})])];
+    // Same or different signal: the default on_no_signal (success) continues.
+    expect(blendZoneNotes(chain(until('first', { blend_zone_m: 0.01 })), 'first')).toEqual([]);
+    expect(blendZoneNotes(chain(until('first', { blend_zone_m: 0.01, on_no_signal: 'success' })), 'first')).toEqual([]);
+    expect(blendZoneNotes(chain(until('first', { blend_zone_m: 0.01, on_no_signal: 'failure' })), 'first')[0])
+      .toMatch(/^An end without a trip does not continue/);
+    const bound = { ...until('first', { blend_zone_m: 0.01 }),
+      value_sources: { on_no_signal: { kind: 'blackboard_key', reference: 'route' } } } as ProgramTreeNode;
+    expect(blendZoneNotes(chain(bound), 'first')[0]).toMatch(/^An end without a trip does not continue/);
+    expect(blendZoneNotes(chain(until('first', { blend_zone_m: 0.01, stop_pose_key: 'touched' })), 'first')[0])
+      .toMatch(/^This move writes the pose where the robot stops/);
   });
 
   it("names another robot's move that runs between this move and the next of its robot", () => {

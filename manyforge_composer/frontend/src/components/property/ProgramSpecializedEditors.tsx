@@ -9,7 +9,7 @@ import {
   type ReactNode,
 } from 'react';
 
-import type { CatalogJsonSchema, JsonValue } from '../../types/api';
+import type { CatalogJsonSchema, JsonValue, ProgramSceneShape } from '../../types/api';
 import { firstCatalogSchemaValidationMessage } from '../../utils/catalogSchema';
 import { rpyDegToXyzw, xyzwToRpyDeg } from '../../utils/orientation';
 import {
@@ -25,6 +25,7 @@ import type { ProgramSourceJointInventory } from '../../utils/programSourceJoint
 import { listDeleteMove, type ListMove } from '../../utils/valuePaths';
 import { DraftTextInput } from '../common/DraftInputs';
 import { FrameSelector } from './FrameSelector';
+import { SceneShapeFields, defaultSceneShape } from '../SceneShapeFields';
 import { SourceableLeaf, SourceableValue, useValueSources } from './ValueSourceField';
 import type { ManualFillPreviewValues } from '../../utils/manualFillPreview';
 
@@ -1436,6 +1437,64 @@ export function completeCoordinateKindTransition(
     : candidate;
 }
 
+const SCENE_SHAPE_TYPES: readonly ProgramSceneShape['type'][] = ['box', 'sphere', 'cylinder', 'mesh'];
+
+/**
+ * A stored shape as the shape fields show it: a known type keeps its stored
+ * fields, and a field the type needs but the value lacks shows its default
+ * (the value stays incomplete, and is reported, until the user edits it).
+ */
+function sceneShapeForDisplay(value: JsonValue): ProgramSceneShape {
+  const stored: JsonObject = value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? value
+    : {};
+  const type = SCENE_SHAPE_TYPES.find((candidate) => candidate === stored.type) ?? 'box';
+  return { ...defaultSceneShape(type), ...stored, type } as ProgramSceneShape;
+}
+
+/**
+ * A scene shape in a Program node: the Scene workspace's shape fields, so a
+ * chosen type shows only its own fields, seeded with a valid default. An edit
+ * the schema refuses stays in the fields and is reported, not committed.
+ */
+function SceneShapeEditor({
+  schema,
+  value,
+  disabled,
+  path,
+  onCommit,
+}: {
+  schema: CatalogJsonSchema;
+  value: JsonValue;
+  disabled: boolean;
+  path?: string;
+  onCommit: ValueCommit;
+}) {
+  const reportInvalid = useSpecializedInvalidReporter();
+  const [draft, setDraft] = useState<ProgramSceneShape | null>(null);
+  const [seen, setSeen] = useState(value);
+  if (seen !== value && JSON.stringify(seen) !== JSON.stringify(value)) {
+    setSeen(value);
+    setDraft(null);
+  }
+  const message = firstCatalogSchemaValidationMessage(schema, draft ?? value, path ?? 'shape');
+  useEffect(() => reportInvalid(message), [message, reportInvalid]);
+  return (
+    <SceneShapeFields
+      shape={draft ?? sceneShapeForDisplay(value)}
+      disabled={disabled}
+      sourcePath={path}
+      schema={schema}
+      onChange={(next) => {
+        setDraft(next);
+        if (firstCatalogSchemaValidationMessage(schema, next, path ?? 'shape') === null) {
+          onCommit(next as unknown as JsonValue);
+        }
+      }}
+    />
+  );
+}
+
 function specializedKind(schema: CatalogJsonSchema): string | null {
   if (
     schema.type === 'array'
@@ -1450,6 +1509,11 @@ function specializedKind(schema: CatalogJsonSchema): string | null {
     && hasProperties(schema, ['position_m', 'orientation'])
   ) return 'motion-pose';
   const variants = enumStrings(schema.properties?.type);
+  if (
+    schema.type === 'object'
+    && SCENE_SHAPE_TYPES.every((type) => variants.includes(type))
+    && hasProperties(schema, ['box_dimensions_m', 'sphere_radius_m', 'cylinder_radius_m', 'mesh_resource_uri'])
+  ) return 'scene-shape';
   if (
     schema.type === 'object'
     && variants.includes('component_frame')
@@ -1472,6 +1536,13 @@ function specializedKind(schema: CatalogJsonSchema): string | null {
 export function isMotionReferenceSchema(schema: CatalogJsonSchema): boolean {
   const variants = enumStrings(schema.properties?.type);
   return schema.type === 'object' && variants.includes('component_frame') && variants.includes('pose');
+}
+
+/** A valid box for a new scene shape; opening an editor must not author this value. */
+export function defaultSceneShapeValue(schema: CatalogJsonSchema): JsonObject | undefined {
+  return specializedKind(schema) === 'scene-shape'
+    ? defaultSceneShape('box') as unknown as JsonObject
+    : undefined;
 }
 
 export function supportsProgramSpecializedEditor(schema: CatalogJsonSchema): boolean {
@@ -1547,6 +1618,8 @@ export function ProgramSpecializedEditor({
     content = <MotionReferenceEditor schema={schema} value={objectValue(value)} disabled={disabled} path={path} onCommit={onCommit} />;
   } else if (kind === 'coordinate') {
     content = <CoordinateEditor schema={schema} value={objectValue(value)} disabled={disabled} path={path} onCommit={onCommit} />;
+  } else if (kind === 'scene-shape') {
+    content = <SceneShapeEditor schema={schema} value={value} disabled={disabled} path={path} onCommit={onCommit} />;
   } else if (kind === 'frame-reference') {
     content = <FrameReferenceEditor schema={schema} value={objectValue(value)} disabled={disabled} path={path} onCommit={onCommit} />;
   }

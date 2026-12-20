@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <manyforge_core/io_rule_stop_response.hpp>
 #include <manyforge_deployment/content_identity.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/program_io_condition_compiler.hpp>
@@ -485,6 +486,65 @@ TEST_F(ProgramIoStopResponseTest,
     EXPECT_EQ(failure.error().code, "interrupt_condition_key_refused");
     EXPECT_FALSE(failure.error().reason.has_value());
   }
+}
+
+// A gripper target's qualified chain (logical_cancel) reads like a motion
+// chain: the selector facts list it, never io_rule_stop_declaration_invalid.
+// The maintained pneumatic gripper offers no I/O-rule Stop entry (a nominal
+// logical cancel is not an entry and there is no software floor): its route
+// is unavailable with the entry rule's own not-qualified reason.
+TEST_F(ProgramIoStopResponseTest, GripperChainReadsEveryVerifiedCommandKind) {
+  d::FilesystemVerifiedRawArtifactSource source(package_root);
+  std::size_t logical = 0;
+  for (const auto &bound : bundle->value().cell_graph.control_bindings) {
+    if (bound.controllable_component_id !=
+        c::ControllableComponentId("lite_gripper"))
+      continue;
+    const auto reference = d::required_io_stop_artifact_for_binding(
+        *bundle, bound.control_binding_id, bound.control_binding_revision);
+    ASSERT_TRUE(reference.ok()) << c::ErrorJson(reference.error());
+    const auto &ref = reference.value();
+    const auto bytes = source.get_verified(ref.content_addressed_store_key,
+                                           ref.content_digest, ref.byte_size);
+    ASSERT_TRUE(bytes);
+    const std::vector<d::PreparedActivationArtifact> gripper_artifacts{
+        {ref.content_addressed_store_key, ref.content_digest, *bytes}};
+    const auto control = d::detail::parse_and_verify_control_domain_control(
+        *bytes, &bundle->value().cell_graph, map->control_bindings());
+    for (const auto &row :
+         control.find_object_member("stop_applicability")->as_array()) {
+      if (row.find_object_member("control_binding_id")->as_string() !=
+              bound.control_binding_id.value() ||
+          row.find_object_member("disposition")->as_string() != "stoppable")
+        continue;
+      const auto rows = d::read_qualified_io_stop_stage_rows(
+          *bundle, *map, bound.control_binding_id,
+          bound.control_binding_revision,
+          c::ControlRouteId(
+              row.find_object_member("control_route_id")->as_string()),
+          gripper_artifacts);
+      ASSERT_TRUE(rows.ok()) << c::ErrorJson(rows.error());
+      const auto entry = c::CheckIoRuleStopChainHasEntry(rows.value());
+      ASSERT_FALSE(entry.ok());
+      EXPECT_TRUE(c::HasReason(entry.error(),
+                               c::ErrorReason::io_rule_stop_entry_not_qualified));
+      const auto &raw = row.find_object_member("escalation_stages")->as_array();
+      ASSERT_EQ(rows.value().size(), raw.size());
+      for (std::size_t i = 0; i < raw.size(); ++i) {
+        EXPECT_EQ(c::to_string(rows.value()[i].command_kind),
+                  raw[i].find_object_member("containment_command")
+                      ->find_object_member("command_kind")
+                      ->as_string());
+        if (rows.value()[i].command_kind ==
+            c::StopContainmentCommandKind::kLogicalCancel) {
+          EXPECT_EQ(rows.value()[i].stop_action_class,
+                    c::StopActionClass::kControlled);
+          ++logical;
+        }
+      }
+    }
+  }
+  EXPECT_GT(logical, 0U);
 }
 
 } // namespace

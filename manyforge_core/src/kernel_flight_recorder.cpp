@@ -66,6 +66,7 @@ const char* kernel_event_type_name(KernelEventType type) {
     case kRuntimeCollisionCoverage: return "runtime_collision_coverage";
     case kContactRuleViolation: return "contact_rule_violation";
     case kParticipantDispatchOutcome: return "participant_dispatch_outcome";
+    case kReplacementSourceReported: return "replacement_source_reported";
   }
   return "unknown";
 }

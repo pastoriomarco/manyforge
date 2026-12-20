@@ -1215,6 +1215,29 @@ TEST(ControllerLaunchSupervisor, ALeaderExitWakesItsWatchers) {
   EXPECT_EQ(late, 1);
 }
 
+// OD-663: the launch's PR_SET_PDEATHSIG follows the process-wide spawn thread,
+// not the thread whose ensure started it.
+TEST(ControllerLaunchSupervisor, ALaunchOutlivesTheThreadWhoseEnsureStartedIt) {
+  FakeLaunch fake;
+  ControllerLaunchSupervisor supervisor(2s);
+  std::shared_ptr<ControllerLaunchProcess> process;
+  std::thread starter([&] {
+    process = supervisor
+                  .ensure(ros2_control_launch_command(mock_artifacts(fake.root())),
+                          fake.root() / "launch.artifacts")
+                  .process;
+  });
+  starter.join();
+  ASSERT_NE(process, nullptr);
+  ASSERT_TRUE(fake.wait_for(fake.out(process->pid(), ".args")));
+  // The signal of an ended spawning thread is sent after join returns: give
+  // it time to land.
+  std::this_thread::sleep_for(200ms);
+  EXPECT_FALSE(process->exited().has_value());
+  ASSERT_TRUE(supervisor.observe("dual_lite6").has_value());
+  EXPECT_TRUE(supervisor.observe("dual_lite6")->running);
+}
+
 TEST(ControllerLaunchOutputTail, KeepsTheLastLinesWithinTheByteBoundOnACharacterBoundary) {
   EXPECT_EQ(LaunchOutputTailDetail("").text, "");
   EXPECT_FALSE(LaunchOutputTailDetail("").cut);

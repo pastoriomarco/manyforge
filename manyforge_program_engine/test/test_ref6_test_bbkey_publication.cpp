@@ -8,6 +8,7 @@
 #include "manyforge_program_engine/cell_value_source.hpp"
 #include "manyforge_program_engine/engine_liveness.hpp"
 #include "manyforge_program_engine/persistent_register.hpp"
+#include "manyforge_program_engine/wait.hpp"
 
 #include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <manyforge_link_schema/p3_encode.generated.hpp>
@@ -239,7 +240,21 @@ class CellValueSourceLivenessRef6 : public ::testing::Test {
     source_->SetFaultLatch(liveness_.get());
     source_->SetLog(&log_);
     context_.cycle_generation = 7U;
-    context_.latest_fact = [](const FactKey &) -> const KeptFact * { return nullptr; };
+    // OD-650 round 4: the host's kept F8 `cell` fact, its rule catalog (no
+    // rules) of publication `generation_` for the fixture's selection.
+    held_cell_ = std::make_unique<HeldEvent>(FactFrameOf(
+        LinkId::kExecutionHost, "cell", {},
+        completion::Completed(completion::FactValueTable(LinkId::kExecutionHost, "cell"),
+                              {{"publication_generation", Int(generation_)},
+                               {"rule_catalog", Obj({{"retained_bundle_id", Text("bundle-1")},
+                                                     {"graph_revision", Text("graph-1")},
+                                                     {"program_binding_id", Text(binding_)},
+                                                     {"rule_ids", Arr({})},
+                                                     {"read_keys", Arr({})}})}})));
+    cell_.Keep(held_cell_->message(), held_cell_->frame().l1_fact()->fact_as_cell()->value());
+    context_.latest_fact = [this](const FactKey &key) -> const KeptFact * {
+      return key == CellFactKey() ? &cell_ : nullptr;
+    };
   }
 
   void TearDown() override {
@@ -375,6 +390,8 @@ class CellValueSourceLivenessRef6 : public ::testing::Test {
   std::int64_t generation_{5};
   bool condition_{true};
   CanonicalValue::Array binding_targets_;
+  std::unique_ptr<HeldEvent> held_cell_;
+  KeptFact cell_;
 };
 
 // KEEP-AS-REFERENCE test_bbkey_publication.py::test_late_ack_of_a_replaced_sender_leaves_the_newer_loss_open

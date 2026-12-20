@@ -115,6 +115,26 @@ interface ProgramWorkspaceProps {
   onKeyDeclarationRequestHandled?: () => void;
 }
 
+/**
+ * Why the inspector is read-only. A Program operation in progress is transient
+ * (every field commit is one): it floats over the fields, so committing a field
+ * with Tab or Enter never moves the next one. Lasting reasons stay a strip.
+ */
+export function ProgramInspectorReadOnlyNotice({ reason, transient }: {
+  reason: string;
+  transient: boolean;
+}) {
+  const notice = (
+    <p
+      className={`central-inspector-notice notice severity-warning ${transient ? 'notice-floating' : 'notice-strip'}`}
+      role="status"
+    >
+      <span><strong>Editing is unavailable.</strong> {reason}</span>
+    </p>
+  );
+  return transient ? <div className="program-inspector-overlay-anchor">{notice}</div> : notice;
+}
+
 export function ProgramWorkspace({
   selectedNodeId: controlledSelectedNodeId,
   onSelectedNodeIdChange,
@@ -776,9 +796,10 @@ export function ProgramWorkspace({
               </div>
             </header>
             {inspectorActive && !inspectorMinimized && inspectorReadOnlyReason !== null && (
-              <p className="central-inspector-notice notice severity-warning notice-strip" role="status">
-                <span><strong>Editing is unavailable.</strong> {inspectorReadOnlyReason}</span>
-              </p>
+              <ProgramInspectorReadOnlyNotice
+                reason={inspectorReadOnlyReason}
+                transient={!authoringUnavailable && busy}
+              />
             )}
             {inspectorActive && !inspectorMinimized && (
               <div className="program-inspector-scroll central-inspector-scroll">

@@ -315,7 +315,9 @@ class ManagerSender final : public RequestSender {
                      {"execution_blocks", A({})},
                      // OD-510 (6): no physical composition (publication 0, capacities 0).
                      {"publication_generation", N(0.0)},
-                     {"capacities", CellCapacities(0)}};
+                     {"capacities", CellCapacities(0)},
+                     // OD-650 round 4: null with no composition.
+                     {"rule_catalog", CanonicalValue()}};
   flatbuffers::FlatBufferBuilder builder;
   const auto frame = sj::FromCanonicalValue(
       builder, sj::TableIndex("L1FactFrame"),

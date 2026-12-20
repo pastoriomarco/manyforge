@@ -224,6 +224,46 @@ TEST(LookAheadStops, AMotionWhoseEndIsItsResultEndsTheWindowAtItself) {
   EXPECT_EQ(executing.depends_on, "end_position");
 }
 
+// OD-659: a Move until signal with a zone whose end without a trip continues
+// to the next node blends into it (a trip stops the robot before the next
+// move starts); a Move until signal is blended into, with the same or
+// another signal. Its end stays its result when an end without a trip fails
+// the node (or a value source chooses) or when it writes a stop pose; a
+// Probe search never blends.
+TEST(LookAheadStops, AMoveUntilSignalWithAZoneBlendsWhenItsEndWithoutATripContinues) {
+  const auto until = [](const std::string &id, Object parameters, Object extra = {}) {
+    return Move(id, "arm", "motion.move_until_signal", std::move(extra), std::move(parameters));
+  };
+  const auto chain = [&](CanonicalValue first) {
+    return Compiled(Seq("root", {std::move(first), until("second", {}), Move("m3")}));
+  };
+  const auto blends = chain(until("first", {{"blend_zone_m", Num(0.01)}}));
+  const auto from = WalkOne(blends, "first");
+  EXPECT_EQ(from.window, (Ids{"second"}));
+  EXPECT_TRUE(from.immediate_blend_successor);
+  EXPECT_EQ(from.stops_at, "second");
+  EXPECT_EQ(from.depends_on, "end_position");
+  const auto authored = chain(until("first", {{"blend_zone_m", Num(0.01)}, {"on_no_signal", Text("success")}}));
+  EXPECT_TRUE(WalkOne(authored, "first").immediate_blend_successor);
+  for (const auto &program : {
+           chain(until("first", {})),
+           chain(until("first", {{"blend_zone_m", Num(0.01)}, {"on_no_signal", Text("failure")}})),
+           chain(until("first", {{"blend_zone_m", Num(0.01)}, {"stop_pose_key", Text("touched")}})),
+           chain(until("first", {{"blend_zone_m", Num(0.01)}},
+                       {{"value_sources", Obj({{"on_no_signal", Obj({{"kind", Text("blackboard_key")},
+                                                                    {"reference", Text("route")}})}})}})),
+       }) {
+    const auto stopped = WalkOne(program, "first");
+    EXPECT_TRUE(stopped.window.empty());
+    EXPECT_EQ(stopped.stops_at, "first");
+    EXPECT_EQ(stopped.depends_on, "end_position");
+  }
+  const auto probe = Compiled(Seq("root", {Move("m1"), Move("search", "arm", "motion.probe_search")}));
+  const auto into_probe = WalkOne(probe, "m1");
+  EXPECT_EQ(into_probe.window, (Ids{"search"}));
+  EXPECT_FALSE(into_probe.immediate_blend_successor);
+}
+
 // OD-658: a contact collision rule does not make a motion's end its result.
 // Blended, the next move's rules take over at the hand-over, so a move with
 // a contact rule is a blend successor and a blend source like any other.
@@ -1160,6 +1200,26 @@ TEST(MotionBlend, ExactEndReportsATimingMissOnlyWhenPreparationIsUnready) {
   EXPECT_TRUE(rig.Requests("arm").empty());
 }
 
+// B's preparation never started before A's exact end: the miss says so,
+// never `not_prepared_in_time` (which needs a started preparation). Here no
+// scene revision was known, or A was never seen executing.
+TEST(MotionBlend, ExactEndBeforeBsPreparationStartedIsPreparationNotStarted) {
+  for (const bool scene : {false, true}) {
+    SCOPED_TRACE(scene);
+    SequenceRig rig(2, true, 0.04);
+    if (scene) rig.PublishScene(1);
+    rig.AcceptFirst();
+    if (!scene) rig.FirstAssessment();
+    EXPECT_TRUE(rig.Requests("prepare").empty());
+    rig.EndMotion(rig.Submit("m1"), "target_submit");
+    const auto marks = Member(rig.owner->StatusObject(), "motion_marks").as_object();
+    ASSERT_EQ(marks.size(), 1U);
+    EXPECT_EQ(Member(LastBlendReason(marks, "m1"), "code"), Text("preparation_not_started"));
+    EXPECT_EQ(Member(LastBlend(marks, "m1"), "prepared"), CanonicalValue(false));
+    EXPECT_NE(rig.Submit("m2"), 0U);
+  }
+}
+
 TEST(MotionBlend, PublishedOutcomeReportsWhyAnEligibleBlendEndsExactly) {
   for (const int look_ahead : {0, 2}) {
     SCOPED_TRACE(look_ahead);
@@ -1210,8 +1270,23 @@ TEST(MotionBlend, PublishedOutcomeReportsWhyAnEligibleBlendEndsExactly) {
   }
 }
 
-TEST(MotionBlend, NoJoinedPathLeavesTheStandalonePreparationForB) {
-  SequenceRig rig(2, true, 0.04);
+/// The History `blend_not_possible` records captured so far.
+[[nodiscard]] std::vector<const CanonicalValue *> BlendMisses(const history_test::HistoryCapture &captured) {
+  std::vector<const CanonicalValue *> misses;
+  for (const auto &event : captured.events)
+    if (Member(event.as_object(), "event") == Text("blend_not_possible")) misses.push_back(&event);
+  return misses;
+}
+
+// OD-652: B ready standalone without a joined path and without a named check
+// is still a miss (no silent exact end); B starts from its preparation.
+TEST(MotionBlend, NoJoinedPathLeavesTheStandalonePreparationForBAndRecordsTheMiss) {
+  history_test::HistoryCapture captured;
+  FakeClock clock;
+  RecordingLog log;
+  HistoryRecorder history(captured, clock, [] { return std::int64_t{1'700'000'000'000'000'000}; },
+                          log, "0123456789abcdef");
+  SequenceRig rig(2, true, 0.04, false, &history);
   rig.PublishScene(1);
   rig.AcceptFirst();
   rig.FirstAssessment();
@@ -1224,7 +1299,14 @@ TEST(MotionBlend, NoJoinedPathLeavesTheStandalonePreparationForB) {
   const auto starts = rig.Requests("submit");
   ASSERT_EQ(starts.size(), 2U);
   EXPECT_EQ(Member(starts.back()->members, "preparation_id"), Int(prepared));
-  EXPECT_EQ(Member(rig.owner->StatusObject(), "motion_marks"), CanonicalValue(Object{}));
+  const auto marks = Member(rig.owner->StatusObject(), "motion_marks").as_object();
+  ASSERT_EQ(marks.size(), 1U);
+  EXPECT_EQ(Member(LastBlendReason(marks, "m1"), "code"), Text("joined_path_unavailable"));
+  EXPECT_EQ(Member(LastBlend(marks, "m1"), "prepared"), CanonicalValue(true));
+  const auto misses = BlendMisses(captured);
+  ASSERT_EQ(misses.size(), 1U);
+  EXPECT_EQ(Member(Member(misses.front()->as_object(), "facts").as_object(), "reason"),
+            Text("joined_path_unavailable"));
 }
 
 TEST(MotionBlend, CollisionMissKeepsTheStandalonePreparationForB) {
@@ -1353,7 +1435,12 @@ TEST(MotionBlend, F10DisarmsOnceAndNotStartedLeavesAnOrdinaryStart) {
   rig.EndMotion(rig.Submit("m1"), "target_submit");
   EXPECT_NE(rig.Submit("m2"), 0U);
   EXPECT_EQ(rig.Requests("arm").size(), 1U);
-  EXPECT_EQ(Member(rig.owner->StatusObject(), "motion_marks"), CanonicalValue(Object{}));
+  // OD-652: the host answers a withdrawn arm with no miss; the run owner
+  // records why it withdrew B (no silent exact end).
+  const auto marks = Member(rig.owner->StatusObject(), "motion_marks").as_object();
+  ASSERT_EQ(marks.size(), 1U);
+  EXPECT_EQ(Member(LastBlendReason(marks, "m1"), "code"), Text("scene_changed_before_send"));
+  EXPECT_EQ(Member(LastBlend(marks, "m1"), "misses"), Int(1));
 }
 
 TEST(MotionBlend, MissMarksAAndLeavesBForTheNormalTreeStart) {
@@ -2899,6 +2986,9 @@ TEST(GapRun, AnInputChecksReadAtBsPreparationSelectsTheRoute) {
     const auto discards = rig.Requests("discard_preparation");
     ASSERT_EQ(discards.size(), 1U) << rig.Sent();
     rig.Discarded(discards.front()->request_id);
+    // The discarded preparation's own result: B is prepared again only after
+    // it (a robot has one preparation in flight).
+    rig.Ready(prepares.front()->request_id);
     rig.FirstAssessment("executing", 3);
     const auto again = rig.Requests("prepare");
     ASSERT_EQ(again.size(), 2U) << rig.Sent();
@@ -3053,25 +3143,25 @@ TEST(GapRun, APoseCopyBetweenMotionsRunsAsAnOrdinaryWrite) {
 // tree order and B is submitted.
 TEST(GapRun, AWriteNeedingAGuardWithNoHostComparisonIsNotArmedAndWritesNothingAhead) {
   GapSetup gap;
-  KeyDeclaration seen = Key("seen", "scene_selection_result");
+  // `seen` holds its value from the run's start: m1's start selects the
+  // route on it (the check passes on the copy, so B is m2).
+  KeyDeclaration seen = Key("seen", "scene_selection_result", KeyAccess::kReadWrite,
+                            Obj({{"outcome", Text("no_match")}, {"selected_object_id", Text("")}}));
   seen.fields = {KeyField{"outcome", "string"}, KeyField{"selected_object_id", "scene_resource"}};
   gap.keys.push_back(std::move(seen));
-  gap.keys.push_back(Key("label", "string", KeyAccess::kReadWrite, Text("")));
+  gap.keys.push_back(Key("label", "string", KeyAccess::kReadWrite, Text("none")));  // a Program text is non-empty
   gap.leaves.push_back(GapCopy("write", "label", "seen", link::ProgramValueType::string_, "outcome"));
   gap.leaves.push_back({"check", "logic.check_value",
                         {{"key", Text("label")}, {"operator", Text("==")}, {"value", Text("no_match")}}, std::nullopt});
   SequenceRig rig(2, true, 0.04, false, nullptr, nullptr, &gap);
-  ASSERT_TRUE(std::holds_alternative<InputWrite>(rig.rig.store->WriteInput(
-      "seen", Obj({{"outcome", Text("no_match")}, {"selected_object_id", Text("")}}), OperatorOrigin())));
-  rig.engine.Settle();
   rig.PublishScene(1);
   rig.AcceptFirst();
   rig.FirstAssessment();
   const auto prepares = rig.Requests("prepare");
-  ASSERT_EQ(prepares.size(), 1U);
+  ASSERT_EQ(prepares.size(), 1U) << rig.Sent();
   rig.Ready(prepares.front()->request_id, true);
-  EXPECT_TRUE(rig.Requests("arm").empty());
-  EXPECT_EQ(std::get<CanonicalValue>(rig.rig.store->Read("label")), Text(""));
+  EXPECT_TRUE(rig.Requests("arm").empty()) << rig.Sent();
+  EXPECT_EQ(std::get<CanonicalValue>(rig.rig.store->Read("label")), Text("none"));
   EXPECT_NE(rig.owner->NodeStatuses().at("write"), "succeeded");
   rig.EndMotion(rig.Submit("m1"), "target_submit");
   EXPECT_EQ(std::get<CanonicalValue>(rig.rig.store->Read("label")), Text("no_match"));
@@ -3115,7 +3205,7 @@ TEST(GapRun, AGapNodeFailingAfterTheCommitWhereItsRouteExpectedItToPassEndsB) {
 // OD-638: the check was confirmed expecting false (count is 0.7, so B is
 // m3 on the Fallback), but A's commit result reports it true: the host and
 // the engine disagree about the same value. A defect: the engine's
-// component fault is latched (program_engine_internal_error, its cause the
+// component fault is latched (program_engine_internal_error, its details the
 // node and both results), the check is recorded with its real result, the
 // other branch (m2) is never taken, B is entered once and ended, and the
 // run ends failed with the fault as its reason: one run end, one History
@@ -3128,9 +3218,10 @@ TEST(GapRun, AGapNodeFailingAfterTheCommitWhereItsRouteExpectedItToPassEndsB) {
 // reason its connection-lost code): the internal fault replaces it.
 enum class GapRace { kNone, kHalt, kStop, kPriorFault, kLinkLost };
 
-// The nested mismatch of an OD-638 fault (`error`: its stored LinkError):
-// the node's result path, `failed` expected (B's route), `succeeded` seen.
-void ExpectGapMismatch(const CanonicalValue &error, const std::string &path_prefix) {
+// The mismatch of an OD-638 fault (`error`: its stored LinkError), OD-661: the
+// cause is lean (code and reason only); the fault's own details name the node
+// instance, its result path, `failed` expected (B's route), `succeeded` seen.
+void ExpectGapMismatch(const CanonicalValue &error, const std::string &node, const std::string &path_prefix) {
   ASSERT_TRUE(error.is_object());
   EXPECT_EQ(Member(error.as_object(), "code"), Text("program_engine_internal_error"));
   const CanonicalValue *cause = error.find_object_member("cause");
@@ -3138,8 +3229,10 @@ void ExpectGapMismatch(const CanonicalValue &error, const std::string &path_pref
   ASSERT_TRUE(cause->is_object());
   EXPECT_EQ(Member(cause->as_object(), "code"), Text("program_node_failed"));
   EXPECT_EQ(Member(cause->as_object(), "reason"), Text("value_mismatch"));
-  const CanonicalValue details = Member(cause->as_object(), "details");
+  EXPECT_EQ(cause->find_object_member("details"), nullptr);
+  const CanonicalValue details = Member(error.as_object(), "details");
   ASSERT_TRUE(details.is_object());
+  EXPECT_EQ(Member(details.as_object(), "node_instance_id"), Text(node));
   const CanonicalValue problem = Member(details.as_object(), "problem");
   ASSERT_TRUE(problem.is_object());
   const CanonicalValue path = Member(problem.as_object(), "path");
@@ -3218,7 +3311,7 @@ void ExpectGapDisagreementFailsTheRun(const GapRace race) {
   }
   EXPECT_EQ(rig.owner->state(), RunState::kFailed);
   EXPECT_EQ(rig.sink.ended_count, 1U);
-  // The run's reason: the fault, its cause the node's two results.
+  // The run's reason: the fault, its details the node's two results.
   ASSERT_TRUE(rig.owner->reason().has_value());
   EXPECT_EQ(rig.owner->reason()->code(), "program_engine_internal_error");
   // One History end, failed, carrying the code and the nested mismatch.
@@ -3233,7 +3326,8 @@ void ExpectGapDisagreementFailsTheRun(const GapRace race) {
   ASSERT_NE(error, nullptr);
   // The first internal fault's cause (kPriorFault: m2's attempt 99; else
   // the check's), which also replaced a lost link's reason (kLinkLost).
-  ExpectGapMismatch(*error, race == GapRace::kPriorFault ? "node[m2].attempt[99" : "node[check].attempt[");
+  ExpectGapMismatch(*error, race == GapRace::kPriorFault ? "m2" : "check",
+                    race == GapRace::kPriorFault ? "node[m2].attempt[99" : "node[check].attempt[");
   // Ended by the defect, not by an operator (fix2): the final status's
   // run_end and the History facts name a failed end, no `stopped_by`.
   const CanonicalValue *facts = finished.front()->find_object_member("facts");

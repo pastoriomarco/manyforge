@@ -135,6 +135,26 @@ void CaptureKeys(const CatalogParameterRules &catalog, const params::Parameters 
   Unique(row.writes);
 }
 
+/// Whether a value source supplies the parameter at `path`.
+[[nodiscard]] bool ValueSourced(const link::ProgramNode &node, const std::string_view path) {
+  if (const auto *sources = node.value_sources())
+    for (const auto *source : *sources)
+      if (Text(source->path()) == path) return true;
+  return false;
+}
+
+/// A Move until signal whose end without a trip continues to the next node
+/// and writes no stop pose, with a zone: its end is a result only on a trip,
+/// which stops the robot before the next move starts, so its end does not
+/// hold back the next motion (spec 400 §7.4.4 item 2 amended by OD-659 (4)).
+/// A value source on `on_no_signal` leaves the route unknown here.
+[[nodiscard]] bool ContinuesWithoutTrip(const params::MotionMoveUntilSignalParameters &p,
+                                        const link::ProgramNode &node) {
+  return (ValueSourced(node, "blend_zone_m") || p.blend_zone_m.value_or(0.0) > 0.0) &&
+         !ValueSourced(node, "on_no_signal") && p.on_no_signal != link::NodeResultChoice::failure &&
+         !p.stop_pose_key.has_value();
+}
+
 /// Only motion inputs need live counts. In particular, declaring an outcome
 /// for every motion does not multiply the stored graph by Parallel depth.
 void IndexBranches(CapturedProgram &program) {
@@ -329,7 +349,9 @@ class Compiler {
     std::visit(
         [&](const auto &p) {
           using T = std::decay_t<decltype(p)>;
-          if constexpr (std::is_same_v<T, params::LogicSetValueParameters>) {
+          if constexpr (std::is_same_v<T, params::MotionMoveUntilSignalParameters>) {
+            if (ContinuesWithoutTrip(p, node)) row.later_motions_depend.clear();
+          } else if constexpr (std::is_same_v<T, params::LogicSetValueParameters>) {
             row.written_key = p.key.value_or(std::string());
           } else if constexpr (std::is_same_v<T, params::GeometryOffsetPoseParameters>) {
             row.written_key = p.output_key.value_or(std::string());

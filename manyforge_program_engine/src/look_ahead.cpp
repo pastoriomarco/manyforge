@@ -19,7 +19,9 @@ using Object = CanonicalValue::Object;
 /// A motion whose end position is its result (spec 400 §7.4.4 item 2): one
 /// that ends where its signal or contact stops it. A contact collision rule
 /// does not make one: blended, the successor's rules take over at the
-/// hand-over (OD-658).
+/// hand-over (OD-658). Nor does a Move until signal with a zone whose end
+/// without a trip continues to the next node: a trip stops the robot before
+/// the next move starts (OD-659 (4), captured_program.cpp).
 [[nodiscard]] bool EndIsResult(const CapturedNode &node) {
   return node.later_motions_depend == "end_position";
 }
@@ -488,7 +490,9 @@ bool OtherWriters(const CapturedProgram &program, const CapturedNode &motion,
       }
       for (const auto reader : followed) entry.follows.push_back({reader, node.order});
       if (entry.window.empty()) {
-        entry.immediate_blend_successor = immediate && !EndIsResult(node);
+        // A Probe search never blends (OD-659 (3)); a move whose end is its
+        // result is blended into, its own rule watching from the hand-over.
+        entry.immediate_blend_successor = immediate && node.kind != link::NodeParameters::motion_probe_search;
         if (entry.immediate_blend_successor) {
           entry.gap = std::move(gap);
           entry.gap_not_there_yet = GapNotThereYet(program, entry.gap, executing, entry.gap_computed,

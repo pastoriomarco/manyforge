@@ -1659,6 +1659,7 @@ void EngineElements::AdmitArm(const RoutedRequest &request, Reply reply,
   };
   const auto not_started = [&] {
     discard_preparation();
+    EndMock(id);
     ReleaseArm(id, source);
     auto &encoder = AnswerEncoder();
     encoder.Begin();
@@ -1674,6 +1675,19 @@ void EngineElements::AdmitArm(const RoutedRequest &request, Reply reply,
   auto &encoder = AnswerEncoder();
   encoder.Begin();
   auto &builder = encoder.builder();
+  // O4 (OD-659): an interrupt move's Mock input script starts with its arm,
+  // its first Start, as a submit's does; it ends with the request.
+  Offset<link::StartMockIoNodeSimulationReply> mock_simulation;
+  if (const auto *script = members.mock_simulation()) {
+    auto started = StartMock(id, run, *script, builder);
+    if (const auto *refused = std::get_if<core::ErrorDTO>(&started)) {
+      discard_preparation();
+      Refuse(reply, *refused);
+      ReleaseArm(id, source);
+      return;
+    }
+    mock_simulation = std::get<Offset<link::StartMockIoNodeSimulationReply>>(started);
+  }
   auto outcome = host_.ArmTarget(run, id, predecessor, members, dispatch, builder, stop);
   if (const auto *failure = std::get_if<ReplyRefusal>(&outcome)) {
     const bool lost_source = core::HasReason(failure->error, core::ErrorReason::prepared_execution_stale) ||
@@ -1698,14 +1712,15 @@ void EngineElements::AdmitArm(const RoutedRequest &request, Reply reply,
     }
     discard_preparation();
     // Let Program see the refusal before A can publish its exact end.
-    Refuse(reply, failure->error);
+    RefuseStarted(reply, mock_simulation, failure->error);
+    EndMock(id);
     ReleaseArm(id, source);
     return;
   }
   const auto *accepted = Read<link::SubmitReply>(builder, std::get<ReplyValue>(outcome).value);
   const auto operation_id = accepted->accepted()->operation_id();
   const auto sent = Accept(reply, encoder, link::L1Accepted::target_arm,
-                           WriteSubmitAccepted(builder, *accepted).Union());
+                           WriteSubmitAccepted(builder, *accepted, mock_simulation).Union());
   // An admission acknowledgement says nothing about B's dispatch. The
   // successor's operation route is bound only after A's commit result.
   if (sent && joined && dispatch->state() != core::ExecutionDispatchToken::State::kFenced &&
@@ -1886,6 +1901,7 @@ bool EngineElements::FinishBlend(const std::uint64_t id) {
       settle_preparation_locked(armed->second);
       finished.emplace(std::move(opened_.extract(armed).mapped()));
     }
+    EndMock(id);
     if (finished->reply) {
       if (!stopped && state != core::BlendDisposition::kDisarmed) {
         // OD-652: a miss names the check that refused B at its send, never a

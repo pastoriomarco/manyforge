@@ -293,10 +293,12 @@ struct CancelledPass final {
 };
 
 TEST(OccupancyMapHost, ARetiredMapWaitsForACancelledPassAndIsReleasedOnTheOwnerThread) {
-  // The host's retirement: StopIssuing at the committed Load, the retiring
-  // composition drops its references, a cancelled pass still holds its
-  // world; its worker's release wakes the host, which then releases the
-  // map (the control's final release) on its own thread.
+  // The host's retirement (OD-649): StopIssuing at the committed Load, the
+  // retiring composition goes (with it the map's planner feed, a holder of
+  // the source) and only the retiring-map hold (RetiringOccupancyMap: the
+  // source owner and the control) waits, while a cancelled pass still holds
+  // its world; its worker's release wakes the host, which then releases the
+  // hold (the control's final release) on its own thread.
   auto control = std::make_shared<RecordingControl>();
   std::weak_ptr<RecordingControl> watched = control;
   std::atomic<int> wakes{0};
@@ -314,9 +316,10 @@ TEST(OccupancyMapHost, ARetiredMapWaitsForACancelledPassAndIsReleasedOnTheOwnerT
   CancelledPass pass{map->source->source()};
   ASSERT_NE(pass.world_source, nullptr);
   map->source->StopIssuing();
-  std::vector<std::shared_ptr<OccupancyMapHost>> retiring{std::move(map)};
+  std::vector<RetiringOccupancyMap> retiring{{map->source, map->control}};
+  map.reset();  // The composition is released at once.
   const auto settle = [&] {
-    std::erase_if(retiring, [](const auto &each) { return !each->source->held(); });
+    std::erase_if(retiring, [](const auto &each) { return !each.source->held(); });
   };
   settle();
   ASSERT_EQ(retiring.size(), 1U);  // Still held by the pass.

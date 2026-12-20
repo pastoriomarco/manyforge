@@ -1,5 +1,5 @@
 <?xml version='1.0' encoding='utf-8'?>
-<robot name="xarm_gripper">
+<robot name="xarm_gripper" version="1.2">
   <material name="White">
     <color rgba="1.0 1.0 1.0 1.0" />
   </material>

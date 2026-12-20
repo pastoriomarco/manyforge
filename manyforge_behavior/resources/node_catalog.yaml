@@ -2,7 +2,7 @@
 api_version: manyforge.node_catalog.v4
 content_version: 5.2.0
 catalog_id: manyforge_builtin
-catalog_digest: sha256:08c3676f6082f89032d42d1cca2faa7cec84a31b28d9284529e00c942ecb9e88
+catalog_digest: sha256:aa05f8dd5583466cb32aaea1d4f47e9cf7502024dc7f938a6be9ea44bcc0ee3e
 schema_types:
   tcp_selector:
     type: object
@@ -2789,6 +2789,20 @@ entries:
       type: array
       items:
         schema_ref: '#/schema_types/mock_signal_simulation'
+  - id: blend_zone_m
+    required: false
+    description: Blend zone in meters, a TCP distance from this move's target, 0 or
+      more; absent or 0 stops exactly at the target. A zone joins this move with the
+      next move of the same robot in the branch, best effort, and is shortened so
+      that neither path is left or joined beyond its middle. It takes effect only
+      when an end without a trip continues to that move (on_no_signal success) and
+      stop_pose_key is omitted. A trip before the joined path takes over stops the
+      robot and the next move does not start. Not blend_radius_m.
+    default: 0.0
+    schema:
+      type: float
+      constraints:
+        min_inclusive: 0.0
   - id: triggers
     required: false
     description: Output triggers of this move, at most 8, in order. Each sets one

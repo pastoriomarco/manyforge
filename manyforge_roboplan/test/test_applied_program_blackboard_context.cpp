@@ -163,8 +163,10 @@ TEST_F(AppliedProgramBlackboardContextTest,
   const auto capacity =
       host_detail::CompiledProgramBlackboardKeyCapacity(product);
   ASSERT_TRUE(capacity.ok()) << capacity.error().code;
-  // count, label, ratio, ready; no rule reads any of them.
-  EXPECT_EQ(capacity.value(), 4U);
+  // count, label, ratio, ready (no rule reads any of them), the
+  // motion_group_state.all every Program declares, and the three io_anomaly.*
+  // keys of the fixture's I/O device (only interrupt_state.* is left out).
+  EXPECT_EQ(capacity.value(), 8U);
   const auto context = CompileAppliedProgramBlackboardContext(
       Applied(), program, binding, *bundle);
   ASSERT_TRUE(context.ok()) << context.error().code;

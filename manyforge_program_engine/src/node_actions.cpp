@@ -8372,6 +8372,17 @@ std::optional<link::Seq<link::TriggerRequestIn>> NodeActionFactory::MotionTrigge
   return TriggersIn(arena, inputs.parameters, carry->triggers);
 }
 
+const link::MockIoNodeStartIn *NodeActionFactory::MotionMockScript(
+    const std::string_view node, const NodeAttempt &attempt, const AttemptInputs &inputs,
+    link_input::Arena &arena) {
+  const auto *p = std::get_if<params::MotionMoveUntilSignalParameters>(&inputs.parameters);
+  NodeCarry *carry = CarryOf(node);
+  if (p == nullptr || carry == nullptr)
+    return nullptr;
+  return MockScript(arena, p->mock_simulation, *carry, attempt, *shared_->services.binding,
+                    shared_->services.mock_lane);
+}
+
 std::optional<ResolvedMotionPreparation> NodeActionFactory::ResolveMotionPreparation(
     const std::string_view node_instance_id) const {
   const auto found = shared_->leaves.find(node_instance_id);
@@ -8379,7 +8390,7 @@ std::optional<ResolvedMotionPreparation> NodeActionFactory::ResolveMotionPrepara
     return std::nullopt;
   const auto &request = found->second.inputs;
   const KindRow *row = RowOf(request.kind);
-  if (row == nullptr || row->make != &Make<MotionAction> || IsInterruptMotion(request.kind))
+  if (row == nullptr || row->make != &Make<MotionAction>)
     return std::nullopt;
   const auto &services = shared_->services;
   auto inputs = ResolveAttemptInputs(*services.store, *services.rules, request);

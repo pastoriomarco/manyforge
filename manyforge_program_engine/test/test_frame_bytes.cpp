@@ -645,7 +645,7 @@ TEST(FrameBytes, AFailureHoldsOfferRetryAndContinue) {
   ApplyAction(rig, 3U, FocusedOffer(FrameOf(rig.owner)), "continue_with_failure", "40000000000000040000000000000003");
   rig.engine.AdvanceAndSettle(kDefaultMinimumBackgroundCycle, 2);
   EXPECT_EQ(Digest("failure_hold", Record(rig)),
-            "sha256:ede09391109ce82d7998298acae64c1d6ed9365cfebeabea8e6c5b23bfd046b0");
+            "sha256:b50ca9d7d9806c42b0a66abcbe1a90235302a15c3e0d95d698d328f6ae9773a4");
 }
 
 // An operator Stop's hold: its offer, a newer assessment (a new revision),
@@ -676,7 +676,7 @@ TEST(FrameBytes, AnOperatorStopHoldsOfferAndItsReset) {
   EXPECT_TRUE(rig.replies.refused.empty());
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   EXPECT_EQ(Digest("operator_stop_hold", Record(rig)),
-            "sha256:d3a76124c755742c580054382c3e72d717ac387ece1ec50dadf86a6b4c3f5be5");
+            "sha256:b65df42a73dccea659c9d3db397900f7a4d80609368194c4691f345185c87a2b");
 }
 
 // An operator question: asked, asked again unchanged, changed, answered.
@@ -707,7 +707,7 @@ TEST(FrameBytes, AnOperatorQuestionAskedChangedAndAnswered) {
   ApplyAction(rig, 2U, questions.front().as_object(), "continue", "40000000000000040000000000000005");
   turn(4);
   EXPECT_EQ(Digest("question", Record(rig)),
-            "sha256:79e126a957cabac11ecd384979af2be38c776f8b73f2cba97b06db9887293fd1");
+            "sha256:52eb8b91cade27f874946391787369e8f6840f72a0251a7a3d169376ff51370f");
 }
 
 // 203 nodes in two named groups: reactions, an operator Stop's hold with its
@@ -777,7 +777,7 @@ TEST(FrameBytes, AWideRunsReactionsHoldsAndOffers) {
     rig.React(i);
   rig.React(12);
   EXPECT_EQ(Digest("wide", Record(rig)),
-            "sha256:ba1f12950135b76933b36e2cf8b2f13f66a69b94bb6c2e147a25d2470b504c9c");
+            "sha256:e11853fcc5c8d42f5df6724b46df2e156940127a4890041d8758885bf0e6d741");
 }
 
 }  // namespace

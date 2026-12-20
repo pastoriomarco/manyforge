@@ -48,6 +48,15 @@ Result<std::uint64_t> ResolveIoRuleStopEntryIndex(
   return Reply::Ok(static_cast<std::uint64_t>(selected));
 }
 
+Result<void> CheckIoRuleStopChainHasEntry(std::span<const IoRuleStopEntryRowDTO> rows) {
+  const auto default_entry = ResolveIoRuleStopEntryIndex(rows, std::nullopt);
+  if (default_entry.ok()) return Result<void>::Ok();
+  for (const auto& stage : rows)
+    if (ResolveIoRuleStopEntryIndex(rows, stage.stop_escalation_stage_id).ok())
+      return Result<void>::Ok();
+  return Result<void>::Err(default_entry.error());
+}
+
 Result<std::uint64_t> ResolveIoRuleSuccessThroughIndex(
     std::span<const IoRuleStopEntryRowDTO> rows,
     const std::optional<StopEscalationStageId>& entry_stage_id,

@@ -1494,6 +1494,9 @@ TEST(LateAnswers, ALateFailureWithNoMotionStoppedEndsTheRunningNodeAndFailsTheCa
   ASSERT_EQ(rig.Sent("cancel").size(), 1U);  // tool_move, ended by its parent
   rig.Result(SentAt(rig, "cancel", 0)->request_id, {{"outcome", Text("cancelling")}});
   rig.Result(tool, {{"outcome", Text("interrupted")}});
+  // An ended motion ends once the Kernel's assessment of its stopped
+  // operation decides its close (FinishInterruption), as every parent end.
+  rig.SettleInterrupted("tool_move");
   EXPECT_EQ(OutcomesOf(rig, "tool_move"), std::vector<std::string>{"interrupted"});
   EXPECT_EQ(OutcomesOf(rig, "arm_move"), std::vector<std::string>{"succeeded"});
   ASSERT_EQ(rig.Submits("free_move"), 1U);

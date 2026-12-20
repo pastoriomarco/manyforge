@@ -3,7 +3,7 @@
 //
 // catalog_id: manyforge_builtin
 // content_version: 5.2.0
-// catalog_digest: sha256:08c3676f6082f89032d42d1cca2faa7cec84a31b28d9284529e00c942ecb9e88
+// catalog_digest: sha256:aa05f8dd5583466cb32aaea1d4f47e9cf7502024dc7f938a6be9ea44bcc0ee3e
 //
 // The authored parameters of a Program node, per catalog node kind (OD-470 (y)).
 // Producer: the Manager's L2 encoder, from the stored Program's node
@@ -597,6 +597,8 @@ table MotionMoveUntilSignalDefaults {
   activation_mode:MotionMoveUntilSignalActivationMode = null (nullable);
   /// Catalog default of entries.motion.move_until_signal.priority.
   priority:ulong = null (nullable);
+  /// Catalog default of entries.motion.move_until_signal.blend_zone_m.
+  blend_zone_m:double = null (nullable);
 }
 
 /// The catalog defaults of entries.motion.probe_search (spread into its
@@ -1148,6 +1150,8 @@ table MotionMoveUntilSignalParameters {
   success_through_stage_id:string (omittable);
   /// Capacity runtime:io_signals: the Deployment's I/O signals (OD-496 (18)).
   mock_simulation:[MockSignalSimulation] (omittable, capacity: "runtime:io_signals");
+  /// Catalog default: 0.0.
+  blend_zone_m:double = null (omittable);
   triggers:[MotionTrigger] (omittable, capacity: 8);
   stop_pose_key:string (omittable);
 }

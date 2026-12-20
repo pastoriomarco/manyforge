@@ -437,7 +437,15 @@ configure_roboplan_build() {
         return
     fi
 
-    source_ros_integration_environment || return 1
+    # With the ROS overlay of the producer closure present, this tree finds its
+    # interface packages (io, perception) and links tests against them; their
+    # message libraries must load at build-time test discovery, so the overlay
+    # joins the environment here too.
+    local overlay_build_root=""
+    if [[ -f "$(ros_overlay_root "$BUILD_DIR/isaac")/install/setup.bash" ]]; then
+        overlay_build_root="$BUILD_DIR/isaac"
+    fi
+    source_ros_integration_environment "$overlay_build_root" || return 1
     local pinocchio_cmake_dir
     pinocchio_cmake_dir="$(
         python3 - <<'PY'
@@ -741,7 +749,7 @@ run_observability_client_tests() {
         manyforge_medkit_adapter/tests/test_faults.py \
         manyforge_medkit_adapter/tests/test_manifest_topics.py \
         manyforge_medkit_adapter/tests/test_gateway.py \
-        -v; then
+        -p no:launch_testing -p no:launch_ros -v; then
         PASS=$((PASS + 1))
     else
         FAIL=$((FAIL + 1))

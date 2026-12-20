@@ -3272,6 +3272,57 @@ TEST(ExecutionSampleAssociationTest, ResultBeforeFeedbackAnchorsWithoutAssigning
   EXPECT_TRUE(association.NewerThanEvidence(StateSample(101, 23, 0.0)));
 }
 
+// Stock JTC 6.11 blends B, stamped 3 ticks after the cycle that installs
+// it, and reports B's cursor from that install. A's samples from before the
+// install, even when received after B's acceptance or its feedback, never
+// measure B's re-anchor; the installed goal's first sample does, once.
+TEST(ExecutionSampleAssociationTest, ReanchorIsMeasuredOnlyFromTheInstalledGoal) {
+  constexpr TimePoint kTick = 6'666'666;
+  constexpr TimePoint kInstall = 1'000'000'000;
+  constexpr TimePoint kStamp = kInstall + 3 * kTick;
+  const double lead_s = static_cast<double>(3 * kTick) / 1e9;
+  ExecutionSampleAssociation association(ExecutionBindingEpoch(1U),
+                                         StateSample(kInstall - 2 * kTick, 10, 2.5), 11,
+                                         ScheduledReanchor{kStamp, 0.0, false});
+  ExecutionGoalObservationDTO accepted;
+  accepted.key = kOriginal;
+  accepted.binding_epoch = ExecutionBindingEpoch(1U);
+  accepted.phase = ExecutionGoalPhase::kAccepted;
+  accepted.accepted_stamp_ns = 12;
+  // A's last cycle before the install, after B's acceptance.
+  EXPECT_FALSE(association.Observe(StateSample(kInstall - kTick, 13, 2.51), accepted));
+  EXPECT_DOUBLE_EQ(association.reanchor_s(), 0.0);
+  // B's feedback from its install cycle; A's pre-install sample received later.
+  const auto installed = GoalWithFeedback(kInstall, 20, 0.0);
+  EXPECT_FALSE(association.Observe(StateSample(kInstall - kTick, 21, 2.51), installed));
+  EXPECT_DOUBLE_EQ(association.reanchor_s(), 0.0);
+  // The install cycle: B's cursor restarts at 0, 3 ticks before its stamp.
+  EXPECT_TRUE(association.Observe(StateSample(kInstall, 22, 0.0), installed));
+  EXPECT_NEAR(association.reanchor_s(), lead_s, 1e-12);
+  // Measured once.
+  EXPECT_TRUE(association.Observe(
+      StateSample(kInstall + 5 * kTick, 23, static_cast<double>(5 * kTick) / 1e9 + 0.001),
+      installed));
+  EXPECT_NEAR(association.reanchor_s(), lead_s, 1e-12);
+}
+
+TEST(ExecutionSampleAssociationTest, PausedFactorDoesNotMeasureTheReanchor) {
+  constexpr TimePoint kTick = 6'666'666;
+  constexpr TimePoint kInstall = 1'000'000'000;
+  constexpr TimePoint kStamp = kInstall + 3 * kTick;
+  ExecutionSampleAssociation association(ExecutionBindingEpoch(1U), std::nullopt, 11,
+                                         ScheduledReanchor{kStamp, 0.0, true});
+  const auto installed = GoalWithFeedback(kInstall, 20, 0.0);
+  auto paused = StateSample(kInstall, 21, 0.0);
+  paused.applied_factor = 0.0;
+  EXPECT_TRUE(association.Observe(paused, installed));
+  EXPECT_DOUBLE_EQ(association.reanchor_s(), 0.0);
+  auto moving = StateSample(kInstall + 4 * kTick, 22, 0.5 * static_cast<double>(4 * kTick) / 1e9);
+  moving.applied_factor = 0.5;
+  EXPECT_TRUE(association.Observe(moving, installed));
+  EXPECT_NEAR(association.reanchor_s(), 0.5 * static_cast<double>(3 * kTick) / 1e9, 1e-12);
+}
+
 /// Scripts a level-3 brake whose evidence is ordered by source stamp: the
 /// brake is accepted with feedback; braking samples; its kSucceeded; then a
 /// delayed old zero sample at the brake's end with an older source stamp;

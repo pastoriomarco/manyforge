@@ -133,8 +133,8 @@
         "media_type": "application/xml"
       },
       {
-        "byte_size": 8468,
-        "content_digest": "sha256:79b50b7b33cf0a763f8d00e2984fad87f10bfa32230da2b6249ad98b8311f765",
+        "byte_size": 8482,
+        "content_digest": "sha256:5870f826d50cd4d80df917f1186a3cd104afad0115947df76115446f074da91d",
         "logical_uri": "asset://robotiq_2f_85/model.urdf",
         "media_type": "application/xml"
       }
@@ -164,7 +164,7 @@
       "source_group_name": "robotiq_2f_85_gripper"
     }
   ],
-  "model_revision": "sha256:765066e0ee9be4905aaafc892f75f06093b7aa29eb804e3af41fcdcf302f32af",
+  "model_revision": "sha256:32534db6ab6db07ba67ab18d655c6e65f708809627a4049f9e75fb572bd2e3be",
   "resource_role_bindings": [
     {
       "resource_role_id": "fingers",

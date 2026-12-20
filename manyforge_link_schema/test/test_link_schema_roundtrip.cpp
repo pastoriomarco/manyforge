@@ -896,6 +896,66 @@ TEST(LinkSchemaRoundTrip, EveryExecutionCommandAndReply) {
   for (const auto &f : failures) ADD_FAILURE() << f;
 }
 
+/// The volatile motion trace's reply is the size its recorder bounded: the
+/// recorder (signal_recorder.cpp Snapshot) sizes its rows by their canonical
+/// JSON text and the host (execution_host_surface.cpp ReadVolatileMotionTrace)
+/// leaves 256 bytes of the client's atomic response capacity for the rest. A
+/// trace with P05-sized goals (300 points x 6 joints, p/v/a) and controller
+/// samples must fit that bound and read back unchanged; as [Value] rows the
+/// same trace encoded about twice its text and every reply during motion was
+/// refused `execution_command_response_oversized`.
+TEST(LinkSchemaRoundTrip, VolatileMotionTraceReplyIsTheSizeOfItsText) {
+  constexpr std::size_t kInlineTraceEnvelopeBytes = 256U;  // execution_host_surface.cpp
+  const auto number = [](const std::size_t i) { return CanonicalValue(0.7853981633974483 + 1e-3 * double(i)); };
+  const auto joints = [&](const std::size_t seed) {
+    CanonicalValue::Array values;
+    for (std::size_t j = 0; j < 6U; ++j) values.push_back(number(seed + j));
+    return CanonicalValue(std::move(values));
+  };
+  CanonicalValue::Array goals, samples;
+  for (std::size_t g = 0; g < 4U; ++g) {
+    CanonicalValue::Array points;
+    for (std::size_t p = 0; p < 300U; ++p)
+      points.push_back(CanonicalValue(Object{{"a", joints(p + 2U)},
+                                             {"effort", CanonicalValue(CanonicalValue::Array{})},
+                                             {"p", joints(p)},
+                                             {"time_nanosec", CanonicalValue(double(p * 4000000U))},
+                                             {"time_sec", CanonicalValue(double(p / 250U))},
+                                             {"v", joints(p + 1U)}}));
+    goals.push_back(CanonicalValue(Object{
+        {"action", CanonicalValue("uf850_traj_controller/follow_joint_trajectory")},
+        {"binding_epoch", CanonicalValue(double(g + 1U))},
+        {"predecessor", CanonicalValue(nullptr)},
+        {"trajectory", CanonicalValue(Object{{"joint_names", joints(g)}, {"points", CanonicalValue(std::move(points))}})}}));
+  }
+  for (std::size_t s = 0; s < 400U; ++s)
+    samples.push_back(CanonicalValue(Object{
+        {"action", CanonicalValue("uf850_traj_controller")}, {"applied_factor", CanonicalValue(nullptr)},
+        {"binding_epoch", CanonicalValue(1.0)}, {"commanded_p", joints(s)}, {"commanded_v", joints(s + 1U)},
+        {"cursor_s", number(s)}, {"local_receipt_stamp_ns", CanonicalValue(double(1734567890123456U + s))},
+        {"measured_p", joints(s + 2U)}, {"measured_v", joints(s + 3U)}, {"reference_a", joints(s + 4U)},
+        {"reference_p", joints(s + 5U)}, {"reference_v", joints(s + 6U)},
+        {"source_stamp_ns", CanonicalValue(double(1734567890123000U + s))}}));
+  auto trace = Members(jv::TableIndex("VolatileMotionTrace"), true);
+  for (auto &[name, value] : trace) {
+    if (name == "goals") value = CanonicalValue(goals);
+    if (name == "controller_samples") value = CanonicalValue(samples);
+    if (name == "scale_events") value = CanonicalValue(CanonicalValue::Array{});
+  }
+  const auto trace_text = ci::canonical_json(CanonicalValue(trace));
+  const Object message{{"api_version", CanonicalValue("manyforge.execution_command_response.v8")},
+                       {"schema_version", CanonicalValue(static_cast<double>(cat::kExecutionReplySchemaVersion))},
+                       {"command", CanonicalValue("read_volatile_motion_trace")},
+                       {"ok", CanonicalValue(true)},
+                       {"trace", CanonicalValue(trace)}};
+  const auto text = ci::canonical_json(CanonicalValue(message));
+  const auto buffer = jv::MessageFromJson("ExecutionReply", text);
+  EXPECT_LE(buffer.size(), trace_text.size() + kInlineTraceEnvelopeBytes);
+  EXPECT_GT(trace_text.size(), 512U * 1024U);
+  ASSERT_TRUE(C().tables[jv::TableIndex("ExecutionReply")].verify(buffer.data(), buffer.size()));
+  EXPECT_EQ(jv::MessageToJson("ExecutionReply", buffer.data()), text);
+}
+
 /// The one lenient presence (C20, OD-492 A1/A3): `absent_or_null` reads either
 /// form as "no value" and writes the member left out; a strict `omittable`
 /// member still refuses null.

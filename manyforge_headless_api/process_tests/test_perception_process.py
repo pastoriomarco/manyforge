@@ -10,6 +10,7 @@ headless lane.
 
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 
@@ -25,6 +26,22 @@ from manyforge_headless_api.process_tests.test_process_stack import (
     _stage_perception_scenario,
     _started_run,
 )
+
+
+def _run_failure_summary(terminal: dict) -> str:
+    """The ended run's failure in full: state, the nodes that did not
+    succeed, and the typed error, origin, run end and operation failures
+    (P2RunStatus), so a failed run names its node and error code."""
+
+    statuses = terminal.get("node_statuses") or {}
+    summary = {
+        "state": terminal.get("state"),
+        "unsuccessful_nodes": {node: status for node, status in statuses.items()
+                               if status != "success"},
+        **{key: terminal.get(key) for key in (
+            "error", "reason_code", "origin", "run_end", "operation_failures", "tree_status")},
+    }
+    return json.dumps(summary, indent=1, sort_keys=True, default=str)
 
 
 @_PERCEPTION_SKIP
@@ -97,7 +114,7 @@ def test_perception_runs_in_a_cell_with_and_without_a_robot_controller(
                     break
                 assert time.monotonic() < deadline, terminal
                 time.sleep(0.05)
-            assert terminal["state"] == "succeeded", terminal
+            assert terminal["state"] == "succeeded", _run_failure_summary(terminal)
 
 
 @_PERCEPTION_SKIP

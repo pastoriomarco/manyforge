@@ -9,7 +9,7 @@ import type {
   ProgramAuthoringDocument,
   ProgramTreeNode,
 } from '../../types/api';
-import { ProgramSchemaValueEditor } from './ProgramSchemaValueEditor';
+import { ProgramSchemaValueEditor, defaultSchemaValue } from './ProgramSchemaValueEditor';
 import { firstCatalogSchemaValidationMessage } from '../../utils/catalogSchema';
 
 afterEach(() => {
@@ -601,6 +601,130 @@ describe('a mounted list of enum values', () => {
       await act(() => boxes()[1]!.onChange!({ target: { checked: false } }));
       expect(onCommit.mock.calls.at(-1)?.[0]).toEqual(['carried']);
       expect(invalid.filter((message) => message !== null)).toEqual([]);
+    } finally { await act(() => root.unmount()); }
+  });
+});
+
+describe('a mounted scene shape', () => {
+  const positive: CatalogJsonSchema = { type: 'number', exclusiveMinimum: 0 };
+  const positiveVector: CatalogJsonSchema = {
+    type: 'array', minItems: 3, maxItems: 3, items: positive,
+  };
+  const when = (type: string, fields: string[]): CatalogJsonSchema => ({
+    if: { required: ['type'], properties: { type: { const: type } } },
+    then: { required: fields },
+  });
+  // The catalog's #/schema_types/shape as the composer serves it.
+  const shape: CatalogJsonSchema = {
+    type: 'object', additionalProperties: false, required: ['type'],
+    properties: {
+      type: { type: 'string', enum: ['box', 'sphere', 'cylinder', 'mesh'] },
+      box_dimensions_m: positiveVector,
+      sphere_radius_m: positive,
+      cylinder_radius_m: positive,
+      cylinder_height_m: positive,
+      mesh_resource_uri: { type: 'string' },
+      mesh_scale: positiveVector,
+    },
+    allOf: [
+      when('box', ['box_dimensions_m']),
+      when('sphere', ['sphere_radius_m']),
+      when('cylinder', ['cylinder_radius_m', 'cylinder_height_m']),
+      when('mesh', ['mesh_resource_uri']),
+    ],
+  };
+
+  function Owner({ initial, onCommit, onInvalidChange }: {
+    initial: JsonValue;
+    onCommit: (value: JsonValue) => void;
+    onInvalidChange: (message: string | null) => void;
+  }) {
+    const [value, setShape] = useState<JsonValue>(initial);
+    return (
+      <ProgramSchemaValueEditor schema={shape} value={value} disabled={false}
+        context={{ entry: { ...setValue, id: 'scene.upsert_object', parameters: [] }, node: {
+          node_id: 'scene.upsert_object', instance_id: 'upsert', parameters: {}, children: [],
+        }, parameterId: 'shape', program }}
+        path="shape"
+        onCommit={(next) => { onCommit(next); setShape(next); }}
+        onInvalidChange={onInvalidChange} />
+    );
+  }
+
+  async function mount(initial: JsonValue) {
+    const { host, created } = stubDom();
+    const onCommit = vi.fn();
+    const onInvalidChange = vi.fn();
+    const { createRoot } = await import('react-dom/client');
+    const root = createRoot(host as unknown as Element);
+    await act(() => root.render(
+      <Owner initial={initial} onCommit={onCommit} onInvalidChange={onInvalidChange} />,
+    ));
+    const numbers = () => created.filter((element) => element.tagName === 'INPUT'
+      && reactProps(element)?.type === 'number');
+    const type = (next: string) => act(() => reactProps(created.find((element) => (
+      element.tagName === 'SELECT'))!)!.onChange!({ target: { value: next } }));
+    const typeInto = (field: FakeNode, number: number) => act(() => reactProps(field)!.onChange!({
+      currentTarget: { valueAsNumber: number },
+    }));
+    return { root, created, numbers, type, typeInto, onCommit, onInvalidChange };
+  }
+
+  const buttonText = (element: FakeNode) => [reactProps(element)?.children].flat()
+    .filter((part) => typeof part === 'string').join('');
+
+  it('seeds a new shape as a valid box', () => {
+    expect(defaultSchemaValue(shape)).toEqual({ type: 'box', box_dimensions_m: [0.1, 0.1, 0.1] });
+    expect(firstCatalogSchemaValidationMessage(shape, defaultSchemaValue(shape), 'shape')).toBeNull();
+  });
+
+  it('offers no "Add" buttons: the chosen type shows its own fields', async () => {
+    const { root, created, numbers } = await mount({ type: 'box', box_dimensions_m: [0.1, 0.1, 0.1] });
+    try {
+      expect(created.filter((element) => element.tagName === 'BUTTON')
+        .map(buttonText).filter((text) => text.startsWith('Add'))).toEqual([]);
+      expect(numbers().map((field) => reactProps(field)?.value)).toEqual([0.1, 0.1, 0.1]);
+    } finally { await act(() => root.unmount()); }
+  });
+
+  it('replaces the shape with the chosen type\'s valid default', async () => {
+    const { root, type, onCommit, onInvalidChange } = await mount(
+      { type: 'box', box_dimensions_m: [0.1, 0.1, 0.1] },
+    );
+    try {
+      await type('sphere');
+      expect(onCommit.mock.calls.at(-1)?.[0]).toEqual({ type: 'sphere', sphere_radius_m: 0.05 });
+      await type('cylinder');
+      expect(onCommit.mock.calls.at(-1)?.[0])
+        .toEqual({ type: 'cylinder', cylinder_radius_m: 0.05, cylinder_height_m: 0.1 });
+      expect(onInvalidChange.mock.calls.at(-1)?.[0] ?? null).toBeNull();
+    } finally { await act(() => root.unmount()); }
+  });
+
+  it('keeps a stored box and edits one dimension in place', async () => {
+    const { root, numbers, typeInto, onCommit, onInvalidChange } = await mount(
+      { type: 'box', box_dimensions_m: [0.06, 0.015, 0.015] },
+    );
+    try {
+      expect(numbers().slice(-3).map((field) => reactProps(field)?.value)).toEqual([0.06, 0.015, 0.015]);
+      expect(onCommit).not.toHaveBeenCalled();
+      await typeInto(numbers().at(-1)!, 0.02);
+      expect(onCommit.mock.calls.at(-1)?.[0]).toEqual({ type: 'box', box_dimensions_m: [0.06, 0.015, 0.02] });
+      expect(onInvalidChange.mock.calls.at(-1)?.[0] ?? null).toBeNull();
+    } finally { await act(() => root.unmount()); }
+  });
+
+  it('reports a refused edit and does not commit it', async () => {
+    const { root, numbers, typeInto, onCommit, onInvalidChange } = await mount(
+      { type: 'sphere', sphere_radius_m: 0.05 },
+    );
+    try {
+      await typeInto(numbers().at(-1)!, 0);
+      expect(onCommit).not.toHaveBeenCalled();
+      expect(onInvalidChange.mock.calls.at(-1)?.[0]).toEqual(expect.any(String));
+      await typeInto(numbers().at(-1)!, 0.04);
+      expect(onCommit.mock.calls.at(-1)?.[0]).toEqual({ type: 'sphere', sphere_radius_m: 0.04 });
+      expect(onInvalidChange.mock.calls.at(-1)?.[0] ?? null).toBeNull();
     } finally { await act(() => root.unmount()); }
   });
 });

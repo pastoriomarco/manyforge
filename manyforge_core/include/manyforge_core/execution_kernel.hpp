@@ -319,6 +319,7 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
                                                    std::uint64_t candidate_id) override;
   Result<PreparedMotionReplacementSourceDTO> CaptureMotionReplacementSource(
       std::uint64_t execution_id) const override;
+  bool AwaitMotionReplacementSource(std::uint64_t execution_id) override;
   Result<bool> ProvePreparedMotionReplacement(
       std::uint64_t candidate_id, const PreparedMotionReplacementSourceDTO& source) override;
   bool CloseMotionReplacementHazard(
@@ -1069,6 +1070,19 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   // It prevents late work from the replaced trajectory from competing with
   // the aggregate Stop terminal; it is not containment evidence.
   std::atomic<std::uint64_t> addressed_stop_fence_execution_id_{0};
+  // OD-662: the execution whose first progress report a hand-over awaits.
+  // Stored (seq_cst) before the check; the motion worker reads it after each
+  // wait and reports once (`kReplacementSourceReported`).
+  std::atomic<std::uint64_t> replacement_source_awaited_execution_id_{0};
+  struct ReplacementSourceIdentity final {
+    std::uint64_t generation{};
+    ControllerGoalId goal;
+    ContentDigest digest{std::string{}};
+  };
+  [[nodiscard]] Result<ReplacementSourceIdentity> replacement_source_identity(
+      std::uint64_t execution_id) const;
+  [[nodiscard]] bool replacement_source_awaits_report(std::uint64_t execution_id) const;
+  void report_awaited_replacement_source(std::uint64_t execution_id);
   mutable std::mutex runtime_collision_state_projection_mutex_;
   std::optional<RuntimeCollisionStateProjection> runtime_collision_state_projection_;
   std::atomic<std::uint64_t> runtime_collision_snapshot_invalidation_epoch_{0};

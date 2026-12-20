@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <manyforge_core/io_rule_stop_response.hpp>
+#include <manyforge_core/types/stop_evidence_policy.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_deployment/content_identity.hpp>
 #include <map>
+#include <optional>
 #include <set>
 
 #include "control_domain_control_internal.hpp"
@@ -183,15 +185,12 @@ entry_rows(const CanonicalValue &stop) {
             ? core::StopEscalationStageKind::kSafetySystemRequest
             : throw refused(core::ErrorReason::io_rule_stop_declaration_invalid);
     const auto &command = member(stage, "containment_command");
+    // Any verified command kind: a gripper chain starts with logical_cancel.
     const auto &token = member(command, "command_kind").as_string();
-    const auto command_kind =
-        token == "motion_controlled_stop"
-            ? core::StopContainmentCommandKind::kMotionControlledStop
-        : token == "controller_goal_cancel"
-            ? core::StopContainmentCommandKind::kControllerGoalCancel
-        : token == "registered"
-            ? core::StopContainmentCommandKind::kRegistered
-            : throw refused(core::ErrorReason::io_rule_stop_declaration_invalid);
+    const auto parsed = core::parse_stop_containment_command_kind(token);
+    if (!parsed)
+      throw refused(core::ErrorReason::io_rule_stop_declaration_invalid);
+    const auto command_kind = *parsed;
     auto action = core::StopActionClass::kControlled;
     if (command_kind == core::StopContainmentCommandKind::kRegistered) {
       const auto *definition = core::find_registered_stop_command_definition(

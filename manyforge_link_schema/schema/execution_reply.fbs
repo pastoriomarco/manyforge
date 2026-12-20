@@ -540,22 +540,25 @@ table MotionTraceCoverage {
   exported_bytes:ulong;
 }
 
-/// VolatileMotionTrace::Snapshot, manyforge_ros2_control_execution/src/
-/// volatile_motion_trace.cpp:414 ("manyforge.volatile_motion_trace.v2").
+/// SignalRecorder::Snapshot, manyforge_ros2_control_execution/src/
+/// signal_recorder.cpp ("manyforge.volatile_motion_trace.v2").
 table VolatileMotionTrace {
   schema_version:string (required);
   application_start_id:string (required);
   volatile:bool;  // always true
   retention:MotionTraceRetention (required);
   coverage:MotionTraceCoverage (required);
-  // Value: diagnostic goal rows (controller goal, send, replacement policy,
-  // payload ...), built by volatile_motion_trace.cpp:500+; a cold diagnostic
-  // dump, top level typed only (notes U3).
-  goals:[Value] (required);
-  // Value: controller sample rows (volatile_motion_trace.cpp), see goals.
-  controller_samples:[Value] (required);
-  // Value: scale event rows (volatile_motion_trace.cpp), see goals.
-  scale_events:[Value] (required);
+  // json_text: the diagnostic goal rows (controller goal, send, replacement
+  // policy, payload ...) as one JSON array; a cold diagnostic dump that no
+  // ManyForge reader interprets, top level typed only (notes U3). Carried as
+  // the canonical text the recorder sizes its rows by, so the reply is the
+  // size the recorder bounded (a [Value] row encodes up to several times
+  // larger than its text and overran the response capacity).
+  goals:string (required, json_text);
+  // json_text: the controller sample rows as one JSON array, see goals.
+  controller_samples:string (required, json_text);
+  // json_text: the scale event rows as one JSON array, see goals.
+  scale_events:string (required, json_text);
 }
 
 /// read_volatile_motion_trace: ReadVolatileMotionTrace (execution_host_surface.cpp).

@@ -22,7 +22,9 @@
 #include <roboplan/core/scene.hpp>
 #include <roboplan_example_models/resources.hpp>
 #include <roboplan_toppra/toppra.hpp>
+#include <iostream>
 #include <sstream>
+#include <yaml-cpp/yaml.h>
 #include <string>
 #include <utility>
 #include <vector>
@@ -37,6 +39,9 @@ struct CandidateFixture final {
   RoboPlanCandidateBindingDTO binding;
   Eigen::VectorXd start;
   Eigen::VectorXd goal;
+  std::string group{"arm"};
+  std::string tcp{"tool0"};
+  std::string base{"base"};
 };
 
 [[nodiscard]] std::vector<double> values(const Eigen::VectorXd& vector) {
@@ -346,8 +351,8 @@ TEST(RoboPlanCandidateComputerTest, BlendReportsPureRotationAtTheTcp) {
   const auto q = Eigen::Map<const Eigen::VectorXd>(
       positions.data(), static_cast<Eigen::Index>(positions.size()));
   return fixture.scene
-      ->forwardKinematics(fixture.scene->toFullJointPositions("arm", q),
-                          "tool0", "base")
+      ->forwardKinematics(fixture.scene->toFullJointPositions(fixture.group, q),
+                          fixture.tcp, fixture.base)
       .block<3, 1>(0, 3);
 }
 
@@ -877,6 +882,324 @@ TEST(RoboPlanCandidateComputerTest, LinearBlendNeverMovesBackward) {
     expect_no_backward_motion(fixture, corner->input,
                               "linear A, zone " + std::to_string(zone));
   }
+}
+
+// Live P05 drop_2 (UF850, both cycles): a fast linear move (approach_drop_2,
+// cartesian_max) blended with a 0.2 m zone into a short slow linear move
+// (drop_2, cartesian_mid), so the corner takes all of B's first half and the
+// window rejoins B at its half while B slows. The joined path arrived at B's
+// rejoin knot about 20 ms early and the controller's reference stepped back
+// along the path. No knot of the window may lie past the rejoin knot along
+// B, and the sampled path never reverses.
+void expect_fast_into_short_slow_rejoins_without_reversal(const SpeedProfileDTO &slow) {
+  auto fixture = make_fixture();
+  RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
+                                     {0x1234U, 65'536U, 0.01});
+  const SpeedProfileDTO fast{0.8, 0.4, 0.45};
+  const Eigen::VectorXd ready = ready_positions(fixture);
+  const Eigen::Matrix4d start = fixture.scene->forwardKinematics(
+      fixture.scene->toFullJointPositions("arm", ready), "tool0", "base");
+  for (const double b_leg : {0.08, 0.12}) {
+    Eigen::Matrix4d target = start;
+    target(2, 3) -= 0.2;
+    Eigen::Matrix4d goal = target;
+    goal(1, 3) += b_leg;
+    const auto active = plan_from(computer, fixture, linear_to(target), ready, fast);
+    ASSERT_TRUE(active.ok()) << core::ErrorJson(active.error());
+    const auto successor =
+        plan_from(computer, fixture, linear_to(goal), end_of(active.value()), slow);
+    ASSERT_TRUE(successor.ok()) << core::ErrorJson(successor.error());
+    for (const double zone : {0.05, 0.2}) {
+      const std::string label =
+          "B " + std::to_string(b_leg) + " m, zone " + std::to_string(zone);
+      SCOPED_TRACE(label);
+      const auto input = blend_request(fixture, linear_to(goal), active.value(),
+                                       successor.value(), zone, fast, slow);
+      std::optional<core::BlendSplitDTO> split;
+      const auto joined = computer.compute(input, {}, nullptr, &split);
+      ASSERT_TRUE(joined.ok()) << core::ErrorJson(joined.error());
+      ASSERT_TRUE(split);
+      const auto &points = joined.value().waypoints;
+      const auto rejoin = std::find_if(points.begin(), points.end(), [&](const auto &point) {
+        return point.time_from_start_s == split->rejoin_s;
+      });
+      ASSERT_NE(rejoin, points.end());
+      const auto r = static_cast<std::size_t>(rejoin - points.begin());
+      ASSERT_LT(r + 1U, points.size());
+      const Eigen::Vector3d at_rejoin = tcp_of(fixture, points[r].positions_rad);
+      const Eigen::Vector3d along =
+          (goal.block<3, 1>(0, 3) - target.block<3, 1>(0, 3)).normalized();
+      for (std::size_t k = 0U; k < r; ++k) {
+        if (points[k].time_from_start_s <= split->switch_s)
+          continue;
+        EXPECT_LE((tcp_of(fixture, points[k].positions_rad) - at_rejoin).dot(along), 1e-6)
+            << "window knot k=" << k << " lies past the rejoin knot k=" << r << " |qdd| at rejoin "
+            << Eigen::Map<const Eigen::VectorXd>(points[r].accelerations_rad_s2.data(),
+                                                 static_cast<Eigen::Index>(points[r].accelerations_rad_s2.size()))
+                   .norm()
+            << " cut " << split->cut_s << " switch " << split->switch_s << " rejoin " << split->rejoin_s
+            << knots_around(fixture, joined.value(), r);
+      }
+      expect_no_backward_motion(fixture, input, label);
+    }
+  }
+}
+
+TEST(RoboPlanCandidateComputerTest, FastLinearIntoShortSlowLinearRejoinsWithoutReversal) {
+  expect_fast_into_short_slow_rejoins_without_reversal({0.4, 0.2, 0.25});
+}
+
+// The UF850 of live P05 with its tube holder (TCP 0.26 m off the flange),
+// the xArm joint acceleration limit (10 rad/s^2) or, as the live model
+// (its URDF declares none), no acceleration limit, with or without a jerk
+// limit.
+[[nodiscard]] CandidateFixture make_uf850_fixture(std::optional<double> jerk,
+                                                  std::optional<double> acceleration = 10.0) {
+  const auto root = std::filesystem::path(MANYFORGE_TEST_REPOSITORY_ROOT);
+  const auto models = root / "manyforge_example_models/models/uf850";
+  auto urdf = roboplan::loadTextFile(models / "uf850.urdf");
+  const auto end = urdf.rfind("</robot>");
+  urdf.insert(end, "<link name=\"tcp\"/><joint name=\"joint_tcp\" type=\"fixed\">"
+                   "<origin rpy=\"0 0 0\" xyz=\"0 0 0.26\"/><parent link=\"link_eef\"/>"
+                   "<child link=\"tcp\"/></joint>\n");
+  auto scene = std::make_shared<roboplan::Scene>(
+      "uf850-scene", roboplan::loadUrdfSceneDescriptionFromXml(urdf, {root}));
+  YAML::Node limits(YAML::NodeType::Map);
+  for (int j = 1; j <= 6; ++j) {
+    YAML::Node row(YAML::NodeType::Map);
+    if (acceleration)
+      row["max_acceleration"].push_back(*acceleration);
+    if (jerk)
+      row["max_jerk"].push_back(*jerk);
+    if (row.size() > 0U)
+      limits["joint" + std::to_string(j)] = row;
+  }
+  YAML::Node config(YAML::NodeType::Map);
+  config["joint_limits"] = limits;
+  scene->importJointLimitsFromConfig(config);
+  if (const auto imported = scene->importSrdf(roboplan::loadTextFile(models / "uf850.srdf"));
+      !imported.has_value())
+    throw std::runtime_error(imported.error());
+  const auto group = scene->getJointGroupInfo("uf850");
+  if (!group.has_value())
+    throw std::runtime_error(group.error());
+  std::vector<ResourceId> resources;
+  for (const auto &joint : group->joint_names)
+    resources.emplace_back("resource/" + joint);
+  const ControllableComponentId component_id("uf850_arm");
+  const ModelInstanceId model_id("uf850-model");
+  const ModelRevision model_revision("model-revision-a");
+  const ResolvedFrameDTO base = ResolvedComponentModelFrameDTO{
+      component_id, model_id, FrameRoleId("base"), "link_base", model_revision};
+  const ResolvedFrameDTO tcp = ResolvedComponentModelFrameDTO{
+      component_id, model_id, FrameRoleId("tcp"), "tcp", model_revision};
+  Eigen::VectorXd zero = Eigen::VectorXd::Zero(6);
+  return CandidateFixture{
+      scene,
+      RoboPlanCandidateBindingDTO{component_id, CommandTargetId("arm-target"), model_id,
+                                  model_revision, "uf850", resources, group->joint_names,
+                                  {base, tcp}},
+      zero, zero, "uf850", "tcp", "link_base"};
+}
+
+// No window knot lies past B's rejoin knot along B, and the sampled path
+// never reverses; false once a check failed or the join was refused.
+bool expect_rejoin_without_reversal(const CandidateFixture &fixture,
+                                    const RoboPlanCandidateRequestDTO &input,
+                                    const Eigen::Vector3d &along, const std::string &label,
+                                    std::optional<core::BlendSplitDTO> &split) {
+  SCOPED_TRACE(label);
+  RoboPlanCandidateComputer computer(fixture.scene, fixture.binding, {0x1234U, 65'536U, 0.01});
+  const auto joined = computer.compute(input, {}, nullptr, &split);
+  if (!joined.ok() || !split)
+    return false;
+  const auto &points = joined.value().waypoints;
+  const auto rejoin = std::find_if(points.begin(), points.end(), [&](const auto &point) {
+    return point.time_from_start_s == split->rejoin_s;
+  });
+  EXPECT_NE(rejoin, points.end());
+  if (rejoin == points.end())
+    return false;
+  const auto r = static_cast<std::size_t>(rejoin - points.begin());
+  const Eigen::Vector3d at_rejoin = tcp_of(fixture, points[r].positions_rad);
+  bool clean = true;
+  for (std::size_t k = 0U; k < r; ++k) {
+    if (points[k].time_from_start_s <= split->switch_s)
+      continue;
+    const double past = (tcp_of(fixture, points[k].positions_rad) - at_rejoin).dot(along);
+    EXPECT_LE(past, 1e-6) << "window knot k=" << k << " lies " << past
+                          << " m past the rejoin knot k=" << r << " cut " << split->cut_s
+                          << " switch " << split->switch_s << " rejoin " << split->rejoin_s
+                          << knots_around(fixture, joined.value(), r);
+    clean = clean && past <= 1e-6;
+  }
+  return clean;
+}
+
+// Live P05 drop_2 on the UF850, the whole chain: relative_retract
+// (cartesian_mid, zone 0.02) joined into approach_drop_2 (cartesian_max,
+// zone 0.2), that join (its own move from its rejoin on) joined into drop_2
+// (cartesian_mid, along the tool's y and slightly its z). Joint states and
+// poses around the live run's (Mock, controller reference), with the cut
+// moved later as the Kernel does when a cut has passed (minimum_cut_s). Live,
+// the joined path's last window knots lay 20 ms of B past B's rejoin knot.
+TEST(RoboPlanCandidateComputerTest, Uf850DropTwoChainRejoinsWithoutReversal) {
+  int joins = 0;
+  for (const std::optional<double> jerk : {std::optional<double>{}, std::optional<double>{10.0}}) {
+    auto fixture = make_uf850_fixture(jerk);
+    RoboPlanCandidateComputer computer(fixture.scene, fixture.binding, {0x1234U, 65'536U, 0.01});
+    const SpeedProfileDTO mid{0.4, 0.2, 0.25};
+    const SpeedProfileDTO max{0.8, 0.4, 0.45};
+    Eigen::VectorXd retract_start(6), drop_end(6);
+    retract_start << -0.348257, -0.169036, -1.50209, 1.486367, 1.208093, 0.252821;
+    drop_end << 0.155488, -0.164209, -1.244292, 1.645252, 1.707429, 0.497468;
+    const Eigen::Matrix4d goal = fixture.scene->forwardKinematics(
+        fixture.scene->toFullJointPositions("uf850", drop_end), "tcp", "link_base");
+    for (const double b_leg : {0.10, 0.12, 0.14}) {
+      Eigen::Matrix4d target = goal;
+      target.block<3, 1>(0, 3) +=
+          goal.block<3, 3>(0, 0) * (b_leg / 0.12) * Eigen::Vector3d(0.0, -0.12, -0.01);
+      const Eigen::Vector3d along =
+          (goal.block<3, 1>(0, 3) - target.block<3, 1>(0, 3)).normalized();
+      for (const double retract_y : {-0.47, -0.455, -0.43}) {
+        Eigen::Matrix4d retract = goal;
+        retract.block<3, 1>(0, 3) = Eigen::Vector3d(0.48, retract_y, 0.80);
+        const auto retracting =
+            plan_from(computer, fixture, linear_to(retract), retract_start, mid);
+        ASSERT_TRUE(retracting.ok()) << core::ErrorJson(retracting.error());
+        const auto approach =
+            plan_from(computer, fixture, linear_to(target), end_of(retracting.value()), max);
+        ASSERT_TRUE(approach.ok()) << core::ErrorJson(approach.error());
+        auto first_input = blend_request(fixture, linear_to(target), retracting.value(),
+                                         approach.value(), 0.02, mid, max);
+        std::optional<core::BlendSplitDTO> first_split;
+        const auto active = computer.compute(first_input, {}, nullptr, &first_split);
+        ASSERT_TRUE(active.ok()) << core::ErrorJson(active.error());
+        ASSERT_TRUE(first_split);
+        const auto successor =
+            plan_from(computer, fixture, linear_to(goal), end_of(active.value()), mid);
+        ASSERT_TRUE(successor.ok()) << core::ErrorJson(successor.error());
+        auto input = blend_request(fixture, linear_to(goal), active.value(), successor.value(),
+                                   0.2, max, mid);
+        input.blend->active_start_s = first_split->rejoin_s;
+        for (int attempt = 0; attempt < 8; ++attempt) {
+          std::ostringstream label;
+          label << (jerk ? "jerk 10" : "no jerk") << ", B " << b_leg << " m, retract y "
+                << retract_y << ", minimum cut " << input.blend->minimum_cut_s;
+          std::optional<core::BlendSplitDTO> split;
+          const bool clean = expect_rejoin_without_reversal(fixture, input, along, label.str(), split);
+          if (!split)
+            break;
+          ++joins;
+          if (!clean)
+            break;
+          // The next cut the Kernel may ask for: 10 to 40 ms later.
+          input.blend->minimum_cut_s = split->cut_s + 0.01 * (attempt % 4 + 1);
+        }
+      }
+    }
+  }
+  EXPECT_GT(joins, 0);
+  std::cout << "UF850 drop_2 joins checked: " << joins << std::endl;
+}
+
+// Live P05 drop_2 from the goals Mock was sent: A is approach_drop_2 as sent
+// (itself joined, op 21), B is drop_2 planned again from A's end to the end
+// of the sent joined goal (op 22). Live, op 22's last window knots lay 20 ms
+// of B past its rejoin knot and the controller reference stepped back there.
+TEST(RoboPlanCandidateComputerTest, Uf850LiveDropTwoGoalRejoinsWithoutReversal) {
+  const auto data = YAML::LoadFile(
+      (std::filesystem::path(MANYFORGE_TEST_REPOSITORY_ROOT) /
+       "manyforge_roboplan/test/data/uf850_drop2_live_goals.yaml")
+          .string());
+  const auto knots = [](const YAML::Node &rows) {
+    std::vector<core::TrajectoryWaypointDTO> points;
+    for (const auto &row : rows)
+      points.push_back({row[0].as<double>(), row[1].as<std::vector<double>>(),
+                        row[2].as<std::vector<double>>(), row[3].as<std::vector<double>>()});
+    return points;
+  };
+  const auto live = knots(data["joined"]);
+  const double live_cut = data["live_cut_s"].as<double>();
+  const SpeedProfileDTO mid{0.4, 0.2, 0.25};
+  const SpeedProfileDTO max{0.8, 0.4, 0.45};
+  int joins = 0;
+  int live_cuts = 0;
+  for (const std::optional<double> acceleration : {std::optional<double>{}, std::optional<double>{10.0}})
+  for (const std::optional<double> jerk : {std::optional<double>{}, std::optional<double>{10.0}}) {
+    auto fixture = make_uf850_fixture(jerk, acceleration);
+    RoboPlanCandidateComputer computer(fixture.scene, fixture.binding, {0x1234U, 65'536U, 0.01});
+    TrajectoryDTO active;
+    active.resources = fixture.binding.resources;
+    active.joint_names = fixture.binding.compiled_joint_names;
+    active.waypoints = knots(data["active"]);
+    const auto &end = live.back().positions_rad;
+    const Eigen::Matrix4d goal = fixture.scene->forwardKinematics(
+        fixture.scene->toFullJointPositions(
+            "uf850", Eigen::Map<const Eigen::VectorXd>(end.data(), 6)),
+        "tcp", "link_base");
+    const auto successor = plan_from(computer, fixture, linear_to(goal), end_of(active), mid);
+    ASSERT_TRUE(successor.ok()) << core::ErrorJson(successor.error());
+    active.runtime_scale_bounds = successor.value().runtime_scale_bounds;
+    // B again as live: its knot at the live rejoin and every later one.
+    const auto &b = successor.value().waypoints;
+    std::size_t match = 0U;
+    double nearest = std::numeric_limits<double>::infinity();
+    for (std::size_t k = 0U; k < b.size(); ++k) {
+      double gap = 0.0;
+      for (std::size_t j = 0U; j < 6U; ++j)
+        gap = std::max(gap, std::abs(b[k].positions_rad[j] - live[114].positions_rad[j]));
+      if (gap < nearest) {
+        nearest = gap;
+        match = k;
+      }
+    }
+    double b_gap = 0.0;
+    for (std::size_t k = match; k < b.size() && 114U + k - match < live.size(); ++k)
+      for (std::size_t j = 0U; j < 6U; ++j)
+        b_gap = std::max(b_gap, std::abs(b[k].positions_rad[j] -
+                                         live[114U + k - match].positions_rad[j]));
+    std::cout << (acceleration ? "acceleration 10, " : "no acceleration, ")
+              << (jerk ? "jerk 10" : "no jerk") << ": B knot " << match << " of " << b.size()
+              << " at the live rejoin, B's largest joint gap to live " << b_gap << " rad"
+              << std::endl;
+    // B planned again is the live B.
+    EXPECT_LT(b_gap, 1e-4);
+    const Eigen::Vector3d along =
+        (goal.block<3, 1>(0, 3) - tcp_of(fixture, b.front().positions_rad)).normalized();
+    auto input = blend_request(fixture, linear_to(goal), active, successor.value(), 0.2, max, mid);
+    input.blend->active_start_s = data["active_rejoin_s"].as<double>();
+    // The Kernel's first ask (no lower bound), then every cut up to the live
+    // one, 5 ms apart. A refusal prints its reason.
+    for (double minimum = live_cut - 0.105; minimum < live_cut; minimum += 0.005) {
+      input.blend->minimum_cut_s = minimum < live_cut - 0.1 ? 0.0 : minimum;
+      {
+        RoboPlanCandidateComputer probe(fixture.scene, fixture.binding, {0x1234U, 65'536U, 0.01});
+        std::optional<core::BlendSplitDTO> probe_split;
+        const auto probed = probe.compute(input, {}, nullptr, &probe_split);
+        if (!probed.ok())
+          std::cout << (acceleration ? "acceleration 10, " : "no acceleration, ")
+                    << (jerk ? "jerk 10" : "no jerk") << ", minimum cut "
+                    << input.blend->minimum_cut_s << " refused: " << core::ErrorJson(probed.error())
+                    << std::endl;
+      }
+      std::ostringstream label;
+      label << (acceleration ? "acceleration 10, " : "no acceleration, ")
+            << (jerk ? "jerk 10" : "no jerk") << ", minimum cut " << input.blend->minimum_cut_s;
+      std::optional<core::BlendSplitDTO> split;
+      expect_rejoin_without_reversal(fixture, input, along, label.str(), split);
+      if (!split)
+        continue;
+      ++joins;
+      if (std::abs(split->cut_s - live_cut) < 1e-6)
+        ++live_cuts;
+    }
+  }
+  EXPECT_GT(joins, 0);
+  // The live join itself (no acceleration limit, as the live model) is made.
+  EXPECT_GT(live_cuts, 0);
+  std::cout << "UF850 live drop_2 joins checked: " << joins << ", at the live cut: " << live_cuts
+            << std::endl;
 }
 
 TEST(RoboPlanCandidateComputerTest, JointIntoLinearBlendNeverMovesBackward) {

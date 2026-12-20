@@ -1455,7 +1455,7 @@ class ControlledExecution : public IExecutionBackend {
         execution_generation = ++execution_generation_;
       }
     }
-    if (execution_progress_publication_) {
+    if (execution_progress_publication_ && publish_progress_at_dispatch) {
       (void)execution_progress_publication_->publish(execution_generation, 0, 0, 0);
     }
     cv_.notify_all();
@@ -1524,6 +1524,18 @@ class ControlledExecution : public IExecutionBackend {
 
   const ObservedRobotStatePublication* observed_robot_state_publication() const noexcept override {
     return &observed_publication_;
+  }
+
+  /// False models a source adopted at a blend: no cursor of its generation
+  /// until its first report (`publish_execution_progress`).
+  bool publish_progress_at_dispatch = true;
+  void publish_execution_progress(std::int64_t trajectory_time_ns) {
+    std::uint64_t generation;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      generation = execution_generation_;
+    }
+    (void)execution_progress_publication_->publish(generation, trajectory_time_ns, 1, 1);
   }
 
   void enable_execution_progress_publication() {

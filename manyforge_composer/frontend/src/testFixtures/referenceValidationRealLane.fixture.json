@@ -1,0 +1,244 @@
+{
+ "reference_validation": {
+  "schema_version": "manyforge.program_reference_validation_response.v3",
+  "workspace_generation": {
+   "workspace_epoch": "workspace-32586138cf6644e69e1b0c8659ea45e8",
+   "workspace_revision": 3,
+   "program_draft_id": "draft-scenario-21d2080b337f4ccab7ae5bf0da9e1975",
+   "program_draft_revision": 2,
+   "deployment_draft_id": "deployment-draft-scenario-a0cb356a2c5544a7b552d51d78bef751",
+   "deployment_draft_revision": 1
+  },
+  "program_content_digest": "sha256:3c2321805d79180b5318a4b5a7c6a5f02d9e471258ed073631bf28c7f25ffeae",
+  "diagnostics": [],
+  "total_count": 0,
+  "truncated": false,
+  "notices": [],
+  "notices_total_count": 0,
+  "selector_facts": {
+   "bodies": [
+    {
+     "ambiguous": false,
+     "moving_targets": [
+      {
+       "command_target_id": "arm",
+       "component_id": "lite6_robot"
+      }
+     ],
+     "reference": {
+      "collision_body_id": "arm_collision",
+      "component_id": "lite6_robot"
+     }
+    },
+    {
+     "ambiguous": false,
+     "moving_targets": [
+      {
+       "command_target_id": "gripper",
+       "component_id": "lite_gripper"
+      }
+     ],
+     "reference": {
+      "collision_body_id": "gripper_collision",
+      "component_id": "lite_gripper"
+     }
+    },
+    {
+     "ambiguous": false,
+     "moving_targets": [
+      {
+       "command_target_id": "gripper",
+       "component_id": "lite_gripper"
+      }
+     ],
+     "reference": {
+      "collision_body_id": "gripper_fingers",
+      "component_id": "lite_gripper"
+     }
+    }
+   ],
+   "components": [
+    {
+     "component_id": "lite6"
+    },
+    {
+     "component_id": "lite6_robot"
+    },
+    {
+     "component_id": "lite6_robot_controller_io"
+    },
+    {
+     "component_id": "lite_gripper"
+    }
+   ],
+   "frames": [
+    {
+     "ambiguous": false,
+     "moving_targets": [
+      {
+       "command_target_id": "arm",
+       "component_id": "lite6_robot"
+      }
+     ],
+     "reference": {
+      "component_id": "lite6_robot",
+      "frame_id": "base"
+     }
+    },
+    {
+     "ambiguous": false,
+     "moving_targets": [
+      {
+       "command_target_id": "arm",
+       "component_id": "lite6_robot"
+      }
+     ],
+     "reference": {
+      "component_id": "lite6_robot",
+      "frame_id": "flange"
+     }
+    },
+    {
+     "ambiguous": false,
+     "moving_targets": [
+      {
+       "command_target_id": "gripper",
+       "component_id": "lite_gripper"
+      }
+     ],
+     "reference": {
+      "component_id": "lite_gripper",
+      "frame_id": "tcp"
+     }
+    },
+    {
+     "ambiguous": false,
+     "moving_targets": [],
+     "reference": {
+      "component_id": "lite6_robot",
+      "frame_id": "root"
+     }
+    },
+    {
+     "ambiguous": false,
+     "moving_targets": [],
+     "reference": {
+      "component_id": "lite_gripper",
+      "frame_id": "mount"
+     }
+    }
+   ],
+   "rules": [],
+   "signals": [
+    {
+     "ambiguous": false,
+     "direction": "input",
+     "liveness": "periodic",
+     "provider_profile": "component_adapter",
+     "reference": {
+      "component_id": "lite6_robot_controller_io",
+      "signal_name": "CI0"
+     },
+     "target": {
+      "command_target_id": "io",
+      "component_id": "lite6_robot_controller_io"
+     },
+     "transition_capability": "sampled_only",
+     "update_mode": "sampled",
+     "value_type": "bool"
+    },
+    {
+     "ambiguous": false,
+     "direction": "input",
+     "liveness": "periodic",
+     "provider_profile": "component_adapter",
+     "reference": {
+      "component_id": "lite6_robot_controller_io",
+      "signal_name": "CI1"
+     },
+     "target": {
+      "command_target_id": "io",
+      "component_id": "lite6_robot_controller_io"
+     },
+     "transition_capability": "sampled_only",
+     "update_mode": "sampled",
+     "value_type": "bool"
+    }
+   ],
+   "targets": [
+    {
+     "capabilities": [
+      {
+       "available": true,
+       "capability_id": "model.kinematics.fk",
+       "reason": null
+      },
+      {
+       "available": true,
+       "capability_id": "model.limits.joint",
+       "reason": null
+      },
+      {
+       "available": true,
+       "capability_id": "tool.gripper.command",
+       "reason": null
+      },
+      {
+       "available": false,
+       "capability_id": "tool.gripper.feedback",
+       "reason": "gripper_status_unavailable"
+      }
+     ],
+     "default_tcp": {
+      "frame": {
+       "component_id": "lite_gripper",
+       "frame_id": "tcp"
+      },
+      "target": {
+       "command_target_id": "gripper",
+       "component_id": "lite_gripper"
+      }
+     },
+     "source_joint_names": [
+      "right_finger_joint"
+     ],
+     "stop_routes": [
+      {
+       "available": false,
+       "capability_id": "tool.gripper.command",
+       "control_binding_id": "lite_gripper.gripper.tool-gripper-command",
+       "control_binding_revision": "sha256:465304cfaee56ac66f1441f7431075220eea12da1dae6a04da24a51ba66ffe9e",
+       "control_route_id": "gripper_position",
+       "reason": {
+        "code": "invalid_request",
+        "details": {},
+        "producer": "program_reference_validator",
+        "reason": "io_rule_stop_declaration_invalid"
+       },
+       "stages": []
+      },
+      {
+       "available": false,
+       "capability_id": "tool.gripper.feedback",
+       "control_binding_id": "lite_gripper.gripper.tool-gripper-feedback",
+       "control_binding_revision": "sha256:eeb04a9b4b1d237596c305dd084fda012250c8e8384e18914130186a8f1e14dc",
+       "control_route_id": "gripper_position",
+       "reason": {
+        "code": "invalid_request",
+        "details": {},
+        "producer": "program_reference_validator",
+        "reason": "io_rule_stop_declaration_invalid"
+       },
+       "stages": []
+      }
+     ],
+     "target": {
+      "command_target_id": "gripper",
+      "component_id": "lite_gripper"
+     },
+     "tcp_entries": []
+    }
+   ]
+  }
+ }
+}

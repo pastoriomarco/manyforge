@@ -79,7 +79,7 @@
         "source_id": "component:uf850_robot:srdf"
       },
       {
-        "content_digest": "sha256:ca08b65db99267ce82438db2e69a62d84d67c026ce33525c444e9ddc90a60374",
+        "content_digest": "sha256:694c1b147b155fa856fb67033d8044b4f76f80e95ba874ac19cc5b7fc5ce19f5",
         "source_id": "component:uf850_robot:urdf"
       },
       {
@@ -115,7 +115,7 @@
         "source_id": "component:xarm_gripper:srdf"
       },
       {
-        "content_digest": "sha256:d2409fe51c82229076d2a041c2c5c218d696e84e9a3629e3a0e9d731720ceee1",
+        "content_digest": "sha256:2b540c3b39741f8c24f34fd5d602a51faf5425662cc2085ecbe9dfa6fb6d0f24",
         "source_id": "component:xarm_gripper:urdf"
       }
     ],

@@ -25,9 +25,8 @@ Contents:
 - `mock_controllers.yaml`: the controllers of its Mock lane row (`controllers_file`).
 
 Element text, geometry, origins, limits and vendor tags are copied unchanged,
-except that `<robot name>` and the mount joint's parent link differ and the arm
-URDF adds `version="1.2"` and the joint acceleration limits documented below
-(`<limit acceleration>`). The cut drops the
+except that `<robot name>` and the mount joint's parent link differ (the joint
+acceleration limits are documented below). The cut drops the
 combined SRDF's collision pairs that cross the mount. Apply disables collisions
 between the two rigid link groups that meet at a mount; any other arm-tool
 pairs that never touch are listed on the Deployment's attachment row
@@ -41,8 +40,11 @@ that folder. Upstream sources, revisions and licenses are recorded in
 
 ## Joint acceleration limits
 
-UR publishes no per-joint acceleration limit (its arms are power-limited, so
-the reachable acceleration depends on pose and payload). The `acceleration`
+UR publishes no per-joint acceleration limit: the UR description package sets
+`has_acceleration_limits: false` on every joint, and `ur_moveit_config` uses a
+blanket 5.0 rad/s² for all joints, a generic planning default rather than a UR
+specification. The arms are power-limited, so the reachable acceleration
+depends on pose and payload. The `acceleration`
 values in this URDF are about 50% of the worst-case torque-limited joint
 acceleration, (τ_max − |g(q)|) / M_ii(q), computed with Pinocchio from this
 URDF's torque limits and inertias plus the rated payload 50 mm beyond `tool0`

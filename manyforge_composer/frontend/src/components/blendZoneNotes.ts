@@ -1,8 +1,6 @@
 import type { ProgramTreeNode } from '../types/api';
 import { flattenProgramForest } from '../utils/programAuthoring';
 
-/** Motions whose end position is their result (catalog `later_motions_depend: end_position`). */
-const END_IS_RESULT_MOTIONS = new Set(['motion.move_until_signal', 'motion.probe_search']);
 
 function targetKey(node: ProgramTreeNode): string | null {
   const target = node.parameters.target;
@@ -12,12 +10,14 @@ function targetKey(node: ProgramTreeNode): string | null {
 
 /**
  * Display-only notes under a motion's blend zone when the zone can never take
- * effect, by the look-ahead's rules (spec 400 §7.4.4; look_ahead.cpp
- * EndIsResult): the next move's end is its result (Move until signal, Probe
- * search); another robot's move comes first (the Sequence's order holds); and
- * a move no later move of the same robot follows. A contact collision rule is
- * no reason: blended, the next move's rules take over at the hand-over.
- * Only certain cases: a zone bound to a value source is checked
+ * effect, by the look-ahead's rules (spec 400 §7.4.4; look_ahead.cpp,
+ * captured_program.cpp ContinuesWithoutTrip): a Move until signal whose end
+ * without a trip does not continue (on_no_signal failure or from a value
+ * source) or that writes a stop pose; the next move is a Probe search;
+ * another robot's move comes first (the Sequence's order holds); and a move
+ * no later move of the same robot follows. A contact collision rule or a
+ * signal rule is no reason: blended, the next move's rules take over at the
+ * hand-over. Only certain cases: a zone bound to a value source is checked
  * as if positive, and a move inside anything but Sequences is not judged for a
  * missing successor. Never refuses; the user owns the Program logic.
  */
@@ -30,13 +30,21 @@ export function blendZoneNotes(roots: ProgramTreeNode[], selectedId: string | nu
   const zone = node.parameters.blend_zone_m;
   const bound = node.value_sources?.blend_zone_m !== undefined;
   if (!bound && !(typeof zone === 'number' && zone > 0)) return [];
+  if (node.node_id === 'motion.move_until_signal') {
+    if (node.value_sources?.on_no_signal !== undefined || node.parameters.on_no_signal === 'failure') {
+      return ['An end without a trip does not continue to the next move (on_no_signal), so this move always stops exactly and the blend zone has no effect.'];
+    }
+    if (node.parameters.stop_pose_key !== undefined) {
+      return ['This move writes the pose where the robot stops (stop_pose_key), so it always stops exactly and the blend zone has no effect.'];
+    }
+  }
   const target = targetKey(node);
   if (target === null) return [];
   const byId = new Map(flat.map((entry) => [entry.node.instance_id, entry]));
   const parent = parentId === null ? null : byId.get(parentId)?.node ?? null;
   const next = parent?.node_id === 'sequence' ? parent.children[index + 1] : undefined;
-  if (next !== undefined && END_IS_RESULT_MOTIONS.has(next.node_id) && targetKey(next) === target) {
-    return [`The next move ${next.instance_id} ends where its signal or contact stops it: its end is a result, so this move cannot blend into it and stops exactly.`];
+  if (next !== undefined && next.node_id === 'motion.probe_search' && targetKey(next) === target) {
+    return [`The next move ${next.instance_id} is a Probe search, which never blends: this move stops exactly.`];
   }
   // Every ancestor a Sequence: the tree runs on in document order, so a later
   // move of the same robot can only come after this node.

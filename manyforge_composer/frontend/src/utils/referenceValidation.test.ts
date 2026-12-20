@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { referenceResult } from './referenceValidation';
+import realLane from '../testFixtures/referenceValidationRealLane.fixture.json';
 
 describe('reference validation capture', () => {
   const generation = { workspace_epoch: 'e', workspace_revision: 1, program_draft_id: 'p',
@@ -34,5 +35,18 @@ describe('reference validation capture', () => {
   });
   it('rejects a stale generation', () => {
     expect(() => referenceResult(response, { ...generation, workspace_revision: 2 })).toThrow();
+  });
+
+  // A real Lite 6 + lite_gripper response (trimmed): the gripper's Stop routes are refused.
+  it('reads the real-lane facts with the refused gripper Stop routes', () => {
+    const live = realLane.reference_validation;
+    const result = referenceResult(realLane, live.workspace_generation);
+    expect(result.selectorFacts.frames.map((row) => row.reference)).toContainEqual({ component_id: 'lite_gripper', frame_id: 'tcp' });
+    expect(result.selectorFacts.targets[0].stop_routes.map((route) => route.reason?.producer))
+      .toEqual(['program_reference_validator', 'program_reference_validator']);
+    // A refusal without its producer breaks the contract (C18): the whole capture is refused.
+    const unproduced = structuredClone(realLane);
+    unproduced.reference_validation.selector_facts.targets[0].stop_routes[0].reason!.producer = '';
+    expect(() => referenceResult(unproduced, live.workspace_generation)).toThrow(/producer/);
   });
 });

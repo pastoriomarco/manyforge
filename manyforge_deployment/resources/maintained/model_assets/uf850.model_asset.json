@@ -107,8 +107,8 @@
         "media_type": "application/xml"
       },
       {
-        "byte_size": 7117,
-        "content_digest": "sha256:2440a7a9336006716fed1b181965dbea051c32c9cf56d5dccf933cd0ed683f09",
+        "byte_size": 7251,
+        "content_digest": "sha256:2de6df139f25189b529fc4b2be9e462a4b93a14a879ae362a8b5352910660ee9",
         "logical_uri": "asset://uf850/model.urdf",
         "media_type": "application/xml"
       }
@@ -138,7 +138,7 @@
       "source_group_name": "uf850"
     }
   ],
-  "model_revision": "sha256:e39fbc10adfbcc585dab7c3eab16306e369c6586080ade1a409c4b92187b6eb2",
+  "model_revision": "sha256:c48cc09e541a1fe97e7cdcfc3de10ab38d076c5d2ac536f87cc6b575204f3d3d",
   "resource_role_bindings": [
     {
       "resource_role_id": "arm_joints",
