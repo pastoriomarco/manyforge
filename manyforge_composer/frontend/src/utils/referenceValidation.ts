@@ -43,7 +43,9 @@ export interface CandidateTarget { component_id: string; command_target_id: stri
 export interface CandidateTcpEntry { target: CandidateTarget; frame: { component_id: string; frame_id: string } }
 export interface CandidateStopRoute { capability_id: string; control_binding_id: string; control_binding_revision: string; control_route_id: string;
   available: boolean; reason: TypedError | null;
-  stages: { stage_id: string; stage_kind: string; command_kind: string; stop_action_class: string }[] }
+  /** `entry`: the I/O-rule Stop response accepts the stage as the entry (the
+   * Core's rule, published per stage); the first stage's is the default's. */
+  stages: { stage_id: string; stage_kind: string; command_kind: string; stop_action_class: string; entry: boolean }[] }
 export interface ReferenceSelectorFacts {
   components: { component_id: string }[];
   targets: { target: CandidateTarget; capabilities: { capability_id: string; available: boolean; reason: string | null }[]; source_joint_names: string[];
@@ -153,8 +155,10 @@ function selectorFacts(value: unknown): ReferenceSelectorFacts {
         }
         return { capability_id: text(route.capability_id), control_binding_id: text(route.control_binding_id), control_binding_revision: text(route.control_binding_revision),
           control_route_id: text(route.control_route_id), available: route.available, reason, stages: list(route.stages, (item3) => {
-            const stage = object(item3, ['stage_id', 'stage_kind', 'command_kind', 'stop_action_class']);
-            return { stage_id: text(stage.stage_id), stage_kind: text(stage.stage_kind), command_kind: text(stage.command_kind), stop_action_class: text(stage.stop_action_class) };
+            const stage = object(item3, ['stage_id', 'stage_kind', 'command_kind', 'stop_action_class', 'entry']);
+            if (typeof stage.entry !== 'boolean') throw new Error('Invalid Stop stage entry');
+            return { stage_id: text(stage.stage_id), stage_kind: text(stage.stage_kind), command_kind: text(stage.command_kind),
+              stop_action_class: text(stage.stop_action_class), entry: stage.entry };
           }) };
       }),
       capabilities: list(row.capabilities, (item2) => {

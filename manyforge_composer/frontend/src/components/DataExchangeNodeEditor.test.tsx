@@ -68,11 +68,47 @@ describe('data exchange mappings', () => {
         deployment={deploymentWith()} blackboardKeys={keys} disabled={false} onCommit={onCommit} />));
       const source = find((props) => props['aria-label'] === 'preset input source');
       await act(() => source.onChange?.({ target: { value: 'camera.preset' } }));
-      expect(onCommit).toHaveBeenCalledExactlyOnceWith(
-        { ...parameters, inputs: { 'optional-input': true } },
-        { 'inputs.preset': { kind: 'blackboard_key', reference: 'camera.preset' } },
-      );
+      expect(onCommit).toHaveBeenCalledTimes(1);
+      const node = { instance_id: 'inspection', node_id: 'data.exchange', parameters, children: [] };
+      expect(onCommit.mock.calls[0]?.[0](node)).toEqual({
+        parameters: { ...parameters, inputs: { 'optional-input': true } },
+        sources: { 'inputs.preset': { kind: 'blackboard_key', reference: 'camera.preset' } },
+      });
       expect(parameters.inputs.preset).toBe(3);
+    } finally {
+      await act(() => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps both of two edits queued on the same node: each is built on the one before', async () => {
+    const parameters = {
+      target: 'camera', operation: 'inspect',
+      inputs: { preset: 3 }, outputs: {},
+    };
+    const node: ProgramTreeNode = { instance_id: 'inspection', node_id: 'data.exchange', parameters, children: [] };
+    const onCommit = vi.fn();
+    const { host, find } = reactPropsHost();
+    const { createRoot } = await import('react-dom/client');
+    const root = createRoot(host as unknown as Element);
+    try {
+      // Both edits are made on the same shown node, the first one still saving.
+      await act(() => root.render(<DataExchangeNodeEditor node={node}
+        deployment={deploymentWith()} blackboardKeys={keys} disabled={false} onCommit={onCommit} />));
+      await act(() => find((props) => props['aria-label'] === 'preset input source')
+        .onChange?.({ target: { value: 'camera.preset' } }));
+      await act(() => find((props) => props['aria-label'] === 'judgment output key')
+        .onChange?.({ target: { value: 'camera.judgment' } }));
+      expect(onCommit).toHaveBeenCalledTimes(2);
+      // Sent in order, each on the Draft the previous one produced.
+      const afterFirst = onCommit.mock.calls[0]?.[0](node);
+      const afterSecond = onCommit.mock.calls[1]?.[0]({
+        ...node, parameters: afterFirst.parameters, value_sources: afterFirst.sources,
+      });
+      expect(afterSecond).toEqual({
+        parameters: { ...parameters, inputs: {}, outputs: { judgment: 'camera.judgment' } },
+        sources: { 'inputs.preset': { kind: 'blackboard_key', reference: 'camera.preset' } },
+      });
     } finally {
       await act(() => root.unmount());
       vi.unstubAllGlobals();

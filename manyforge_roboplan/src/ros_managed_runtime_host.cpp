@@ -6313,6 +6313,12 @@ BuildProductComposition(CompositionBuildInput input) {
     // runtime. Peer component views do not become additional Program owners.
     composition->program = input.status_program;
     composition->program_binding = input.status_program_binding;
+    // The Scene owner is Manager's in every cell: a robot-less cell's
+    // perception reads and commits its observed set there too. There is no
+    // planner projection (no motion), so the proxy carries none.
+    if (!input.manager_run_root.empty())
+      composition->scene_authority_proxy = std::make_shared<ManagerSceneAuthorityProxy>(
+          input.manager_run_root, nullptr, input.bundle->value().attached_object_limits);
     return with_io_bindings(std::move(composition));
   }
   // A scalar-only cell has no motion Scene projection. Its frames still use

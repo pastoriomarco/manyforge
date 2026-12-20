@@ -2210,6 +2210,10 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
   /// report. A source that ends first fences the blend as an unconfirmed
   /// controller state (stale_controller_state).
   bool takeover_awaits_source_report{};
+  /// OD-662: the awaited source reported (`kReplacementSourceReported`): a
+  /// source that ends before the next advance is a plain miss, its cut
+  /// confirmable. Set once, never cleared for this candidate.
+  bool takeover_source_reported{};
   bool takeover_advance_in_flight{};
   std::optional<MotionTakeoverSpringFallbackDTO> motion_takeover_spring_fallback{};
   /// E13: a Stop covered this operation while it had a pending or queued

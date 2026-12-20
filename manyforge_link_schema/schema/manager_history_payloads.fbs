@@ -197,6 +197,9 @@ table ManagerHistoryAttemptFacts {
   detail:P4AttemptDetail = null (omittable);
   /// Absent before resolution and from flight-recorder copies.
   resolved_inputs:P4ResolvedInputs (omittable);
+  /// As the v5 P4 attempt batch carries it: the node instance whose motion
+  /// joined this motion's blend; absent when none did.
+  blend_joined_into:string (omittable);
 }
 
 /// A scene change's facts: exactly 7 members (scene_change_record

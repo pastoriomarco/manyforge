@@ -267,12 +267,13 @@ TEST(CellStaticFrames, ARootPublishesUnderThePrefixItsBundleRowCarries) {
                                    R"({"frame_prefix":"cam/","lane":"mock"})"});
   configuration.root_frame_prefixes.push_back(
       {core::ControllableComponentId("stand"), "stand/"});
+  // Sorted by component, as the runtime unit's decode leaves them.
   configuration.published_frame_prefixes = {
       {core::ControllableComponentId("arm"), "left/"},
       {core::ControllableComponentId("cam"), "cam/"},
-      {core::ControllableComponentId("stand"), "stand/"},
       // No profile, sensor or root row: the old derivation said none.
-      {core::ControllableComponentId("fixture"), "fixture/"}};
+      {core::ControllableComponentId("fixture"), "fixture/"},
+      {core::ControllableComponentId("stand"), "stand/"}};
   EXPECT_EQ(detail::root_frame_prefix(configuration, core::ControllableComponentId("arm")), "left/");
   EXPECT_EQ(detail::root_frame_prefix(configuration, core::ControllableComponentId("cam")), "cam/");
   EXPECT_EQ(detail::root_frame_prefix(configuration, core::ControllableComponentId("stand")),

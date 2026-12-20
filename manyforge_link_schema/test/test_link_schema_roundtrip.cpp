@@ -1061,9 +1061,11 @@ TEST(LinkSchemaRoundTrip, TargetRowsKeepTodaysJson) {
                {"control_route_id", text("route")},
                {"nominal_stop_mode", V()},
                {"stages", V(Array{obj({{"command_kind", text("controller_goal_cancel")},
+                                       {"entry", V(false)},
                                        {"stage_id", text("controller_goal_cancel")},
                                        {"stage_kind", text("nominal")}}),
                                   obj({{"command_kind", text("motion_controlled_stop")},
+                                       {"entry", V(true)},
                                        {"stage_id", text("motion_controlled_stop")},
                                        {"stage_kind", text("controlled_fallback")}})})}}));
     } else {

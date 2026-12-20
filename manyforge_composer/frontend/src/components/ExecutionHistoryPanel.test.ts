@@ -8,6 +8,7 @@ import {
   historyRawEvent,
   historyStartOptions,
   historyRunEnd,
+  historyBlendJoinedInto,
   historyLocalText,
   historyTimeline,
   historyUtcText,
@@ -282,6 +283,14 @@ describe('execution history filtering', () => {
 
     expect(markup).toContain('history-event severity-error selected');
     expect(markup).not.toContain('run-end');
+  });
+
+  it('names the motion a joined blend went into on its attempt row only', () => {
+    const row = { attempt: { node_instance_id: 'approach', blend_joined_into: 'drop' } };
+    expect(historyBlendJoinedInto('program_node_attempt_finished', row)).toBe('drop');
+    expect(historyBlendJoinedInto('program_node_attempt_finished', { attempt: { node_instance_id: 'approach' } }))
+      .toBeNull();
+    expect(historyBlendJoinedInto('blend_not_possible', row)).toBeNull();
   });
 
   it('shows a Program run\'s end reason in its event detail', () => {

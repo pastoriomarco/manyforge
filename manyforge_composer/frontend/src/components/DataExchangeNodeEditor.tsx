@@ -65,12 +65,19 @@ function LiteralInput({ field, value, disabled, onChange }: {
   );
 }
 
+/** One mapping change, applied to the node as it is when the edit is sent. */
+export type DataExchangeNodeEdit = (node: ProgramTreeNode) => {
+  parameters: JsonObject;
+  sources: Record<string, ProgramValueSource>;
+};
+
 export function DataExchangeNodeEditor({ node, deployment, blackboardKeys, disabled, onCommit }: {
   node: ProgramTreeNode;
   deployment: JsonObject | null;
   blackboardKeys: readonly BlackboardKeyDeclaration[];
   disabled: boolean;
-  onCommit: (parameters: JsonObject, sources: Record<string, ProgramValueSource>) => void;
+  /** Built at send time, so an edit queued behind another keeps that one's change. */
+  onCommit: (edit: DataExchangeNodeEdit) => void;
 }) {
   const devices = dataExchangeComponents(deployment);
   const target = text(node.parameters.target);
@@ -82,35 +89,38 @@ export function DataExchangeNodeEditor({ node, deployment, blackboardKeys, disab
   const outputs = jsonObject(node.parameters.outputs);
   const sources = node.value_sources ?? {};
 
-  const setSelection = (nextTarget: string, nextOperation: string) => {
-    const parameters = { ...node.parameters, target: nextTarget, operation: nextOperation, inputs: {}, outputs: {} };
-    const nextSources = Object.fromEntries(Object.entries(sources).filter(([path]) =>
-      !['target', 'operation', 'inputs', 'outputs'].some((parameter) => valuePathWithin(path, parameter))));
-    onCommit(parameters, nextSources);
-  };
-  const changeLiteral = (side: 'inputs' | 'outputs', key: string, value: JsonValue | undefined) => {
-    const previous = side === 'inputs' ? inputs : outputs;
-    const next = value === undefined ? { ...previous } : { ...previous, [key]: value };
+  const setSelection = (nextTarget: string, nextOperation: string) => onCommit((current) => ({
+    parameters: { ...current.parameters, target: nextTarget, operation: nextOperation, inputs: {}, outputs: {} },
+    sources: Object.fromEntries(Object.entries(current.value_sources ?? {}).filter(([path]) =>
+      !['target', 'operation', 'inputs', 'outputs'].some((parameter) => valuePathWithin(path, parameter)))),
+  }));
+  const changeLiteral = (side: 'inputs' | 'outputs', key: string, value: JsonValue | undefined) => onCommit((current) => {
+    const next = { ...jsonObject(current.parameters[side]) };
     if (value === undefined) delete next[key];
-    onCommit({ ...node.parameters, [side]: next }, sources);
-  };
-  const removeSource = (path: string) => {
-    const nextSources = { ...sources };
+    else next[key] = value;
+    return { parameters: { ...current.parameters, [side]: next }, sources: current.value_sources ?? {} };
+  });
+  const removeSource = (path: string) => onCommit((current) => {
+    const nextSources = { ...(current.value_sources ?? {}) };
     delete nextSources[path];
-    onCommit(node.parameters, nextSources);
-  };
+    return { parameters: current.parameters, sources: nextSources };
+  });
   const changeSource = (field: string, key: string) => {
     const path = `inputs.${field}`;
     if (key === '') {
       removeSource(path);
       return;
     }
-    const nextInputs = { ...inputs };
-    delete nextInputs[field];
-    const nextSources = withValueSource(sources, path, {
-      kind: 'blackboard_key', reference: key,
+    onCommit((current) => {
+      const nextInputs = { ...jsonObject(current.parameters.inputs) };
+      delete nextInputs[field];
+      return {
+        parameters: { ...current.parameters, inputs: nextInputs },
+        sources: withValueSource(current.value_sources ?? {}, path, {
+          kind: 'blackboard_key', reference: key,
+        }),
+      };
     });
-    onCommit({ ...node.parameters, inputs: nextInputs }, nextSources);
   };
   const unknownInputs = operation === undefined ? [] : Object.keys(inputs)
     .filter((name) => !operation.inputs.some((field) => field.key === name));

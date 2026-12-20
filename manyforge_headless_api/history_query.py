@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -234,8 +234,20 @@ class HistorianDiscoveryRequest(BaseModel):
         return _bounded_nfc(value, label="history discovery cursor", maximum_bytes=1024) if value else ""
 
 
+# A volatile motion trace page's cursor (signal_recorder.hpp
+# MotionTraceCursor): the stream letter, then its key's words, if any.
+MOTION_TRACE_CURSOR_PATTERN: Final = (
+    r"^(g(\.[0-9]{1,20})?|s((\.[0-9]{1,20}){3})?|e((\.[0-9]{1,20}){4})?)$"
+)
+
+
 class HistorianDebugRequest(HistorianQueryRequest):
     run_id: HistoryIdentity | None = None
+    # The volatile motion trace page to read: a previous export's
+    # ``volatile_motion_trace.trace.next_cursor``; absent: its first page.
+    trace_cursor: Annotated[
+        str, Field(min_length=1, max_length=85, pattern=MOTION_TRACE_CURSOR_PATTERN)
+    ] | None = None
 
     @field_validator("run_id")
     @classmethod
@@ -253,6 +265,6 @@ class HistorianDebugRequest(HistorianQueryRequest):
 
     def history_query(self) -> HistorianQueryRequest:
         return HistorianQueryRequest.model_validate({
-            **self.model_dump(exclude={"run_id"}),
+            **self.model_dump(exclude={"run_id", "trace_cursor"}),
             "program_run_id": self.program_run_id or self.run_id,
         })

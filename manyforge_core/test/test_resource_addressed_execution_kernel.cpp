@@ -23239,11 +23239,13 @@ TEST(ResourceAddressedExecutionKernelTest, BlendAcceptanceOrdersStopAndDoesNotPr
 
 // OD-662: a blend armed before its source's first published progress report
 // stays pending and unfenced; that report captures the source and the blend
-// joins. A source that ends first is a clean miss; a Stop fences the waiting
-// blend and works as before. Through the production take-over path.
+// joins. A source that ends first is a clean miss; a source that reported
+// and then ended before the next advance is a plain miss (its cut was
+// confirmable); a Stop fences the waiting blend and works as before. Through
+// the production take-over path.
 TEST(ResourceAddressedExecutionKernelTest, BlendArmedBeforeTheSourcesFirstReportWaitsForIt) {
-  enum class Case { kReported, kSourceEnded, kStop };
-  for (const auto which : {Case::kReported, Case::kSourceEnded, Case::kStop}) {
+  enum class Case { kReported, kSourceEnded, kReportedThenEnded, kStop };
+  for (const auto which : {Case::kReported, Case::kSourceEnded, Case::kReportedThenEnded, Case::kStop}) {
     SCOPED_TRACE(static_cast<int>(which));
     FakeClock clock;
     ManualScheduler scheduler;
@@ -23311,6 +23313,20 @@ TEST(ResourceAddressedExecutionKernelTest, BlendArmedBeforeTheSourcesFirstReport
       ASSERT_TRUE(ended.ok());
       EXPECT_EQ(ended.value().state, OperationStateKind::kCompleted);
       EXPECT_FALSE(ended.value().preemption);
+      continue;
+    }
+    if (which == Case::kReportedThenEnded) {
+      // The report is in, but A ends before the reconcile lane advances: no
+      // unconfirmed controller state (SX review of OD-662).
+      engine.emit_replacement_source_reported();
+      engine.emit_transition(ExecutionState::kExecuting, ExecutionState::kCompleted);
+      ASSERT_TRUE(kernel->reconcile_subordinate_state().ok());
+      EXPECT_FALSE(engine.replacement_request);
+      EXPECT_FALSE(token->TryAdmit());
+      EXPECT_EQ(kernel->blend_disposition(successor, token), BlendDisposition::kMissed);
+      EXPECT_EQ(token->state(), ExecutionDispatchToken::State::kFenced);
+      EXPECT_FALSE(token->refusal().has_value());
+      EXPECT_FALSE(kernel->get_operation_state(successor).ok());
       continue;
     }
     if (which == Case::kStop) {

@@ -167,6 +167,7 @@ export function ProgramWorkspace({
     state,
     mutationAvailable,
     mutationUnavailableReason,
+    fieldEditsSettling,
     refresh,
     mutate,
     updateNodePolicies,
@@ -328,6 +329,9 @@ export function ProgramWorkspace({
   const authoringUnavailable = nodeEnvironment !== null
     && !nodeEnvironment.portableAuthoringAvailable;
   const authoringBusy = busy || authoringUnavailable || !mutationAvailable;
+  // While only field edits save, the Properties fields stay editable: later
+  // edits queue behind them in order, and focus stays where Tab moved it.
+  const propertiesBusy = fieldEditsSettling === true ? authoringUnavailable : authoringBusy;
   const selectNode = useCallback((instanceId: string | null) => {
     if (invalidLocalEdit && instanceId !== selectedNodeId) return;
     setSelectedNodeId(instanceId);
@@ -503,11 +507,14 @@ export function ProgramWorkspace({
     : declarationSelection !== null);
   const inspectorReadOnlyReason = authoringUnavailable
     ? 'Portable Program authoring is unavailable for the current environment.'
-    : busy
-      ? 'A Program operation is in progress.'
-      : !mutationAvailable
-        ? mutationUnavailableReason
-        : null;
+    // Saving field edits leaves the inspector editable: no read-only reason.
+    : fieldEditsSettling === true
+      ? null
+      : busy
+        ? 'A Program operation is in progress.'
+        : !mutationAvailable
+          ? mutationUnavailableReason
+          : null;
   useEffect(() => {
     onInspectorStateChange?.({
       active: inspectorActive,
@@ -848,7 +855,7 @@ export function ProgramWorkspace({
                   systemSignalsNeedApply={systemSignalsNeedApply}
                   motionDescriptors={motionDescriptors}
                   sourceModel={sourceModel.status === 'ready' ? sourceModel.data : null}
-                  busy={authoringBusy}
+                  busy={propertiesBusy}
                   onMutate={mutate}
                   onCreateGroup={() => {
                     focusGroupsOnOpen.current = true;

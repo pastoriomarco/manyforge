@@ -3595,12 +3595,14 @@ class HeadlessService:
         query: HistorianQueryRequest,
         *,
         include_volatile_motion_trace: bool = True,
+        trace_cursor: str | None = None,
     ) -> dict[str, Any]:
         """Return the forensic bundle, optionally with the volatile motion trace.
 
         The historian bundle is unchanged. When requested, an optional
         ``volatile_motion_trace`` member is appended (see
-        ``_attach_volatile_motion_trace``).
+        ``_attach_volatile_motion_trace``): the trace page at ``trace_cursor``
+        (absent: its first page).
         """
         from .history_diagnostics import forensic_bundle
 
@@ -3642,18 +3644,23 @@ class HeadlessService:
             exported_at_ns=time.time_ns(),
         )
         if include_volatile_motion_trace:
-            self._attach_volatile_motion_trace(bundle)
+            self._attach_volatile_motion_trace(bundle, trace_cursor)
         # Every export is recorded (OD-598 (5)): this one serves
         # GET /api/debug/export, its ros2-medkit form and the MCP tool
         # built on them; recorded once the bundle is made.
         self.record_history_export(query)
         return bundle
 
-    def _attach_volatile_motion_trace(self, bundle: dict[str, Any]) -> None:
+    def _attach_volatile_motion_trace(
+        self, bundle: dict[str, Any], cursor: str | None = None
+    ) -> None:
         """Append the optional diagnostic ``volatile_motion_trace`` member.
 
         Member shape:
-        - ``{"available": true, "trace": <native trace, unchanged>}``, or
+        - ``{"available": true, "trace": <native trace page, unchanged>}``:
+          the page at ``cursor`` (absent: the first); its ``next_cursor``
+          reads the next page (the route's ``trace_cursor``), null when the
+          trace ends. Rows are whole; a page holds as many as fit; or
         - ``{"available": false, "reason": <stable code>}`` where reason is
           ``export_limit``, ``execution_unavailable``, the native/adapter
           ``HeadlessApiError`` code, or ``read_failed``.
@@ -3682,7 +3689,9 @@ class HeadlessService:
             try:
                 member = {
                     "available": True,
-                    "trace": self.execution.read_volatile_motion_trace(allowance),
+                    "trace": self.execution.read_volatile_motion_trace(
+                        allowance, cursor
+                    ),
                 }
             except HeadlessApiError as error:
                 code = error.code

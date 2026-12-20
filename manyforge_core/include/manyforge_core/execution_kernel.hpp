@@ -1082,7 +1082,8 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   [[nodiscard]] Result<ReplacementSourceIdentity> replacement_source_identity(
       std::uint64_t execution_id) const;
   [[nodiscard]] bool replacement_source_awaits_report(std::uint64_t execution_id) const;
-  void report_awaited_replacement_source(std::uint64_t execution_id);
+  /// `ended`: the execution ended in the wait just made (no report then).
+  void report_awaited_replacement_source(std::uint64_t execution_id, bool ended);
   mutable std::mutex runtime_collision_state_projection_mutex_;
   std::optional<RuntimeCollisionStateProjection> runtime_collision_state_projection_;
   std::atomic<std::uint64_t> runtime_collision_snapshot_invalidation_epoch_{0};

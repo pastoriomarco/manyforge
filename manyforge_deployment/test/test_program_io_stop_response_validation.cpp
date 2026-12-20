@@ -238,7 +238,12 @@ TEST_F(ProgramIoStopResponseTest,
   EXPECT_EQ(projected.front().find_object_member("stage_id")->as_string(),
             first);
   for (std::size_t i = 0; i < rows.size(); ++i) {
-    EXPECT_EQ(projected[i].as_object().size(), 3U);
+    EXPECT_EQ(projected[i].as_object().size(), 4U);
+    // The software floor is always an accepted entry (the I/O-rule rule).
+    ASSERT_TRUE(projected[i].find_object_member("entry")->is_bool());
+    if (rows[i].find_object_member("stage_kind")->as_string() == "software_hard") {
+      EXPECT_TRUE(projected[i].find_object_member("entry")->as_bool());
+    }
     EXPECT_EQ(
         projected[i].find_object_member("stage_id")->as_string(),
         rows[i].find_object_member("stop_escalation_stage_id")->as_string());

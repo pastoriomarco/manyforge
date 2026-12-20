@@ -13,6 +13,13 @@ import { reactPropsHost } from '../test/reactPropsHost';
 import { ProgramWorkspace } from './ProgramWorkspace';
 
 vi.mock('./ProgramTreeCanvas', () => ({ ProgramTreeCanvas: () => null }));
+const propertyEditor = vi.hoisted(() => ({ busy: [] as boolean[] }));
+vi.mock('./ProgramPropertyEditor', () => ({
+  ProgramPropertyEditor: ({ busy }: { busy: boolean }) => {
+    propertyEditor.busy.push(busy);
+    return null;
+  },
+}));
 
 const environment: NodeEnvironmentResponse = {
   environmentDigest: 'sha256:environment',
@@ -73,6 +80,7 @@ function controllerFor(
   workspace: ProgramWorkspaceResponse | null,
   pendingAction: string | null,
   mutationAvailable = true,
+  fieldEditsSettling = false,
 ): ProgramWorkspaceController {
   return {
     state: {
@@ -86,6 +94,7 @@ function controllerFor(
     },
     mutationAvailable,
     mutationUnavailableReason: mutationAvailable ? null : 'The Draft is not editable here.',
+    fieldEditsSettling,
     refresh: vi.fn(),
     mutate: vi.fn().mockResolvedValue(null),
     updateNodePolicies: vi.fn(),
@@ -101,7 +110,8 @@ const runtime = {
 
 afterEach(() => vi.unstubAllGlobals());
 
-async function inspectorNotice(pendingAction: string | null, mutationAvailable = true) {
+async function inspectorNotice(pendingAction: string | null, mutationAvailable = true, fieldEditsSettling = false) {
+  propertyEditor.busy = [];
   vi.stubGlobal('requestAnimationFrame', () => 1);
   vi.stubGlobal('cancelAnimationFrame', () => undefined);
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} });
@@ -113,7 +123,7 @@ async function inspectorNotice(pendingAction: string | null, mutationAvailable =
     <ProgramWorkspace
       selectedNodeId="late_root"
       onSelectedNodeIdChange={vi.fn()}
-      controller={controllerFor(workspaceWithDraft(), pendingAction, mutationAvailable)}
+      controller={controllerFor(workspaceWithDraft(), pendingAction, mutationAvailable, fieldEditsSettling)}
       runtime={runtime}
       catalog={{
         status: 'ready',
@@ -135,7 +145,11 @@ async function inspectorNotice(pendingAction: string | null, mutationAvailable =
   ));
   const classes = (match: string) => all((props) => typeof props.className === 'string'
     && props.className.split(' ').includes(match)).map((props) => props.className as string);
-  const result = { notices: classes('central-inspector-notice'), anchors: classes('program-inspector-overlay-anchor') };
+  const result = {
+    notices: classes('central-inspector-notice'),
+    anchors: classes('program-inspector-overlay-anchor'),
+    propertiesBusy: propertyEditor.busy.at(-1),
+  };
   await act(() => root.unmount());
   return result;
 }
@@ -154,6 +168,15 @@ describe('Program inspector read-only notice', () => {
     expect(notices).toHaveLength(1);
     expect(notices[0]).toContain('notice-strip');
     expect(anchors).toHaveLength(0);
+  });
+
+  it('keeps the Properties fields editable while only field edits save, so Tab keeps focus', async () => {
+    // A disabled field drops the focus Tab just gave it; an enabled one keeps it.
+    const saving = await inspectorNotice('mutate', false, true);
+    expect(saving.propertiesBusy).toBe(false);
+    expect(saving.notices).toHaveLength(0);
+    const structural = await inspectorNotice('mutate');
+    expect(structural.propertiesBusy).toBe(true);
   });
 
   it('shows no notice while the inspector is editable', async () => {

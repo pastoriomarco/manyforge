@@ -409,13 +409,21 @@ core::Result<CanonicalValue> read_qualified_io_stop_response_metadata(
       throw refused(core::ErrorReason::io_rule_stop_route_missing);
     const auto control = load_control(bundle, model_map, bound, artifact_source);
     const auto &stop = qualified_stop_row(control, bound, route_id);
+    // `entry`: the I/O-rule Stop response accepts the stage as the entry
+    // (core::ResolveIoRuleStopEntryIndex); the first stage's is the default's.
+    const auto rows = entry_rows(stop);
     CanonicalValue::Array stages;
-    for (const auto &row : member(stop, "escalation_stages").as_array())
+    for (const auto &row : member(stop, "escalation_stages").as_array()) {
+      const core::StopEscalationStageId id(
+          member(row, "stop_escalation_stage_id").as_string());
       stages.emplace_back(CanonicalValue::Object{
           {"stage_id", member(row, "stop_escalation_stage_id")},
           {"stage_kind", member(row, "stage_kind")},
           {"command_kind",
-           member(member(row, "containment_command"), "command_kind")}});
+           member(member(row, "containment_command"), "command_kind")},
+          {"entry",
+           CanonicalValue(core::ResolveIoRuleStopEntryIndex(rows, id).ok())}});
+    }
     CanonicalValue nominal(nullptr);
     const auto &chain = member(stop, "escalation_stages").as_array();
     if (!chain.empty())

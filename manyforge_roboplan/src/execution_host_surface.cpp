@@ -5878,10 +5878,15 @@ ReplyOutcome ExecutionCommandSurface::ReadVolatileMotionTrace(
     // that client socket carries atomically, less room for the envelope.
     constexpr std::size_t kInlineTraceEnvelopeBytes = 256U;
     const auto trace = composition_access_.motion_trace;
+    // The page the caller asked for (its cursor was checked at decode).
+    const auto cursor = command.trace_cursor.empty()
+        ? ros2_control_execution::MotionTraceCursor{}
+        : ros2_control_execution::MotionTraceCursor::Parse(command.trace_cursor).value();
     auto snapshot = trace
         ? trace->Snapshot(application_start_id_,
                           std::min(command.trace_allowance_bytes,
-                                   response_capacity - kInlineTraceEnvelopeBytes))
+                                   response_capacity - kInlineTraceEnvelopeBytes),
+                          cursor)
         : core::Result<CanonicalValue>::Err(core::MakeError("volatile_motion_trace_unavailable"));
     if (!snapshot.ok())
       return RefuseKernel(snapshot.error());
@@ -5889,7 +5894,8 @@ ReplyOutcome ExecutionCommandSurface::ReadVolatileMotionTrace(
     // over in canonical form; it is read into its schema table here, at the
     // edge. Its rows (`goals`, `controller_samples`, `scale_events`) travel as
     // their canonical JSON text (json_text), the size the recorder bounded,
-    // so the reply stays within the envelope above.
+    // so the reply stays within the envelope above; what does not fit is
+    // read by the next page (`next_cursor`).
     namespace sj = link::schema_json;
     static const int table = sj::TableIndex("VolatileMotionTrace");
     const flatbuffers::Offset<link::VolatileMotionTrace> inline_trace(

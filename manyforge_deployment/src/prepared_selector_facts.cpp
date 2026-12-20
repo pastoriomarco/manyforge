@@ -169,11 +169,16 @@ V stop_routes(const Target& target, const PreparedActivationMaterialization& can
                                  : core::Result<void>::Err(rows.error());
     if (rows.ok()) {
       for (const auto& stage : rows.value()) {
+        // `entry`: the I/O-rule Stop response accepts this stage as the
+        // entry (its own rule); the first stage's is the default's.
         stages.emplace_back(V::Object{
             {"stage_id", V(stage.stop_escalation_stage_id.value())},
             {"stage_kind", V(std::string(core::to_string(stage.stage_kind)))},
             {"command_kind", V(std::string(core::to_string(stage.command_kind)))},
-            {"stop_action_class", V(std::string(core::to_string(stage.stop_action_class)))}});
+            {"stop_action_class", V(std::string(core::to_string(stage.stop_action_class)))},
+            {"entry", V(core::ResolveIoRuleStopEntryIndex(rows.value(),
+                                                          stage.stop_escalation_stage_id)
+                            .ok())}});
       }
     }
     if (!entry.ok()) {

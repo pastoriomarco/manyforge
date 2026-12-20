@@ -142,6 +142,10 @@ struct AttemptRecordFacts {
   std::optional<NodeAttempt> caused_by;
   std::optional<link::P4AttemptEndedBy> ended_by;
   std::optional<link::P4AttemptDetail> detail;
+  /// The node instance whose motion joined this motion's blend; absent when
+  /// none did. Its batch entry carries it; the flight recorder does not (as
+  /// `detail`).
+  std::optional<std::string> blend_joined_into;
   /// OD-505 (71): the attempt's deciding F4 (an OperationAssessmentValue in
   /// its verified message), absent when it had none. Its batch entry carries
   /// it typed (p4.fbs `assessment`); the flight recorder does not keep it.

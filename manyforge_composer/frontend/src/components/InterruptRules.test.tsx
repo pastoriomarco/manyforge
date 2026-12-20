@@ -126,12 +126,61 @@ describe('StopStagePicker', () => {
   it('stores the qualified row id when stages are known', async () => {
     const onChange = vi.fn();
     const mounted = await render(<StopStagePicker label="s" value={undefined}
-      stages={[{ id: 'motion_controlled_stop', label: 'Controlled stop' }]} omittedLabel="First"
+      stages={[{ id: 'motion_controlled_stop', label: 'Controlled stop', entry: true }]} omittedLabel="First"
       disabled={false} onChange={onChange} />);
     try {
       await mounted.type('s', 'motion_controlled_stop');
       expect(onChange).toHaveBeenCalledWith('motion_controlled_stop');
     } finally { await mounted.unmount(); }
+  });
+
+  // A positional gripper's chain: only its software hard stop is an accepted
+  // entry, so the first stage (the omitted default) would be refused at Apply.
+  const gripperChain = [
+    { id: 'gripper.hold', label: '1. Nominal stop (gripper hold)', entry: false },
+    { id: 'gripper.hard', label: '2. Software hard stop (software hard)', entry: true },
+  ];
+
+  it('offers only accepted entries and preselects the first one when the default is refused', async () => {
+    const onChange = vi.fn();
+    const mounted = await render(<StopStagePicker label="s" value={undefined} stages={gripperChain}
+      omittedLabel="First" defaultAccepted={false} disabled={false} onChange={onChange} />);
+    try {
+      expect(options(mounted.control('s'))).toEqual(['gripper.hard']);
+      expect(mounted.control('s').value).toBe('gripper.hard');
+      // Stored at once, so Apply sees the shown entry.
+      expect(onChange).toHaveBeenCalledTimes(1);
+      expect(onChange).toHaveBeenCalledWith('gripper.hard');
+      // A refused stage or the omitted default cannot be chosen.
+      await mounted.type('s', 'gripper.hold');
+      await mounted.type('s', '');
+      expect(onChange).toHaveBeenCalledTimes(1);
+    } finally { await mounted.unmount(); }
+  });
+
+  it('keeps a stored entry, never preselects while disabled, and keeps the default where it is accepted', async () => {
+    const onChange = vi.fn();
+    const stored = await render(<StopStagePicker label="s" value="gripper.hard" stages={gripperChain}
+      omittedLabel="First" defaultAccepted={false} disabled={false} onChange={onChange} />);
+    try {
+      expect(stored.control('s').value).toBe('gripper.hard');
+    } finally { await stored.unmount(); }
+    const busy = await render(<StopStagePicker label="s" value={undefined} stages={gripperChain}
+      omittedLabel="First" defaultAccepted={false} disabled onChange={onChange} />);
+    await busy.unmount();
+    expect(onChange).not.toHaveBeenCalled();
+    const arm = [
+      { id: 'arm.nominal', label: '1. Nominal stop', entry: true },
+      { id: 'arm.cancel', label: '2. Controlled fallback (controller goal cancel)', entry: false },
+      { id: 'arm.hard', label: '3. Software hard stop', entry: true },
+    ];
+    const ordinary = await render(<StopStagePicker label="s" value={undefined} stages={arm}
+      omittedLabel="First" disabled={false} onChange={onChange} />);
+    try {
+      expect(options(ordinary.control('s'))).toEqual(['', 'arm.nominal', 'arm.hard']);
+      expect(ordinary.control('s').value).toBe('');
+      expect(onChange).not.toHaveBeenCalled();
+    } finally { await ordinary.unmount(); }
   });
 });
 

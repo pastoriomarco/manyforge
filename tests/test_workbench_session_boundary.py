@@ -272,3 +272,31 @@ def test_an_unreadable_marker_keeps_the_proof_refusal(state, monkeypatch):
     with pytest.raises(ValueError, match="no exact stopped process-set proof") as refused:
         sessions.prepare_docker_session(root, uuid.uuid4().hex, lock_fd=descriptor, docker_state={})
     assert not isinstance(refused.value, sessions.SessionMarkerOutdated)
+
+
+@pytest.mark.parametrize("containers,permitted", [([], True), (None, False), (["a" * 64], False), ("missing", False)])
+def test_unbound_docker_session_needs_docker_to_list_no_container_of_it(state, containers, permitted):
+    # A start that failed before its container existed (for example the container
+    # starter) leaves an unbound marker; Docker listing no container of the session,
+    # running or stopped, proves no process of it ran.
+    root, descriptor = state
+    marker = sessions.prepare_session(root, uuid.uuid4().hex, lock_fd=descriptor,
+        process_boundary={"kind": "docker", "container_id": None})
+    docker_state = {} if containers == "missing" else {"session_containers": {marker["session_id"]: containers}}
+    if permitted:
+        current = sessions.prepare_docker_session(root, uuid.uuid4().hex, lock_fd=descriptor, docker_state=docker_state)
+        assert current["previous_session"]["session_id"] == marker["session_id"]
+    else:
+        with pytest.raises(ValueError, match="termination is unproved"):
+            sessions.prepare_docker_session(root, uuid.uuid4().hex, lock_fd=descriptor, docker_state=docker_state)
+        assert sessions._marker(root / "current")["session_id"] == marker["session_id"]
+
+
+def test_unbound_session_listing_names_only_its_own_session(state):
+    root, descriptor = state
+    marker = sessions.prepare_session(root, uuid.uuid4().hex, lock_fd=descriptor,
+        process_boundary={"kind": "docker", "container_id": None})
+    with pytest.raises(ValueError, match="termination is unproved"):
+        sessions.prepare_docker_session(root, uuid.uuid4().hex, lock_fd=descriptor,
+                                        docker_state={"session_containers": {uuid.uuid4().hex: []}})
+    assert sessions._marker(root / "current")["session_id"] == marker["session_id"]

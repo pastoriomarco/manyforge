@@ -703,11 +703,18 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
     if (blend) {
       if (blend->blend_decision() == ExecutionDispatchToken::BlendDecision::kAccepted)
         return Result<void>::Ok();  // the acceptance callback owns Apply
+      // A's completion settlement (the Kernel's own acknowledgement, held
+      // while this hand-over is pending) is no control that fenced the blend.
+      const bool settling_completion =
+          incumbent->pending_control &&
+          incumbent->pending_control->accepted.control == OperationControlKind::kAcknowledgeCompleted;
       if (terminal(incumbent->state.state) && candidate.takeover_awaits_source_report &&
-          !incumbent->pending_control && !incumbent->state.stop_event_id &&
-          !motion_admission_closed_locked())
+          !candidate.takeover_source_reported &&
+          (!incumbent->pending_control || settling_completion) &&
+          !incumbent->state.stop_event_id && !motion_admission_closed_locked())
         // OD-662: A ended before its first progress report: the cut was
-        // never confirmable on A's controller state.
+        // never confirmable on A's controller state. A report already in
+        // (A ended before this advance) is a plain miss below.
         (void)blend->Fence(ErrorReason::stale_controller_state);
       else if (terminal(incumbent->state.state) || incumbent->pending_control ||
                incumbent->state.stop_event_id || motion_admission_closed_locked())

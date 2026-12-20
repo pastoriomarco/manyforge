@@ -189,9 +189,17 @@ std::vector<UrdfJointIr> retained_component_static_frames(
     if (found == links.end()) fail("an attachment link has no source symbol");
     return found->second;
   };
+  // The mounts on the component and on each mounted child that runs no
+  // process (OD-478 Q5: the camera and the tool on the D435 bracket).
+  const auto publishes_mounts_of = [&](const core::ControllableComponentId &parent) {
+    return parent == component ||
+           std::any_of(spec.mounts.begin(), spec.mounts.end(), [&](const auto &row) {
+             return row.child_runs_no_process && row.child == parent;
+           });
+  };
   for (const auto &connection : model_map.fixed_connections()) {
     const auto *attachment = std::get_if<CompositionComponentAttachment>(&connection.source);
-    if (attachment == nullptr || attachment->parent_component_id != component) continue;
+    if (attachment == nullptr || !publishes_mounts_of(attachment->parent_component_id)) continue;
     const auto &[child_model, child_root] = source_link(connection.compiled_child_link_name);
     result.push_back(UrdfJointIr{
         "~mount/" + child_root, UrdfJointType::kFixed, UrdfCoordinateKind::kNone,

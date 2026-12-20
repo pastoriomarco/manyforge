@@ -541,7 +541,7 @@ table MotionTraceCoverage {
 }
 
 /// SignalRecorder::Snapshot, manyforge_ros2_control_execution/src/
-/// signal_recorder.cpp ("manyforge.volatile_motion_trace.v2").
+/// signal_recorder.cpp ("manyforge.volatile_motion_trace.v3").
 table VolatileMotionTrace {
   schema_version:string (required);
   application_start_id:string (required);
@@ -559,6 +559,11 @@ table VolatileMotionTrace {
   controller_samples:string (required, json_text);
   // json_text: the scale event rows as one JSON array, see goals.
   scale_events:string (required, json_text);
+  // The trace is read in pages (goals, then controller samples, then scale
+  // events, each newest first; whole rows only): the cursor of the next
+  // page, null when this page ends the trace (signal_recorder.hpp
+  // MotionTraceCursor).
+  next_cursor:string (nullable, capacity: "identity");
 }
 
 /// read_volatile_motion_trace: ReadVolatileMotionTrace (execution_host_surface.cpp).

@@ -95,6 +95,10 @@ table P4NodeAttempt {
   /// outstanding when the attempt is recorded are null here and arrive in
   /// `trigger_answers`. Omitted for a node with no triggers.
   triggers:[TriggerEntry] (omittable, capacity: 8);
+  /// The node instance whose motion joined this motion's blend (B of the
+  /// blend A to B); absent when none did. The attempt batch carries it; the
+  /// flight recorder leaves it absent.
+  blend_joined_into:string (omittable, capacity: "identity");
 }
 
 /// The answer of a trigger's output write that arrived after its motion's

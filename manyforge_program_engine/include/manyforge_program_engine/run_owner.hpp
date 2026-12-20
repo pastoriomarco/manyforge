@@ -619,8 +619,12 @@ class RunOwner final : public RunObserver,
     bool blend_reported{false};
     /// Why the run owner withdrew B's preparation or arm after this request
     /// (a scene or B's resolved motion changed): the host answers a withdrawn
-    /// arm with neither a commit nor a miss, so A's exact end records it.
+    /// arm with neither a commit nor a miss, so the run owner records it (at
+    /// A's exact end, or at the arm's answer when that comes later).
     std::optional<link::P2BlendReasonCode> blend_withdrawn;
+    /// The node instance B whose motion joined this request's blend: its
+    /// attempt record's `blend_joined_into`.
+    std::optional<std::string> blend_joined_into;
     /// The element the node's own request went to (its robot): an owner
     /// recovery of its operation is addressed there (`has_element`).
     bool has_element{false};
@@ -1217,6 +1221,9 @@ class RunOwner final : public RunObserver,
     std::optional<link::P2BlendReasonCode> reason;
     std::optional<std::string> reason_node;
     bool disarming{false};
+    /// Its terminal answer has arrived: what it settles is recorded (an exact
+    /// end of A that came first waits for it, RecordUnarmedBlendEnd).
+    bool answered{false};
     bool controller_rejected{false};
     /// S5.1/S5.2 (leaf.hpp phase 5 seam): the gap's members in tree order,
     /// their attempts and their effects' request ids reserved with this arm
@@ -1394,9 +1401,15 @@ class RunOwner final : public RunObserver,
                        const std::optional<std::string> &reason_node = std::nullopt,
                        std::optional<link::ErrorReason> error_reason = std::nullopt,
                        const TypedError &join_error = {});
-  /// OD-652: B joined A at `attempt` (A): its mark's last result only (a
-  /// join is no History record).
-  void RecordBlendJoin(const NodeAttempt &attempt);
+  /// OD-652: B (`joined`) joined A at `attempt`: A's mark's last result and
+  /// A's attempt record's `blend_joined_into` (a join is no History record
+  /// of its own).
+  void RecordBlendJoin(const NodeAttempt &attempt, const NodeAttempt &joined);
+  /// OD-652: A's exact end (`result`) records its blend miss unless the
+  /// blend is already recorded, a Stop ended A, or an arm is still
+  /// unanswered: its answer settles it (OnBlendFrame): an admitted arm is the
+  /// host's to record (F13); an arm refused before admission or disarmed
+  /// calls this again.
   void RecordUnarmedBlendEnd(const NodeRecord &record, const link::SubmitResult &result);
   /// Where the look-ahead of `record`'s robot stops short of a blendable
   /// next motion (`look_ahead_stopped`): empty without a look-ahead entry;
@@ -1500,6 +1513,9 @@ class RunOwner final : public RunObserver,
   std::vector<std::uint32_t> selected_;
   std::vector<std::uint8_t> route_due_;
   bool routes_due_{false};
+  /// The ValueStore revision the routes were last selected on: a value
+  /// written since (an operator's or the system's) makes them due.
+  std::uint64_t routed_inputs_revision_{0U};
   /// By captured node order (-1 none, 0 false, 1 true): a confirm-at-blend
   /// I/O check's result read at B's preparation (OD-651), and the result
   /// the selected route took for it (what the arm expects).

@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <limits>
 #include <stdexcept>
@@ -778,6 +779,30 @@ TEST(VolatileMotionTraceCommandTest, OrdinaryReadHasBoundedAllowanceAndNoControl
   EXPECT_FALSE(PreemptsPlanning(command.kind));
   for (const double invalid : {0.0, -1.0, 0.5, 5242881.0})
     EXPECT_THROW((void)DecodeCommandJson(request(invalid)), std::exception);
+}
+
+// A trace page's cursor is checked at decode: a well-formed one is kept as
+// given, absent is the first page, anything else is the decode's field
+// refusal (debug export paging).
+TEST(VolatileMotionTraceCommandTest, APageCursorIsCheckedAtDecode) {
+  const auto request = [](std::optional<std::string> cursor) {
+    Value::Object body{
+        {"api_version", Value("manyforge.execution_command.v6")},
+        {"command", Value("read_volatile_motion_trace")},
+        {"allowance_bytes", Value(4096.0)},
+        {"attribution", Value(Value::Object{
+            {"transport", Value("internal")}, {"assurance", Value("unverified")},
+            {"principal_id", Value(nullptr)}})}};
+    if (cursor)
+      body.emplace_back("cursor", Value(std::move(*cursor)));
+    return content_identity::canonical_json(Value(std::move(body)));
+  };
+  EXPECT_TRUE(DecodeCommandJson(request(std::nullopt)).trace_cursor.empty());
+  for (const char *cursor : {"g", "g.12", "s", "s.1500.1.880", "e", "e.2000.1.1.0"})
+    EXPECT_EQ(DecodeCommandJson(request(cursor)).trace_cursor, cursor);
+  for (const char *cursor : {"", "x", "g.", "g.1.2", "s.1", "e.1.2.3", "g.-1",
+                             "g.18446744073709551616"})
+    EXPECT_THROW((void)DecodeCommandJson(request(cursor)), std::exception) << cursor;
 }
 
 // The operator mark's reason is 1 to 256 bytes; an empty or longer one is

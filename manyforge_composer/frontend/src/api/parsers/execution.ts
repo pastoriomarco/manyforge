@@ -1156,12 +1156,13 @@ export function targetStopResponseAt(value: unknown, path: string): TargetStopRe
   const stages = boundedArrayAt(record.stages, `${path}.stages`, 16).map((item, index) => {
     const stagePath = `${path}.stages[${index}]`;
     const stage = objectAt(item, stagePath);
-    exactKeysAt(stage, ['command_kind', 'stage_id', 'stage_kind'], stagePath);
+    exactKeysAt(stage, ['command_kind', 'entry', 'stage_id', 'stage_kind'], stagePath);
     const field = (key: string) => {
       const entry = stringAt(stage[key], `${stagePath}.${key}`);
       return entry === '' ? fail(`${stagePath}.${key}`, 'nonempty text') : entry;
     };
-    return { stageId: field('stage_id'), stageKind: field('stage_kind'), commandKind: field('command_kind') };
+    return { stageId: field('stage_id'), stageKind: field('stage_kind'), commandKind: field('command_kind'),
+      entry: booleanAt(stage.entry, `${stagePath}.entry`) };
   });
   if (stages.length === 0) return fail(`${path}.stages`, 'at least one qualified stage');
   if (new Set(stages.map((stage) => stage.stageId)).size !== stages.length) {

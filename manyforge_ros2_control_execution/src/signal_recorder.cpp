@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <bit>
+#include <charconv>
 #include <cmath>
 #include <limits>
 #include <span>
@@ -798,9 +799,62 @@ SignalRecording SignalRecorder::Extract(const Group &group, core::TimePoint now,
   return recording;
 }
 
+std::optional<MotionTraceCursor> MotionTraceCursor::Parse(std::string_view text) {
+  if (text.empty() || text.size() > kMaximumTextBytes)
+    return std::nullopt;
+  MotionTraceCursor cursor;
+  std::size_t words = 0U;
+  switch (text.front()) {
+  case 'g':
+    cursor.stream = Stream::kGoals;
+    words = 1U;
+    break;
+  case 's':
+    cursor.stream = Stream::kSamples;
+    words = 3U;
+    break;
+  case 'e':
+    cursor.stream = Stream::kScaleEvents;
+    words = 4U;
+    break;
+  default:
+    return std::nullopt;
+  }
+  text.remove_prefix(1U);
+  if (text.empty())
+    return cursor;
+  Key key{};
+  for (std::size_t i = 0; i < words; ++i) {
+    if (text.size() < 2U || text.front() != '.' || text[1] < '0' || text[1] > '9')
+      return std::nullopt;
+    text.remove_prefix(1U);
+    const auto [next, error] = std::from_chars(text.data(), text.data() + text.size(), key[i]);
+    if (error != std::errc{})
+      return std::nullopt;
+    text.remove_prefix(static_cast<std::size_t>(next - text.data()));
+  }
+  if (!text.empty())
+    return std::nullopt;
+  cursor.before = key;
+  return cursor;
+}
+
+std::string MotionTraceCursor::Format() const {
+  const auto words = stream == Stream::kGoals ? 1U : stream == Stream::kSamples ? 3U : 4U;
+  std::string text(1U, stream == Stream::kGoals ? 'g' : stream == Stream::kSamples ? 's' : 'e');
+  if (before)
+    for (std::size_t i = 0; i < words; ++i) {
+      text += '.';
+      text += std::to_string((*before)[i]);
+    }
+  return text;
+}
+
 core::Result<V>
 SignalRecorder::Snapshot(core::ApplicationStartId application_start_id,
-                              std::size_t allowance) const {
+                         std::size_t allowance, const MotionTraceCursor &cursor) const {
+  using Stream = MotionTraceCursor::Stream;
+  using Key = MotionTraceCursor::Key;
   const auto error = [](const core::ErrorReason reason) {
     return core::Result<V>::Err(
         core::MakeError("volatile_motion_trace_unavailable", reason));
@@ -822,14 +876,15 @@ SignalRecorder::Snapshot(core::ApplicationStartId application_start_id,
       omitted = omitted_;
     }
     // The signal rings are read without a lock: each row validated, an
-    // overwritten one skipped.
+    // overwritten one skipped. Every row carries its paging key (see
+    // MotionTraceCursor), which is also its order.
     struct SampleView {
-      core::TimePoint stamp;
-      std::size_t section;
+      Key key; // {receipt stamp, section id, ring index}
+      std::size_t section; // its place in `live`
       std::vector<std::uint64_t> row;
     };
     struct ScaleView {
-      core::TimePoint stamp;
+      Key key; // {receipt stamp, source, section id, ring index}
       std::uint64_t section; // its id
       std::uint64_t epoch;
       double factor;
@@ -852,12 +907,12 @@ SignalRecorder::Snapshot(core::ApplicationStartId application_start_id,
       for (auto index = section.ring.Oldest(); index < written; ++index) {
         if (!section.ring.Read(index, row))
           continue;
-        samples.push_back({static_cast<core::TimePoint>(row[0]), i, row});
+        samples.push_back({Key{row[0], section.id, index, 0U}, i, row});
         // The factor the controller reports applied: an event when it changes.
         if ((row[5] >> 14U) & 1U) {
           const auto factor = Real(row[4]);
           if (!last_applied || last_applied->first != row[2] || last_applied->second != factor)
-            scales.push_back({static_cast<core::TimePoint>(row[0]), section.id, row[2], factor, false});
+            scales.push_back({Key{row[0], 0U, section.id, index}, section.id, row[2], factor, false});
           last_applied = std::pair{row[2], factor};
         }
       }
@@ -868,21 +923,37 @@ SignalRecorder::Snapshot(core::ApplicationStartId application_start_id,
       evicted_scales = written > scales_.rows() ? written - scales_.rows() : 0U;
       for (auto index = scales_.Oldest(); index < written; ++index)
         if (scales_.Read(index, row))
-          scales.push_back({static_cast<core::TimePoint>(row[0]),
-                            row[1], row[2], Real(row[3]), true});
+          scales.push_back({Key{row[0], 1U, row[1], index}, row[1], row[2], Real(row[3]), true});
     }
-    // Arrival order across arms is the stamp order; stable keeps ties as read.
-    std::stable_sort(samples.begin(), samples.end(),
-                     [](const auto &x, const auto &y) { return x.stamp < y.stamp; });
-    std::stable_sort(scales.begin(), scales.end(),
-                     [](const auto &x, const auto &y) { return x.stamp < y.stamp; });
+    // Arrival order across arms is the stamp order; the keys are unique.
+    std::sort(samples.begin(), samples.end(),
+              [](const auto &x, const auto &y) { return x.key < y.key; });
+    std::sort(scales.begin(), scales.end(),
+              [](const auto &x, const auto &y) { return x.key < y.key; });
+    // The rows this page may hold: those of the cursor's stream older than
+    // its key, and the later streams whole.
+    const auto in_range = [&](const Stream stream, const Key &key) {
+      if (stream != cursor.stream)
+        return stream > cursor.stream;
+      return !cursor.before || key < *cursor.before;
+    };
+    const auto goal_key = [&](std::size_t index) { return Key{evicted + index, 0U, 0U, 0U}; };
+    const auto sample_range = static_cast<std::uint64_t>(std::count_if(
+        samples.begin(), samples.end(),
+        [&](const auto &s) { return in_range(Stream::kSamples, s.key); }));
+    const auto scale_range = static_cast<std::uint64_t>(std::count_if(
+        scales.begin(), scales.end(),
+        [&](const auto &s) { return in_range(Stream::kScaleEvents, s.key); }));
     const auto start_text = core::FormatApplicationStartId(application_start_id);
     V::Array goal_values, sample_values, scale_values, omission_values;
+    // The goal sequence of each omission, in step with omission_values.
+    std::vector<std::uint64_t> omission_sequences;
     bool truncated = false;
     std::uint64_t association_missing = 0;
+    V next_cursor(nullptr);
     auto make = [&](std::size_t exported) {
       return V(V::Object{
-          {"schema_version", V("manyforge.volatile_motion_trace.v2")},
+          {"schema_version", V("manyforge.volatile_motion_trace.v3")},
           {"application_start_id",
            V(std::string(start_text.data(), start_text.size()))},
           {"volatile", V(true)},
@@ -898,34 +969,39 @@ SignalRecorder::Snapshot(core::ApplicationStartId application_start_id,
                        {"omitted_goals", V(omission_values)},
                        {"dropped_samples", count(dropped)},
                        {"omitted_samples",
-                        count(samples.size() - sample_values.size())},
+                        count(sample_range - sample_values.size())},
                        {"evicted_scale_events", count(evicted_scales)},
                        {"omitted_scale_events",
-                        count(scales.size() - scale_values.size())},
+                        count(scale_range - scale_values.size())},
                        {"capture_failures", count(failures_.load())},
                        {"association_missing", count(association_missing)},
                        {"node_scope_unavailable", count(goal_values.size())},
                        {"exported_bytes", count(exported)}})},
           {"goals", V(goal_values)},
           {"controller_samples", V(sample_values)},
-          {"scale_events", V(scale_values)}});
+          {"scale_events", V(scale_values)},
+          {"next_cursor", next_cursor}});
     };
-    // Reserve bounded complete coverage for every omitted retained goal before
-    // adding payloads, so an allowance cutoff never loses its own explanation.
-    for (auto it = goals.rbegin(); it != goals.rend(); ++it)
-      omission_values.emplace_back(V::Object{
-          {"goal", key_value(*it->token)},
-          {"reason",
-           V(it->payload ? "response_allowance" : "payload_not_retained")}});
-    truncated = !omission_values.empty();
+    // Reserve bounded complete coverage before adding rows, so a page's
+    // cutoff never loses its own explanation: every goal in range whose
+    // payload was not retained, the longest next cursor and the largest
+    // counts.
+    for (std::size_t i = goals.size(); i-- > 0U;)
+      if (!goals[i].payload && in_range(Stream::kGoals, goal_key(i))) {
+        omission_values.emplace_back(V::Object{
+            {"goal", key_value(*goals[i].token)}, {"reason", V("payload_not_retained")}});
+        omission_sequences.push_back(goal_key(i)[0]);
+      }
+    truncated = true;
+    next_cursor = V(std::string(MotionTraceCursor::kMaximumTextBytes, '0'));
     if (content_identity::canonical_json(make(allowance)).size() > allowance)
       return error(core::ErrorReason::trace_omission_coverage_does_not_fit);
     std::size_t used =
         content_identity::canonical_json(make(allowance)).size() + 64U;
-    for (auto it = goals.rbegin(); it != goals.rend(); ++it) {
-      const auto &e = *it;
-      if (!e.payload)
-        continue;
+    const auto fits = [&](std::size_t bytes) {
+      return used <= allowance && bytes <= allowance - used;
+    };
+    const auto goal_row = [&](const Entry &e) {
       V::Object row{
           {"controller_goal_id", core::ControllerGoalIdValue(e.token->key)},
           {"binding_epoch", count(e.token->epoch.value())},
@@ -955,8 +1031,7 @@ SignalRecorder::Snapshot(core::ApplicationStartId application_start_id,
                              {"result", e.facts.result ? V(core::to_string(
                                                              *e.facts.result))
                                                        : V(nullptr)}})
-               : V(nullptr)},
-          {"trajectory", goal_value(*e.payload)}};
+               : V(nullptr)}};
       row.emplace_back("operation_id",
                        e.context ? count(e.context->operation_id.value())
                                  : V(nullptr));
@@ -978,25 +1053,70 @@ SignalRecorder::Snapshot(core::ApplicationStartId application_start_id,
       row.emplace_back("operation_revision",
                        e.context ? count(e.context->operation_revision)
                                  : V(nullptr));
-      V row_value(std::move(row));
-      const auto row_bytes =
-          content_identity::canonical_json(row_value).size() + 1U;
-      if (used > allowance || row_bytes > allowance - used) {
-        truncated = true;
+      return row;
+    };
+    // The page: whole rows, newest first, goals then samples then scale
+    // events, until the first row that does not fit; the next page starts
+    // after the last row delivered.
+    std::optional<MotionTraceCursor> next;
+    std::size_t page_rows = 0U;
+    for (std::size_t i = goals.size(); i-- > 0U && !next;) {
+      const auto key = goal_key(i);
+      const auto &e = goals[i];
+      if (!in_range(Stream::kGoals, key))
         continue;
+      if (!e.payload)
+        continue; // listed in omitted_goals
+      auto row = goal_row(e);
+      row.emplace_back("trajectory", goal_value(*e.payload));
+      V row_value(std::move(row));
+      const auto row_bytes = content_identity::canonical_json(row_value).size() + 1U;
+      if (!fits(row_bytes)) {
+        if (page_rows != 0U) {
+          next = MotionTraceCursor{Stream::kGoals, goal_key(i + 1U)};
+          break;
+        }
+        // No page holds it: it goes alone, without its trajectory, marked
+        // with its size, so it is never silently lost.
+        auto cut = goal_row(e);
+        cut.emplace_back("trajectory", V(nullptr));
+        cut.emplace_back("trajectory_truncated", V(true));
+        cut.emplace_back("row_bytes", count(row_bytes - 1U));
+        row_value = V(std::move(cut));
+        V omission(V::Object{{"goal", key_value(*e.token)}, {"reason", V("response_allowance")}});
+        const auto cut_bytes = content_identity::canonical_json(row_value).size() + 1U +
+                               content_identity::canonical_json(omission).size() + 1U;
+        if (!fits(cut_bytes))
+          return error(core::ErrorReason::trace_encoded_size_exceeds_allowance);
+        used += cut_bytes;
+        omission_values.push_back(std::move(omission));
+        omission_sequences.push_back(key[0]);
+        goal_values.emplace_back(std::move(row_value));
+        ++page_rows;
+        if (!e.context)
+          ++association_missing;
+        if (i > 0U || !samples.empty() || !scales.empty())
+          next = MotionTraceCursor{Stream::kGoals, key};
+        break;
       }
       used += row_bytes;
       goal_values.emplace_back(std::move(row_value));
-      auto omitted_it = std::find_if(
-          omission_values.begin(), omission_values.end(), [&](const V &v) {
-            return *v.find_object_member("goal") == key_value(*e.token);
-          });
-      omission_values.erase(omitted_it);
+      ++page_rows;
       if (!e.context)
         ++association_missing;
-      truncated = !omission_values.empty();
     }
-    for (auto it = samples.rbegin(); it != samples.rend(); ++it) {
+    // A goal not retained beyond where this page stops is listed by a
+    // later page.
+    if (next && next->stream == Stream::kGoals)
+      for (std::size_t j = omission_sequences.size(); j-- > 0U;)
+        if (omission_sequences[j] < (*next->before)[0]) {
+          omission_values.erase(omission_values.begin() + static_cast<std::ptrdiff_t>(j));
+          omission_sequences.erase(omission_sequences.begin() + static_cast<std::ptrdiff_t>(j));
+        }
+    std::optional<Key> last; // the last row delivered of the stream below
+    for (auto it = samples.rbegin(); it != samples.rend() && !next; ++it) {
+      if (!in_range(Stream::kSamples, it->key))
+        continue;
       const auto &s = it->row;
       const auto joints = live[it->section]->joint_names.size();
       const auto vector = [&](std::size_t i) {
@@ -1025,14 +1145,23 @@ SignalRecorder::Snapshot(core::ApplicationStartId application_start_id,
                     {"applied_factor", (s[5] >> 14U) & 1U ? number(Real(s[4]))
                                                            : V(nullptr)}});
       const auto bytes = content_identity::canonical_json(row).size() + 1U;
-      if (used > allowance || bytes > allowance - used) {
-        truncated = true;
+      if (!fits(bytes)) {
+        // A sample row is a few KiB at most: one that fits no page is a
+        // configuration far outside the recorder's bounds.
+        if (page_rows == 0U)
+          return error(core::ErrorReason::trace_encoded_size_exceeds_allowance);
+        next = MotionTraceCursor{Stream::kSamples, last};
         break;
       }
       used += bytes;
       sample_values.emplace_back(std::move(row));
+      ++page_rows;
+      last = it->key;
     }
-    for (auto it = scales.rbegin(); it != scales.rend(); ++it) {
+    last.reset();
+    for (auto it = scales.rbegin(); it != scales.rend() && !next; ++it) {
+      if (!in_range(Stream::kScaleEvents, it->key))
+        continue;
       V row(V::Object{
           {"action", V([&] {
              for (const auto &section : live)
@@ -1040,24 +1169,30 @@ SignalRecorder::Snapshot(core::ApplicationStartId application_start_id,
              return std::string{};
            }())},
           {"binding_epoch", count(it->epoch)},
-          {"local_receipt_stamp_ns", ns(it->stamp)},
+          {"local_receipt_stamp_ns", ns(static_cast<core::TimePoint>(it->key[0]))},
           {"kind", V(it->published ? "published" : "applied_observed")},
           {"factor", number(it->factor)}});
       const auto bytes = content_identity::canonical_json(row).size() + 1U;
-      if (used > allowance || bytes > allowance - used) {
-        truncated = true;
+      if (!fits(bytes)) {
+        if (page_rows == 0U)
+          return error(core::ErrorReason::trace_encoded_size_exceeds_allowance);
+        next = MotionTraceCursor{Stream::kScaleEvents, last};
         break;
       }
       used += bytes;
       scale_values.emplace_back(std::move(row));
+      ++page_rows;
+      last = it->key;
     }
+    next_cursor = next ? V(next->Format()) : V(nullptr);
+    truncated = next.has_value() || !omission_values.empty();
     auto value = make(0);
     std::size_t size = 0;
     for (int pass = 0; pass < 4; ++pass) {
-      const auto next = content_identity::canonical_json(value).size();
-      if (next == size)
+      const auto next_size = content_identity::canonical_json(value).size();
+      if (next_size == size)
         break;
-      size = next;
+      size = next_size;
       value = make(size);
     }
     if (content_identity::canonical_json(value).size() != size ||

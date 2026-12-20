@@ -605,6 +605,9 @@ table CheckProgramNodeMotionAttentionCommand {
 table ReadVolatileMotionTraceCommand {
   attribution:RequestAttribution (required);
   allowance_bytes:ulong;  // 1..5 MiB
+  // The page to read: a previous page's `next_cursor` (signal_recorder.hpp
+  // MotionTraceCursor); absent: the first page.
+  cursor:string (omittable, capacity: "identity");
 }
 /// An operator mark (OD-550 (4)): starts a signal recording. `reason` is 1..256 bytes.
 table MarkSignalRecordingCommand {

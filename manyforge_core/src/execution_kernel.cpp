@@ -3919,7 +3919,7 @@ void ExecutionKernel::async_execute_worker(
       }
 
       // OD-662: a hand-over awaiting this execution's first progress report.
-      report_awaited_replacement_source(exec_id);
+      report_awaited_replacement_source(exec_id, completed);
       // The response may have arrived in A's wait. Observe it before
       // publishing A's snapshot or applying any of A's local limits.
       if (completed && motion_state.pending_blend_response)
@@ -6787,7 +6787,8 @@ bool ExecutionKernel::AwaitMotionReplacementSource(const std::uint64_t execution
   return false;
 }
 
-void ExecutionKernel::report_awaited_replacement_source(const std::uint64_t execution_id) {
+void ExecutionKernel::report_awaited_replacement_source(const std::uint64_t execution_id,
+                                                         const bool ended) {
   if (replacement_source_awaited_execution_id_.load(std::memory_order_seq_cst) != execution_id)
     return;
   if (replacement_source_awaits_report(execution_id)) return;
@@ -6795,7 +6796,8 @@ void ExecutionKernel::report_awaited_replacement_source(const std::uint64_t exec
   if (!replacement_source_awaited_execution_id_.compare_exchange_strong(
           expected, 0U, std::memory_order_seq_cst))
     return;
-  emit_event({KernelEventType::kReplacementSourceReported, execution_id, clock_.now(), {}, {},
+  emit_event({ended ? KernelEventType::kReplacementSourceEnded : KernelEventType::kReplacementSourceReported,
+              execution_id, clock_.now(), {}, {},
               std::nullopt, {}});
 }
 

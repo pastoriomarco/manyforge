@@ -620,7 +620,7 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
                       "caused_by", "ended_by",
                       // OD-505 (71): the attempt's deciding F4, typed
                       // (p4.fbs OperationAssessmentValue), or null.
-                      "assessment"}, {"detail", "resolved_inputs"});
+                      "assessment"}, {"detail", "resolved_inputs", "blend_joined_into"});
       if (const auto *inputs = attempt.find_object_member("resolved_inputs")) {
         Exact(*inputs, {"parameters", "blackboard", "origins"}, "attempt.resolved_inputs");
         Require(RequiredMember(*inputs, "parameters").is_object() &&
@@ -651,6 +651,9 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
       fact_duration(attempt);
       optional_fact_text(attempt, "scene_operation");
       optional_fact_text(attempt, "scene_resource_id");
+      if (attempt.find_object_member("blend_joined_into") != nullptr)
+        Require(optional_fact_text(attempt, "blend_joined_into"), code,
+                "attempt.blend_joined_into", core::ProblemKind::wrong_type);
       const auto &caused_by = RequiredMember(attempt, "caused_by");
       Require(caused_by.is_null() == (outcome != "stopped_by_earlier_failure"), code,
               "attempt.caused_by", core::ProblemKind::mismatch);
@@ -1319,14 +1322,15 @@ Reads<N> TypedReads(const T &table, const int table_index, const std::array<std:
 }
 
 /// NodeAttemptActivityRecord's reads: the record's members, then the
-/// attempt's in their row order, the last two only when present.
+/// attempt's in their row order, the last three only when present.
 enum AttemptRead : std::size_t { kAttemptOutcome, kAttemptError, kAttemptNodeId, kAttemptFirst };
-constexpr Names<17> kAttemptReads = {
+constexpr Names<18> kAttemptReads = {
     "outcome", "error", "node_id",
     "program_run_id", "node_instance_id", "node_attempt_id", "started_at_utc_ns",
     "finished_at_ns", "finished_at_utc_ns", "duration_ms", "scene_operation",
-    "scene_resource_id", "caused_by", "ended_by", "assessment", "detail", "resolved_inputs"};
-constexpr std::size_t kAttemptOptionalFirst = kAttemptReads.size() - 2U;
+    "scene_resource_id", "caused_by", "ended_by", "assessment", "detail", "resolved_inputs",
+    "blend_joined_into"};
+constexpr std::size_t kAttemptOptionalFirst = kAttemptReads.size() - 3U;
 
 /// RunEventActivityRecord's reads besides `event`.
 enum RunEventRead : std::size_t {

@@ -18,6 +18,7 @@
 #include <manyforge_roboplan/roboplan_planner_options.hpp>
 #include <memory>
 #include <optional>
+#include <regex>
 #include <roboplan/core/geometry_wrappers.hpp>
 #include <roboplan/core/scene.hpp>
 #include <roboplan_example_models/resources.hpp>
@@ -958,6 +959,10 @@ TEST(RoboPlanCandidateComputerTest, FastLinearIntoShortSlowLinearRejoinsWithoutR
   const auto root = std::filesystem::path(MANYFORGE_TEST_REPOSITORY_ROOT);
   const auto models = root / "manyforge_example_models/models/uf850";
   auto urdf = roboplan::loadTextFile(models / "uf850.urdf");
+  // Without an acceleration the model is the one before the vendor limit was
+  // recorded in the URDF: the live goals replayed below were planned on it.
+  if (!acceleration)
+    urdf = std::regex_replace(urdf, std::regex(R"( acceleration="[^"]*")"), "");
   const auto end = urdf.rfind("</robot>");
   urdf.insert(end, "<link name=\"tcp\"/><joint name=\"joint_tcp\" type=\"fixed\">"
                    "<origin rpy=\"0 0 0\" xyz=\"0 0 0.26\"/><parent link=\"link_eef\"/>"
@@ -1196,7 +1201,8 @@ TEST(RoboPlanCandidateComputerTest, Uf850LiveDropTwoGoalRejoinsWithoutReversal) 
     }
   }
   EXPECT_GT(joins, 0);
-  // The live join itself (no acceleration limit, as the live model) is made.
+  // The live join itself is made on the model the live goals were planned on
+  // (no acceleration limit).
   EXPECT_GT(live_cuts, 0);
   std::cout << "UF850 live drop_2 joins checked: " << joins << ", at the live cut: " << live_cuts
             << std::endl;

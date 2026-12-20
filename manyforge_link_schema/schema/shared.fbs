@@ -3034,6 +3034,9 @@ table StopResponseStage {
   command_kind:StopContainmentCommandKind;
   stage_id:string (required, capacity: "identity");  // require_identity_member (control_domain_control_verifier.cpp:1270-1271)
   stage_kind:StopEscalationStageKind;
+  /// The I/O-rule Stop response accepts this stage as the entry
+  /// (core::ResolveIoRuleStopEntryIndex); the first stage's is the default's.
+  entry:bool;
 }
 
 /// A motion target's Stop-response metadata

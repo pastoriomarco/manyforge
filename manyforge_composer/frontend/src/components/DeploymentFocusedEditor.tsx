@@ -60,6 +60,7 @@ import {
   globalRuleKeyNotes,
   GLOBAL_RULE_STATE_OPERAND_UNSUPPORTED,
   globalRuleProblem,
+  commonDefaultStopEntryAccepted,
   commonStopStages,
   globalRulesOf,
   newGlobalRule,
@@ -3041,6 +3042,7 @@ export function GlobalInterruptRulesSection({
 }) {
   const rows = globalRulesOf(document);
   const stopStages = useMemo(() => commonStopStages(stopChains), [stopChains]);
+  const stopDefaultAccepted = useMemo(() => commonDefaultStopEntryAccepted(stopChains), [stopChains]);
   // Operands of a new rule; each rule's own list adds the keys it reads that no Program declares.
   const choices = useMemo(
     () => globalRuleChoices(document, programKeys, undefined, systemSignalChoices, changedOutsideOutputs),
@@ -3270,7 +3272,8 @@ export function GlobalInterruptRulesSection({
                 <span>Stop entry stage</span>
                 <StopStagePicker label={`${ruleId} stop entry stage`}
                   value={typeof rule.stop_entry_stage_id === 'string' ? rule.stop_entry_stage_id : undefined}
-                  stages={stopStages} omittedLabel="First stage (default)" disabled={disabled}
+                  stages={stopStages} omittedLabel="First stage (default)"
+                  defaultAccepted={stopDefaultAccepted} disabled={disabled}
                   onChange={(next) => update(index, { stop_entry_stage_id: next })} />
               </div>}
               <div className="button-row">

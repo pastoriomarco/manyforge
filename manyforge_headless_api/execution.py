@@ -366,7 +366,9 @@ class ExecutionPort(Protocol):
         self, selector: RuntimeScaleControlSelectorRequest
     ) -> dict[str, Any]: ...
 
-    def read_volatile_motion_trace(self, allowance_bytes: int) -> dict[str, Any]: ...
+    def read_volatile_motion_trace(
+        self, allowance_bytes: int, cursor: str | None = None
+    ) -> dict[str, Any]: ...
 
     def mark_signal_recording(self, reason: str) -> dict[str, Any]: ...
 
@@ -985,17 +987,21 @@ class ExecutionCommandClient:
         recording follows when its window has elapsed."""
         return self._host("mark_signal_recording", {"reason": reason})
 
-    def read_volatile_motion_trace(self, allowance_bytes: int) -> dict[str, Any]:
-        """Return the native volatile motion-trace object, unchanged.
+    def read_volatile_motion_trace(
+        self, allowance_bytes: int, cursor: str | None = None
+    ) -> dict[str, Any]:
+        """Return one page of the native volatile motion-trace object, unchanged.
 
         Diagnostic only: ``allowance_bytes`` caps the encoded trace object the
-        native host may return.
+        native host may return; ``cursor`` is a previous page's
+        ``next_cursor`` (absent: the first page). The host checks it.
         """
         if type(allowance_bytes) is not int or allowance_bytes <= 0:
             raise ValueError("trace allowance must be a positive integer")
-        response = self.require_success(
-            self._host("read_volatile_motion_trace", {"allowance_bytes": allowance_bytes})
-        )
+        body: dict[str, Any] = {"allowance_bytes": allowance_bytes}
+        if cursor is not None:
+            body["cursor"] = cursor
+        response = self.require_success(self._host("read_volatile_motion_trace", body))
         return response["trace"]
 
 

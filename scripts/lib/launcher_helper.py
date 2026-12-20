@@ -170,6 +170,10 @@ def _cmd_start_prep(args: argparse.Namespace) -> int:
             docker_state["older_session_ids"] = {sid: None}
         else:
             docker_state["older_session_ids"] = {sid: [x for x in live_raw.splitlines() if x]}
+        if "session_containers" in blocks:
+            all_raw = blocks["session_containers"].decode("utf-8", "replace")
+            docker_state["session_containers"] = {
+                sid: None if all_raw == "__FAIL__" else [x for x in all_raw.splitlines() if x]}
 
     try:
         workbench_session.prepare_docker_session(

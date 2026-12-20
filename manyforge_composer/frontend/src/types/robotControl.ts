@@ -183,6 +183,9 @@ export interface TargetStopResponseStage {
   stageId: string;
   stageKind: string;
   commandKind: string;
+  /** The I/O-rule Stop response accepts this stage as the entry (the Core's
+   * rule, published with the chain); the first stage's is the default's. */
+  entry: boolean;
 }
 
 /** `target.command.stop_response`: the Applied qualified Stop chain of one

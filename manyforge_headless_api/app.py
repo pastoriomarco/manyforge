@@ -2442,7 +2442,9 @@ def create_app(
     def debug_export(query: Annotated[HistorianDebugRequest, Query()]) -> JSONResponse:
         history_start_identity(query.history_query())
         return JSONResponse(
-            content=service.debug_export(query.history_query()),
+            content=service.debug_export(
+                query.history_query(), trace_cursor=query.trace_cursor
+            ),
             headers={
                 "Content-Disposition": 'attachment; filename="manyforge-debug.json"'
             },

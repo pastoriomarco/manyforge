@@ -1330,7 +1330,9 @@ def create_headless_router(
         return Response(
             content=_call(
                 lambda: client.get_json_payload(
-                    "/api/debug/export", params=query.history_query().query_parameters()
+                    "/api/debug/export",
+                    params=query.history_query().query_parameters()
+                    + ([("trace_cursor", query.trace_cursor)] if query.trace_cursor else []),
                 )
             ),
             media_type="application/json",

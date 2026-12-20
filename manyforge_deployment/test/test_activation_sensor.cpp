@@ -358,8 +358,15 @@ Value Camera(const std::string &id, const std::string &lane) {
 Value SettingsBeside(Value camera, const std::string &topic) {
   auto settings = Settings();
   settings.front().second = Value(topic);
+  // The camera's captured model source (its bytes are not read here).
+  const auto artifact = [](const char *uri) {
+    return detail::CapturedModelSourceArtifact{
+        uri, "application/xml", c::ContentDigest("sha256:" + std::string(64U, '0')), ""};
+  };
+  const auto id = camera.find_object_member("component_id")->as_string();
   const auto intent = detail::parse_activation_deployment_intent(
-      Intent(Array{std::move(camera), Sensor(std::move(settings))}), {});
+      Intent(Array{Sensor(std::move(settings)), std::move(camera)}),
+      {{id, artifact("asset://camera.urdf"), artifact("asset://camera.srdf"), {}}});
   const auto types = detail::prepare_activation_sensor_types(intent, Resolve(intent));
   EXPECT_EQ(types.size(), 1U);
   const auto &rows =

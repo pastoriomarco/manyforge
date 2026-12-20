@@ -2079,9 +2079,25 @@ void ResourceAddressedExecutionKernel::on_engine_event(IResolvedParticipantExecu
     if (stop_wakeup.has_value()) stop_control_executor_->Publish(*stop_wakeup);
     return;
   }
-  if (event.type == KernelEventType::kReplacementSourceReported) {
-    // OD-662: an awaited hand-over source reported; the reconcile lane
-    // advances the pending hand-over (never here, inside the worker's call).
+  if (event.type == KernelEventType::kReplacementSourceReported ||
+      event.type == KernelEventType::kReplacementSourceEnded) {
+    // OD-662: an awaited hand-over source reported (or ended first); the
+    // reconcile lane advances the pending hand-over (never here, inside the
+    // worker's call). A report is kept: A ending before that advance is then
+    // no unconfirmed controller state.
+    if (event.type == KernelEventType::kReplacementSourceReported) {
+      std::lock_guard lock(state_mutex_);
+      for (auto& [id, operation] : active_operations_) {
+        static_cast<void>(id);
+        if (operation->pending_motion_takeover.empty() || operation->participants.empty()) continue;
+        const auto& source = operation->participants.front();
+        if (source.engine_subscription_id == subscription_id &&
+            source.subordinate_id == event.execution_id) {
+          operation->pending_motion_takeover.mapped()->takeover_source_reported = true;
+          break;
+        }
+      }
+    }
     NotifyExecutionEventChange();
     return;
   }

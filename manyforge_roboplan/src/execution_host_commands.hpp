@@ -334,6 +334,9 @@ struct Command final {
   std::uint64_t after_sequence{};
   std::size_t event_limit{};
   std::size_t trace_allowance_bytes{};
+  /// `read_volatile_motion_trace`: the page's cursor text, checked at
+  /// decode (MotionTraceCursor::Parse); empty: the first page.
+  std::string trace_cursor;
   /// `mark_signal_recording`: the operator's reason, 1..256 bytes.
   std::string signal_mark_reason;
   std::optional<core::ApplicationStartId> observation_after_application_start_id;

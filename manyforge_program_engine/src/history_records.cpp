@@ -270,6 +270,8 @@ std::optional<std::string> AttemptRefusal(const AttemptRecordFacts &facts) {
   for (const auto *text : {&facts.scene_operation, &facts.scene_resource_id})
     if (text->has_value() && !Identity(**text))
       return std::string("the attempt's scene identity is empty, oversized or not NFC");
+  if (facts.blend_joined_into.has_value() && !Identity(*facts.blend_joined_into))
+    return std::string("the attempt's blend_joined_into is empty, oversized or not NFC");
   if (facts.trigger_count > kMaxAttemptTriggers)
     return std::string("the attempt lists more than 8 triggers");
   for (std::size_t i = 0U; i < facts.trigger_count; ++i) {
@@ -593,6 +595,8 @@ std::span<const std::uint8_t> HistoryEncoder::Batch(const std::string_view appli
     for (std::size_t i = 0U; i < attempts.size(); ++i) {
       s.Attempt(b, encoder_, *attempts[i], entries[i]);
       entries[i].detail = attempts[i]->detail;
+      if (attempts[i]->blend_joined_into.has_value())
+        entries[i].blend_joined_into = *attempts[i]->blend_joined_into;
       if (const auto &inputs = attempts[i]->resolved_inputs) {
         auto *in = b.arena.Make<lk::P4ResolvedInputsIn>(1U);
         // Encode from the immutable attempt now. The projected parameter
@@ -953,6 +957,7 @@ void HistoryRecorder::AttemptFinished(AttemptRecordFacts facts, const bool count
   // detail. Keep the flight recorder's attempt shape.
   facts.assessment = KeptFact{};
   facts.detail.reset();
+  facts.blend_joined_into.reset();
   facts.resolved_inputs.reset();
   // The flight recorder keeps every attempt, the last 200 (memory only; its
   // record is built only when it is saved).

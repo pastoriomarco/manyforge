@@ -56,6 +56,7 @@ ALLOWLIST=(
   "scripts/dev-agent-session-start.sh" # dev-only: seeds an OpenClaw agent sandbox with specs context
   "scripts/regen-public-contracts.py" # mentions specs in its own docstring (explaining why mirrors exist)
   "scripts/ci/check-private-spec-boundary.sh" # this file (mentions manyforge_specs in its own docstring/messages)
+  "tests/test_private_spec_boundary.py" # this file's tests: they write sample specs references and document names
 )
 
 validate_relative_path() {

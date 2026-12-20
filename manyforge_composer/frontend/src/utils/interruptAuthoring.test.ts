@@ -23,6 +23,7 @@ import {
   nodeConditionChoices,
   operandId,
   unguardedNodeOutcomeKeys,
+  commonDefaultStopEntryAccepted,
   commonStopStages,
   operatorsFor,
   qualifiedStopStages,
@@ -124,7 +125,8 @@ describe('interrupt condition authoring', () => {
   });
 
   it('offers success stages from the entry stage downwards', () => {
-    const stages = [{ id: 'one', label: 'A' }, { id: 'two', label: 'B' }, { id: 'three', label: 'C' }];
+    const stages = [{ id: 'one', label: 'A', entry: true }, { id: 'two', label: 'B', entry: true },
+      { id: 'three', label: 'C', entry: true }];
     expect(successThroughStages(stages, undefined).map((stage) => stage.id)).toEqual(['one', 'two', 'three']);
     expect(successThroughStages(stages, 'two').map((stage) => stage.id)).toEqual(['two', 'three']);
     expect(successThroughStages(stages, 'unknown')).toEqual([]);
@@ -289,16 +291,17 @@ describe('qualified Stop chain pickers', () => {
       stageId,
       stageKind: ['nominal', 'controlled_fallback', 'software_hard', 'future_kind'][index],
       commandKind: 'controller_goal_cancel',
+      entry: true,
     })),
   });
   const arm = { controllableComponentId: 'arm', commandTargetId: 'tcp', stopResponse: response(['s1', 's2', 's3']) };
 
   it('labels stages by kind and stores their ids, in chain order', () => {
     expect(qualifiedStopStages(response(['s1', 's2', 's3', 's4']))).toEqual([
-      { id: 's1', label: '1. Nominal stop (controller goal cancel)' },
-      { id: 's2', label: '2. Controlled fallback (controller goal cancel)' },
-      { id: 's3', label: '3. Software hard stop (controller goal cancel)' },
-      { id: 's4', label: '4. Future kind (controller goal cancel)' },
+      { id: 's1', label: '1. Nominal stop (controller goal cancel)', entry: true },
+      { id: 's2', label: '2. Controlled fallback (controller goal cancel)', entry: true },
+      { id: 's3', label: '3. Software hard stop (controller goal cancel)', entry: true },
+      { id: 's4', label: '4. Future kind (controller goal cancel)', entry: true },
     ]);
   });
 
@@ -314,6 +317,18 @@ describe('qualified Stop chain pickers', () => {
     expect(commonStopStages([arm, other])?.map((stage) => stage.id)).toEqual(['s1', 's3']);
     expect(commonStopStages([{ ...arm, stopResponse: undefined }])).toBeNull();
     expect(commonStopStages([])).toBeNull();
+  });
+
+  it('accepts a global rule entry only where every published chain accepts it', () => {
+    // A positional gripper's chain: only the software hard stop is an entry.
+    const gripperResponse = response(['s1', 's3']);
+    gripperResponse.stages[0].entry = false;
+    const gripper = { controllableComponentId: 'gripper', commandTargetId: 'jaw', stopResponse: gripperResponse };
+    expect(commonStopStages([arm, gripper])?.map((stage) => [stage.id, stage.entry]))
+      .toEqual([['s1', false], ['s3', true]]);
+    expect(commonDefaultStopEntryAccepted([arm, gripper])).toBe(false);
+    expect(commonDefaultStopEntryAccepted([arm, { ...gripper, stopResponse: undefined }])).toBe(true);
+    expect(commonDefaultStopEntryAccepted([])).toBe(true);
   });
 });
 

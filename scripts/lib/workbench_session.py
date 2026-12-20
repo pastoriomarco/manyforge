@@ -123,6 +123,11 @@ def prepare_session(root: Path, session_id: str, *, lock_fd: int,
 def _docker_boundary_stopped(root: Path, marker: dict, *, docker_state: dict) -> None:
     """Docker authority over the recorded occurrence, never a bare PID/name."""
     boundary = marker.get("process_boundary")
+    if (isinstance(boundary, dict) and boundary.get("kind") == "docker" and boundary.get("container_id") is None
+            and (docker_state.get("session_containers") or {}).get(marker.get("session_id")) == []):
+        # Docker lists no container, running or stopped, labelled with this session: its
+        # start failed before the container existed, so no process of the session ran.
+        return
     if not isinstance(boundary, dict) or boundary.get("kind") != "docker" or not boundary.get("container_id"):
         raise ValueError("old process-set termination is unproved; preserve this session and obtain its exact stopped-process evidence")
     identity = boundary["container_id"]

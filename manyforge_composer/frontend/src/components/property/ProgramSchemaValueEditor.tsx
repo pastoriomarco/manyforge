@@ -32,7 +32,7 @@ import {
   blackboardValueDraftIssue,
   parseBlackboardValueDraft,
 } from '../BlackboardValueEditor';
-import { DraftTextInput, DraftTextarea } from '../common/DraftInputs';
+import { DraftTextInput, DraftTextarea, useDraftInputResetSignal } from '../common/DraftInputs';
 import {
   defaultMotionPoseValue,
   defaultSceneShapeValue,
@@ -371,12 +371,26 @@ function FixedTupleEditor({
         typeof current[index] === 'number' ? current[index] as number : undefined))
       : Array.from({ length }, () => 0)
   );
-  const [values, setValues] = useState(() => fromValue(value));
+  const stored = fromValue(value);
+  // Positions committed here that the stored value does not hold yet: a
+  // publication of an earlier commit must not undo a later one, so each stays
+  // until the stored value reflects it (or a Draft reset rebases the fields).
+  const { scenarioResetKey, scopedResetKey } = useDraftInputResetSignal();
+  const [pending, setPending] = useState<{
+    reset: [unknown, unknown];
+    positions: ReadonlyMap<number, number>;
+  }>(() => ({ reset: [scenarioResetKey, scopedResetKey], positions: new Map() }));
   const [seen, setSeen] = useState(value);
-  if (seen !== value && JSON.stringify(seen) !== JSON.stringify(value)) {
+  if (pending.reset[0] !== scenarioResetKey || pending.reset[1] !== scopedResetKey) {
+    setPending({ reset: [scenarioResetKey, scopedResetKey], positions: new Map() });
+  } else if (seen !== value && JSON.stringify(seen) !== JSON.stringify(value)) {
     setSeen(value);
-    setValues(fromValue(value));
+    const unreflected = [...pending.positions].filter(([index, item]) => stored[index] !== item);
+    if (unreflected.length !== pending.positions.size) {
+      setPending({ ...pending, positions: new Map(unreflected) });
+    }
   }
+  const values = stored.map((item, index) => pending.positions.get(index) ?? item);
   const complete = (candidate: Array<number | undefined>): candidate is number[] => (
     candidate.every((item) => item !== undefined)
   );
@@ -413,7 +427,12 @@ function FixedTupleEditor({
                 onCommit={(text) => {
                   const candidate = [...values];
                   candidate[index] = Number(text);
-                  setValues(candidate);
+                  setPending((current) => {
+                    const positions = new Map(current.positions);
+                    if (stored[index] === candidate[index]) positions.delete(index);
+                    else positions.set(index, candidate[index]!);
+                    return { ...current, positions };
+                  });
                   if (complete(candidate)) onCommit(candidate);
                 }}
               />

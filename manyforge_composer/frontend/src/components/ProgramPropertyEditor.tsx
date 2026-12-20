@@ -38,6 +38,7 @@ import {
   interruptKeyInitialProblem,
   INTERRUPT_NODE_IDS,
   candidateStopStages,
+  defaultStopEntryAccepted,
   nodeConditionChoices,
   successThroughStages,
 } from '../utils/interruptAuthoring';
@@ -66,6 +67,8 @@ import {
   programSourceJointInventory,
 } from '../utils/programSourceJoints';
 import { valueSourceMenuModel } from '../utils/valueSourceMenu';
+import type { ProgramDraftEditArgs } from '../hooks/useProgramWorkspace';
+import { findProgramNode } from '../state/heldNodePreview';
 import {
   buildMotionEndpointMutation,
   motionEndpointKeyOfNode,
@@ -141,7 +144,7 @@ interface ProgramPropertyEditorProps {
   busy: boolean;
   onMutate: (
     mutation: string,
-    args: Record<string, JsonValue>,
+    args: ProgramDraftEditArgs,
   ) => Promise<DraftMutationResponse | null> | DraftMutationResponse | null | void;
   onCreateReference?: ProgramSchemaValueEditorContext['onCreateReference'];
   onCreateGroup?: () => void;
@@ -616,12 +619,36 @@ export function ProgramPropertyEditor({
     );
   }
 
+  // A whole-node update is built from the Draft it is sent on, so an edit
+  // queued behind another field's save keeps that field's new value.
+  const editSelectedNode = (
+    build: (node: ProgramTreeNode) => { mutation: string; args: Record<string, JsonValue> },
+  ) => {
+    const instanceId = selected.instance_id;
+    void onMutate(build(selected).mutation, (current) => {
+      const node = findProgramNode(current.forest, instanceId);
+      return node === null ? null : build(node).args;
+    });
+  };
+  // The preview shown now, copied onto the node as it is when the edit is sent.
+  const copyManualPreview = () => {
+    if (manualPreviewController === null) return;
+    const { state, selectedStatus } = manualPreviewController;
+    const binding = appliedProgram !== null
+      && appliedProgram.graphRevision === selectedStatus?.graphRevision
+      && appliedProgram.retainedBundleId === selectedStatus?.retainedBundleId
+      ? appliedProgram.programBinding : null;
+    const instanceId = selected.instance_id;
+    void onMutate('tree_draft_update_node_params', (current) => {
+      const copy = manualPreviewToNode(state, selectedStatus, findProgramNode(current.forest, instanceId), binding);
+      return copy.ok ? copy.args : null;
+    });
+  };
   const applyTransition = (
     path: string,
     transition: ProgramParameterTransition,
   ) => {
-    const request = buildProgramParameterMutation(selected, path, transition);
-    void onMutate(request.mutation, request.args);
+    editSelectedNode((node) => buildProgramParameterMutation(node, path, transition));
   };
 
   const motionBindingOf = (parameterId: string) => isProgramMotionField(parameterId)
@@ -911,12 +938,12 @@ export function ProgramPropertyEditor({
         }}
         disabled={busy}
         invalidEdit={hasInvalidEdit}
-        onReplace={(replacement) => {
+        onReplace={(replace) => {
           // The preset's parameter and recovery policy change in one Draft edit.
-          void onMutate('tree_draft_replace_subtree', {
-            instance_id: selected.instance_id,
-            subtree: replacement as unknown as JsonValue,
-          });
+          editSelectedNode((node) => ({
+            mutation: 'tree_draft_replace_subtree',
+            args: { instance_id: node.instance_id, subtree: replace(node) as unknown as JsonValue },
+          }));
         }}
       />
       {(timing !== null || selected.timing !== undefined) && (
@@ -959,15 +986,19 @@ export function ProgramPropertyEditor({
         {selected.node_id === 'data.exchange' ? (
           <DataExchangeNodeEditor key={selected.instance_id} node={selected}
             deployment={deploymentDocument} blackboardKeys={blackboardKeys} disabled={busy}
-            onCommit={(parameters, sources) => {
-              void onMutate('tree_draft_update_node_params', {
-                instance_id: selected.instance_id,
-                expected_node_id: selected.node_id,
-                merge: false,
-                parameters,
-                value_sources: sources,
-              });
-            }} />
+            onCommit={(edit) => editSelectedNode((node) => {
+              const { parameters, sources } = edit(node);
+              return {
+                mutation: 'tree_draft_update_node_params',
+                args: {
+                  instance_id: node.instance_id,
+                  expected_node_id: node.node_id,
+                  merge: false,
+                  parameters,
+                  value_sources: sources as unknown as JsonValue,
+                },
+              };
+            })} />
         ) : entry.parameters.map((parameter) => {
           const hasMotionTcpEndpoint = parameter.id === 'tcp_endpoint'
             || (selected.node_id === 'motion.set_tcp' && parameter.id === 'tcp');
@@ -1347,6 +1378,8 @@ export function ProgramPropertyEditor({
                         : successThroughStages(qualifiedStopStages, storedText('stop_entry_stage_id'))}
                     omittedLabel={interruptField === 'stop_entry_stage_id'
                       ? 'First stage (default)' : 'Only the entry stage counts (default)'}
+                    defaultAccepted={interruptField !== 'stop_entry_stage_id'
+                      || defaultStopEntryAccepted(qualifiedStopStages)}
                     disabled={busy}
                     onChange={(next) => (next === undefined
                       ? removeLiteral(parameter) : commitLiteral(parameter, next))}
@@ -1409,8 +1442,7 @@ export function ProgramPropertyEditor({
                         className="text-button"
                         disabled={busy || rule.locked !== undefined}
                         onClick={() => {
-                          const request = buildMotionEndpointMutation(selected, null, parameter.id);
-                          void onMutate(request.mutation, request.args);
+                          editSelectedNode((node) => buildMotionEndpointMutation(node, null, parameter.id));
                         }}
                       >Remove dynamic endpoint value</button>
                     </>
@@ -1434,10 +1466,9 @@ export function ProgramPropertyEditor({
                               (candidate) => candidate.key === event.currentTarget.value,
                             );
                             if (!choice || choice.disabled) return;
-                            const request = buildMotionEndpointMutation(
-                              selected, choice.selector, parameter.id,
-                            );
-                            void onMutate(request.mutation, request.args);
+                            editSelectedNode((node) => buildMotionEndpointMutation(
+                              node, choice.selector, parameter.id,
+                            ));
                           }}
                         >
                           {currentKey === '' && <option value="">Select a TCP</option>}
@@ -1551,7 +1582,7 @@ export function ProgramPropertyEditor({
                               return;
                             }
                             setFillNotices({ nodeId: selected.instance_id, notices: manualPreviewCopy.notices });
-                            void onMutate('tree_draft_update_node_params', manualPreviewCopy.args);
+                            copyManualPreview();
                           }}
                         >
                           <svg aria-hidden="true" width="14" height="14" viewBox="0 0 16 16" fill="none">
@@ -1583,7 +1614,7 @@ export function ProgramPropertyEditor({
                               setRobotChangePending(null);
                               if (!manualPreviewCopy.ok || manualPreviewCopyReason !== null) return;
                               setFillNotices({ nodeId: selected.instance_id, notices: manualPreviewCopy.notices });
-                              void onMutate('tree_draft_update_node_params', manualPreviewCopy.args);
+                              copyManualPreview();
                             }}
                           >
                             Switch robot and copy

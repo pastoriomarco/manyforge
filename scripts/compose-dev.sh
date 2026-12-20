@@ -365,11 +365,14 @@ start_container_starter() {
   workbench_root=$(realpath -m "$runtime_root") || return 69
   mesh_store="$workbench_root/current/artifacts/raw-artifacts/sha256"
   mkdir -p "$starter_root/socket" "$starter_root/configuration" "$engine_root" || return 69
-  for root in "$starter_root/socket" "$starter_root/configuration" "$engine_root"; do
+  # The socket folder has one short path in the starter and the workbench alike:
+  # a Unix socket path is limited to 107 bytes, and the host cache path may be longer.
+  mounts+=(-v "$starter_root/socket:/run/manyforge-container-starter")
+  for root in "$starter_root/configuration" "$engine_root"; do
     mounts+=(-v "$root:$root")
   done
   [[ "$product" == true ]] || mounts+=(-v "$repo_root:/workspace:ro")
-  arguments=(--socket "$starter_root/socket/starter.sock" --engine-root "$engine_root"
+  arguments=(--socket /run/manyforge-container-starter/starter.sock --engine-root "$engine_root"
     --configuration-root "$starter_root/configuration" --container-user "$(id -u):$(id -g)"
     --mesh-store "$mesh_store")
   if [[ -n ${MANYFORGE_DEV_MODEL_ROOTS:-} ]]; then
@@ -616,7 +619,7 @@ emit_start_prep_stdin() {
   fi
   local marker_file="$root/current/session.json"
   if [[ -f "$marker_file" && ! -L "$marker_file" ]]; then
-    local prev_cid prev_sid all_ids prev_inspect older_live
+    local prev_cid prev_sid all_ids prev_inspect older_live session_all
     prev_cid=$(sed -nE 's/.*"container_id"[[:space:]]*:[[:space:]]*"([0-9a-f]{64})".*/\1/p' "$marker_file" | head -n 1 || true)
     prev_sid=$(sed -nE 's/.*"session_id"[[:space:]]*:[[:space:]]*"([0-9a-f]{32})".*/\1/p' "$marker_file" | head -n 1 || true)
     if [[ -n "$prev_cid" ]]; then
@@ -638,6 +641,13 @@ emit_start_prep_stdin() {
       else
         emit_helper_block older_session_id "$prev_sid"
         emit_helper_block older_session_live "__FAIL__"
+      fi
+      # Every container of the session, running or stopped: none proves that a
+      # start which failed before its container existed never ran a process.
+      if session_all=$(docker ps --all --quiet --no-trunc --filter "label=manyforge.workbench-session=$prev_sid" 2>/dev/null); then
+        emit_helper_block session_containers "$session_all"
+      else
+        emit_helper_block session_containers "__FAIL__"
       fi
     fi
   fi

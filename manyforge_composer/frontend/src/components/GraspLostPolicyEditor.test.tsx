@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   CatalogEntry, CatalogParameter, ProgramAuthoringDocument, ProgramTreeNode,
 } from '../types/api';
+import type { ProgramDraftEditArgs } from '../hooks/useProgramWorkspace';
 import { reactPropsHost } from '../test/reactPropsHost';
 import { ProgramPropertyEditor } from './ProgramPropertyEditor';
 import {
@@ -114,6 +115,7 @@ async function mount(node: ProgramTreeNode = attachNode) {
   />));
   return {
     onMutate,
+    authoring: { ...program, forest: [node] },
     onCreateReference,
     all,
     control: (label: string) => find((props) => props['aria-label'] === label),
@@ -123,7 +125,9 @@ async function mount(node: ProgramTreeNode = attachNode) {
 
 function mutationParameters(mounted: Awaited<ReturnType<typeof mount>>) {
   const call = mounted.onMutate.mock.calls.at(-1);
-  const args = call?.[1] as Record<string, unknown> | undefined;
+  // A node update is built from the Draft it is sent on.
+  const edit = call?.[1] as ProgramDraftEditArgs | undefined;
+  const args = typeof edit === 'function' ? edit(mounted.authoring) : edit;
   return args?.parameters as Record<string, unknown> | undefined;
 }
 

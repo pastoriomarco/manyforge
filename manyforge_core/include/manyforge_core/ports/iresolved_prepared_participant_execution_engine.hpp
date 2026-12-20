@@ -248,7 +248,8 @@ class IResolvedPreparedParticipantExecutionEngine {
   /// OD-662: true while the incumbent is otherwise capturable but has no
   /// published progress sample yet (its only capture refusal). The engine then
   /// emits `kReplacementSourceReported` once, at the publication that ends the
-  /// wait (or when the source stops awaiting it). Never blocks.
+  /// wait (or when the source stops awaiting it), or `kReplacementSourceEnded`
+  /// when the source ended first. Never blocks.
   virtual bool AwaitMotionReplacementSource(std::uint64_t /*execution_id*/) { return false; }
 
   /// Read one exact incumbent source without changing preparation or effects.

@@ -5424,9 +5424,9 @@ describe('addressed Robot Control parsers', () => {
       control_route_id: 'arm.route',
       nominal_stop_mode: null,
       stages: [
-        { stage_id: 'stage.nominal', stage_kind: 'nominal', command_kind: 'controlled_stop' },
-        { stage_id: 'stage.cancel', stage_kind: 'controlled_fallback', command_kind: 'controller_goal_cancel' },
-        { stage_id: 'stage.hard', stage_kind: 'software_hard', command_kind: 'software_hard_stop' },
+        { stage_id: 'stage.nominal', stage_kind: 'nominal', command_kind: 'controlled_stop', entry: true },
+        { stage_id: 'stage.cancel', stage_kind: 'controlled_fallback', command_kind: 'controller_goal_cancel', entry: false },
+        { stage_id: 'stage.hard', stage_kind: 'software_hard', command_kind: 'software_hard_stop', entry: true },
       ],
     };
     const withStop = (patch: unknown, error?: unknown) => {
@@ -5446,9 +5446,9 @@ describe('addressed Robot Control parsers', () => {
       controlRouteId: 'arm.route',
       nominalStopMode: null,
       stages: [
-        { stageId: 'stage.nominal', stageKind: 'nominal', commandKind: 'controlled_stop' },
-        { stageId: 'stage.cancel', stageKind: 'controlled_fallback', commandKind: 'controller_goal_cancel' },
-        { stageId: 'stage.hard', stageKind: 'software_hard', commandKind: 'software_hard_stop' },
+        { stageId: 'stage.nominal', stageKind: 'nominal', commandKind: 'controlled_stop', entry: true },
+        { stageId: 'stage.cancel', stageKind: 'controlled_fallback', commandKind: 'controller_goal_cancel', entry: false },
+        { stageId: 'stage.hard', stageKind: 'software_hard', commandKind: 'software_hard_stop', entry: true },
       ],
     });
     expect(chained.directControl!.stopResponse?.controlRouteId).toBe('arm.route');

@@ -12,7 +12,7 @@ import { applyFailureParts, applyResultText } from '../components/ApplyImpact';
 import { errorMessage } from '../state/structuralResource';
 import { cellApplyErrorText } from './useDeploymentWorkspace';
 import type { ManagerApplyIdentity } from '../state/managerApply';
-import type { AuthoringCommand } from '../state/busyOperation';
+import { authoringOperation, type AuthoringCommand } from '../state/busyOperation';
 import {
   applyRowRefusal, awaitCommandEnd, CommandEndedError, withApplyStep,
 } from '../state/commandRows';
@@ -20,6 +20,8 @@ import { applyResultOfRow } from '../api/parsers/commandRows';
 import { codedErrorText } from '../state/componentPresentation';
 import { useCommandRowWaiter } from './useCommandRowWaiter';
 import {
+  authoringUnavailableCause,
+  draftEditUnavailableReason,
   programLocalFenceFromAdmission,
   publicationSupersedesProgram,
   programActionUnavailableReason,
@@ -39,6 +41,7 @@ import type {
   SaveScenarioDocumentInput,
   JsonValue,
   LocalWorkspaceFenceRequest,
+  ProgramAuthoringDocument,
   ProgramNodeRecoveryPolicy,
   ProgramOperatorStopPolicy,
   ProgramTreeNode,
@@ -50,6 +53,39 @@ import type { ComposerHeadlessState } from '../types/headless';
 import type { AuthoringWorkspaceController } from './useAuthoringWorkspace';
 import { displayApplyId, newRequestKey, type ApplicationStartId } from '../api/applicationIdentity';
 import { programRuntimeWakeKey } from './useProgramRuntime';
+
+/**
+ * A Draft edit's arguments, or how to build them from the Draft it is sent
+ * on: an edit queued behind another one is built from that one's post-image,
+ * so a whole-node update never overwrites the earlier edit. `null`: nothing to send.
+ */
+export type ProgramDraftEditArgs =
+  | Record<string, JsonValue>
+  | ((authoring: ProgramAuthoringDocument) => Record<string, JsonValue> | null);
+
+/**
+ * Edits of values in existing nodes or settings. While only these are being
+ * saved, the Properties fields stay editable and later edits queue behind.
+ */
+const FIELD_EDIT_MUTATIONS: ReadonlySet<string> = new Set([
+  'tree_draft_update_node_params',
+  'program_draft_update_node_policies',
+  'program_draft_update_node_timing',
+  'program_draft_update_node_presentation',
+  'program_draft_update_motion_defaults',
+  'program_draft_update_settings',
+  'program_draft_upsert_parameters',
+]);
+
+const DRAFT_EDIT_OPERATION = authoringOperation('edit');
+
+interface QueuedDraftEdit {
+  mutation: string;
+  args: ProgramDraftEditArgs;
+  /** The application start and Draft it was made on; it is never sent on another. */
+  draft: string | null;
+  resolve: (response: DraftMutationResponse | null) => void;
+}
 
 /** The exact Program Draft content a caller acts on (a confirmed Apply). */
 export interface ExpectedProgramDraft {
@@ -520,12 +556,64 @@ export function useProgramWorkspace(
     return scenarioLocalFence(published, fenceSnapshot, newRequestKey());
   }, [documentUnavailableReason, fenceSnapshot, published]);
 
-  const mutate = useCallback(async (
+  // Draft edits are sent one at a time, in order. The next one waits until
+  // the previous one's post-image is the installed publication, which is
+  // what its fence is read from; until then it queues instead of being
+  // refused, so an edit made while another one saves is never lost.
+  const editQueue = useRef<QueuedDraftEdit[]>([]);
+  const [queuedEdits, setQueuedEdits] = useState<readonly string[]>([]);
+  const [sentEdit, setSentEdit] = useState<{
+    mutation: string;
+    draft: { draftId: string; draftRevision: number } | null;
+  } | null>(null);
+  const sentEditRef = useRef(sentEdit);
+  sentEditRef.current = sentEdit;
+  const latestAuthoring = useRef<ProgramAuthoringDocument | null>(null);
+  latestAuthoring.current = state.workspace?.draft.authoring ?? null;
+  const editCause = authoringUnavailableCause(published, snapshot);
+  // Only a publication catching up is transient; every other reason lasts.
+  const lastingEditReason = state.workspace === null
+    ? 'Program workspace is not loaded.'
+    : editCause === 'synchronizing' ? null : draftEditUnavailableReason(published, snapshot);
+  const editMustWait = sentEdit !== null || editCause === 'synchronizing';
+  const editMustWaitRef = useRef(editMustWait);
+  editMustWaitRef.current = editMustWait;
+  const draftIdentity = published === null || applicationStartId === null
+    ? null : `${applicationStartId}:${published.snapshot.program.draft.draftId}`;
+  const draftIdentityRef = useRef(draftIdentity);
+  draftIdentityRef.current = draftIdentity;
+
+  /** Refuse the queued edits `keep` does not keep, with a visible reason. */
+  const refuseQueuedEdits = useCallback((
+    reason: string,
+    keep: (edit: QueuedDraftEdit) => boolean = () => false,
+  ) => {
+    const refused = editQueue.current.filter((edit) => !keep(edit));
+    if (refused.length === 0) return;
+    editQueue.current = editQueue.current.filter(keep);
+    if (mounted.current) {
+      setQueuedEdits(editQueue.current.map((edit) => edit.mutation));
+      dispatch({
+        type: 'edits_refused',
+        message: `${refused.length === 1 ? 'A queued edit was' : `${refused.length} queued edits were`} not sent: ${reason}`,
+      });
+    }
+    refused.forEach((edit) => edit.resolve(null));
+  }, []);
+
+  const sendEdit = useCallback(async (
     mutation: string,
-    args: Record<string, JsonValue>,
+    edit: ProgramDraftEditArgs,
   ): Promise<DraftMutationResponse | null> => {
+    const authoringDocument = latestAuthoring.current;
+    const args = typeof edit === 'function'
+      ? (authoringDocument === null ? null : edit(authoringDocument))
+      : edit;
+    if (args === null) return null;
     const requestFence = localFence('edit');
     if (!requestFence) return null;
+    sentEditRef.current = { mutation, draft: null };
+    setSentEdit(sentEditRef.current);
     let response: DraftMutationResponse | null = null;
     const result = await run(
       'mutate',
@@ -534,8 +622,70 @@ export function useProgramWorkspace(
         return workspaceResult(response.workspace, null);
       },
     );
+    const draft = result === null ? null : result.workspace.draft;
+    sentEditRef.current = draft === null ? null : {
+      mutation, draft: { draftId: draft.draftId, draftRevision: draft.draftRevision },
+    };
+    if (mounted.current) setSentEdit(sentEditRef.current);
+    // The edits queued behind it were made on its post-image.
+    if (result === null) refuseQueuedEdits('an earlier edit was not saved.');
     return result === null ? null : response;
-  }, [localFence, run]);
+  }, [localFence, refuseQueuedEdits, run]);
+
+  const mutate = useCallback((
+    mutation: string,
+    args: ProgramDraftEditArgs,
+  ): Promise<DraftMutationResponse | null> => {
+    if (editQueue.current.length === 0 && !editMustWaitRef.current && sentEditRef.current === null) {
+      return sendEdit(mutation, args);
+    }
+    return new Promise((resolve) => {
+      editQueue.current.push({ mutation, args, draft: draftIdentityRef.current, resolve });
+      setQueuedEdits(editQueue.current.map((edit) => edit.mutation));
+    });
+  }, [sendEdit]);
+
+  // The sent edit settles once the publication holds its post-image.
+  useEffect(() => {
+    const draft = sentEdit?.draft;
+    if (draft == null || published === null) return;
+    const installed = published.snapshot.program.draft;
+    if (installed.draftId !== draft.draftId || installed.draftRevision >= draft.draftRevision) {
+      sentEditRef.current = null;
+      setSentEdit(null);
+    }
+  }, [published, sentEdit]);
+
+  // Send the next queued edit. A lasting reason refuses the queued ones at
+  // once, as it refuses a new edit, and a replaced Draft (or application
+  // start) refuses those made on the one it replaced: none waits for a
+  // publication that cannot come, and none is replayed on another Draft.
+  useEffect(() => {
+    if (editQueue.current.length === 0) return;
+    if (lastingEditReason !== null) {
+      refuseQueuedEdits(lastingEditReason);
+      return;
+    }
+    refuseQueuedEdits('the Program Draft was replaced.', (edit) => edit.draft === draftIdentity);
+    if (editQueue.current.length === 0 || editMustWait) return;
+    const next = editQueue.current.shift()!;
+    setQueuedEdits(editQueue.current.map((edit) => edit.mutation));
+    void sendEdit(next.mutation, next.args).then(next.resolve);
+  }, [draftIdentity, editMustWait, lastingEditReason, queuedEdits, refuseQueuedEdits, sendEdit]);
+
+  // Nothing is sent after unmount: no caller keeps waiting for a queued edit.
+  useEffect(() => () => {
+    editQueue.current.splice(0).forEach((edit) => edit.resolve(null));
+  }, []);
+
+  // Only field edits are saving or queued, and nothing lasting refuses
+  // edits: the Properties fields stay editable (structural edits still lock).
+  const fieldEditsSettling = lastingEditReason === null
+    && (sentEdit !== null || queuedEdits.length > 0)
+    && (sentEdit === null || FIELD_EDIT_MUTATIONS.has(sentEdit.mutation))
+    && queuedEdits.every((mutation) => FIELD_EDIT_MUTATIONS.has(mutation))
+    && state.status === 'ready'
+    && (state.pendingAction === null || state.pendingAction === 'mutate' || state.pendingAction === 'refresh');
 
   const openDraft = useCallback((path: string, confirmDiscard: boolean) => {
     const requestFence = localFence('document');
@@ -750,7 +900,12 @@ export function useProgramWorkspace(
     dispatch({ type: 'clear_feedback' });
   }, []);
 
-  const busyOperation = withApplyStep(authoring.operation, snapshot?.applyCommands);
+  // Edits saved or queued but not yet published name themselves as busy.
+  const editsPending = lastingEditReason === null && (sentEdit !== null || queuedEdits.length > 0);
+  const busyOperation = withApplyStep(
+    authoring.operation ?? (editsPending ? DRAFT_EDIT_OPERATION : null),
+    snapshot?.applyCommands,
+  );
   return useMemo(() => ({
     state,
     programDraftInputResetEpoch,
@@ -760,6 +915,8 @@ export function useProgramWorkspace(
     acceptedApply,
     mutationAvailable,
     mutationUnavailableReason,
+    /** Only field edits are saving or queued: fields stay editable meanwhile. */
+    fieldEditsSettling,
     documentUnavailableReason,
     scenarioReplacementUnavailableReason,
     admissionObserved,
@@ -807,6 +964,7 @@ export function useProgramWorkspace(
     mutate,
     mutationAvailable,
     mutationUnavailableReason,
+    fieldEditsSettling,
     newScenarioDocument,
     openDraft,
     project,

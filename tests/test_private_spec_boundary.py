@@ -14,6 +14,7 @@ _ALLOWLIST_FILES = (
     "docs/operations/STACK_SETUP.md",
     "scripts/dev-agent-session-start.sh",
     "scripts/regen-public-contracts.py",
+    "tests/test_private_spec_boundary.py",
 )
 _RUNTIME_DIRECTORIES = (
     "docs/operations",

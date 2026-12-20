@@ -494,6 +494,30 @@ TEST(HistoryRecords, AProgramWriteBatchKeepsTheUnobservedEffectInTheStoredAttemp
   EXPECT_EQ(events[1].payload.find_object_member("attempt")->find_object_member("detail"), nullptr);
 }
 
+// A joined blend: A's stored attempt names B (`blend_joined_into`); an
+// attempt without a join carries no such member.
+TEST(HistoryRecords, AJoinedBlendsAttemptNamesTheMotionItJoinedInto) {
+  auto joined = Attempt().as_object();
+  joined.emplace_back("blend_joined_into", Text("move_to_drop"));
+  const CanonicalValue batch(Object{
+      {"application_start_id", Text("3f9a0000000000a1")},
+      {"attempts", CanonicalValue(CanonicalValue::Array{CanonicalValue(std::move(joined)), Attempt()})},
+      {"lost_since_last_batch", CanonicalValue(nullptr)},
+      {"run_events", CanonicalValue(CanonicalValue::Array{})},
+      {"schema_version", Text("manyforge.program_node_attempt_batch.v5")}});
+  std::vector<std::string> failures;
+  const auto message = test::P4RecordMessage(batch);
+  const auto events = ProgramRecordEvents(
+      test::P4RecordOf(message), "3f9a0000000000a1", 1, 1795514402000000000LL,
+      [&](const std::string &code, const std::string &) { failures.push_back(code); });
+  EXPECT_TRUE(failures.empty());
+  ASSERT_EQ(events.size(), 2U);
+  const auto *into = events[0].payload.find_object_member("attempt")->find_object_member("blend_joined_into");
+  ASSERT_NE(into, nullptr);
+  EXPECT_EQ(*into, Text("move_to_drop"));
+  EXPECT_EQ(events[1].payload.find_object_member("attempt")->find_object_member("blend_joined_into"), nullptr);
+}
+
 // OD-547 (1), (3): a P4 record error that names its writer's History record
 // (a cause or a relayed error recorded by its peer) keeps that reference.
 TEST(HistoryRecords, APtFourRecordErrorKeepsItsReference) {

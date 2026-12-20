@@ -231,6 +231,18 @@ export function historyRunEnd(payload: Record<string, unknown>): RunEndPresentat
   return runEndPresentation(parseProgramRunEnd(payload.run_end, 'history.run_end'));
 }
 
+/**
+ * The motion a finished motion's blend joined into (its attempt row's
+ * `blend_joined_into`), if this is such a row; null when no blend joined.
+ */
+export function historyBlendJoinedInto(eventType: string, payload: Record<string, unknown>): string | null {
+  if (eventType !== 'program_node_attempt_finished') return null;
+  const { attempt } = payload;
+  if (typeof attempt !== 'object' || attempt === null) return null;
+  const into = (attempt as Record<string, unknown>).blend_joined_into;
+  return typeof into === 'string' && into !== '' ? into : null;
+}
+
 export function historySeverityGroup(
   severity: string | null | undefined,
 ): Exclude<HistorySeverityFilter, 'all'> {
@@ -829,6 +841,7 @@ export function ExecutionHistoryPanel({
               {typeof selectedDetail.event.payload.code === 'string'
                 && <p><strong>{codedErrorText({ code: selectedDetail.event.payload.code })}</strong></p>}
               <HistoryRunEnd payload={selectedDetail.event.payload} />
+              <HistoryBlendJoined event={selectedDetail.event} />
               <HistoryErrorCut payload={selectedDetail.event.payload} />
               <HistoryNodeCounts event={selectedDetail.event} />
               <HistoryReferences payload={selectedDetail.event.payload} onUse={applyReference} />
@@ -896,6 +909,12 @@ function HistoryErrorCut({ payload }: { payload: Record<string, unknown> }) {
   const { error } = payload;
   if (typeof error !== 'object' || error === null || (error as Record<string, unknown>).truncated !== true) return null;
   return <p className="muted">Error text <ErrorCutHint /></p>;
+}
+
+function HistoryBlendJoined({ event }: { event: HistorianEvent }) {
+  const into = historyBlendJoinedInto(event.eventType, event.payload);
+  if (into === null) return null;
+  return <p role="status">Blended into <code>{into}</code></p>;
 }
 
 function HistoryRunEnd({ payload }: { payload: Record<string, unknown> }) {

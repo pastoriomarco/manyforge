@@ -107,6 +107,32 @@ struct SignalRecording final {
   bool truncated_tail{};
 };
 
+/// A volatile motion trace page's position (the debug export's paging
+/// cursor). A trace pages its three row streams in turn: goals (newest
+/// first), then controller samples, then scale events (each newest first).
+/// `before` is the key of the last row already delivered in `stream`; a page
+/// returns the rows of that stream older than it, then the later streams
+/// whole. No `before`: `stream` from its newest row. Keys:
+///   goals: {sequence}, the goal's place in the recorder's goal order
+///          (evicted goals counted), stable across reads;
+///   controller samples: {receipt stamp, section id, ring index};
+///   scale events: {receipt stamp, source (0 observed, 1 published),
+///          section id, ring index}.
+/// Text form: "g", "s" or "e", each optionally followed by its key's words
+/// as ".<decimal>" (1, 3 and 4 words), e.g. "g.12", "s.1500.1.880".
+struct MotionTraceCursor final {
+  enum class Stream : std::uint8_t { kGoals, kSamples, kScaleEvents };
+  using Key = std::array<std::uint64_t, 4>;
+  Stream stream{Stream::kGoals};
+  std::optional<Key> before;
+  /// The longest text form (a scale event key of four 20-digit words).
+  static constexpr std::size_t kMaximumTextBytes = 85U;
+  /// Empty for text that is not a cursor.
+  [[nodiscard]] static std::optional<MotionTraceCursor> Parse(std::string_view text);
+  [[nodiscard]] std::string Format() const;
+  friend bool operator==(const MotionTraceCursor &, const MotionTraceCursor &) = default;
+};
+
 // The host's signal recorder (OD-550 (4)). Goal tokens and payloads for
 // diagnostic ownership (a token never retains a trajectory or transport) and
 // the fixed signal rings: one ring per producer section, allocated once at
@@ -248,10 +274,14 @@ public:
   std::optional<core::TimePoint> NextDue();
 
   // `application_start_id` is written once, at the trace's top level, as
-  // its 16-hex wire form.
+  // its 16-hex wire form. One page from `cursor` (see MotionTraceCursor):
+  // whole rows within `allowance_bytes`, and `next_cursor` while rows
+  // remain. A goal no page can hold is returned alone without its
+  // trajectory, marked `trajectory_truncated` with its `row_bytes`.
   core::Result<content_identity::CanonicalValue>
   Snapshot(core::ApplicationStartId application_start_id,
-           std::size_t allowance_bytes) const;
+           std::size_t allowance_bytes,
+           const MotionTraceCursor &cursor = {}) const;
 
 private:
   struct Pending {

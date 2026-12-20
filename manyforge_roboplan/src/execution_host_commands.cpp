@@ -6,6 +6,7 @@
 #include <manyforge_core/collision_rule_codec.hpp>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <manyforge_link_schema/schema_json.hpp>
+#include <manyforge_ros2_control_execution/signal_recorder.hpp>
 #include <algorithm>
 #include <cmath>
 #include <charconv>
@@ -1976,6 +1977,12 @@ Command DecodeCommand(const link::Command type, const void *body) {
       decoded.trace_allowance_bytes = Count(command.allowance_bytes(), "allowance_bytes", 1U);
       if (decoded.trace_allowance_bytes > 5U * 1024U * 1024U)
         RefuseField("read_volatile_motion_trace.allowance_bytes", core::ProblemKind::too_large);
+      if (const auto cursor = OptStrView(command.cursor(), "cursor",
+                                         ros2_control_execution::MotionTraceCursor::kMaximumTextBytes)) {
+        if (!ros2_control_execution::MotionTraceCursor::Parse(*cursor))
+          RefuseField("read_volatile_motion_trace.cursor", core::ProblemKind::invalid_value);
+        decoded.trace_cursor = std::string(*cursor);
+      }
       return decoded;
     }
     case Command::mark_signal_recording: {

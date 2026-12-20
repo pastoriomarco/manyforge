@@ -728,3 +728,51 @@ describe('a mounted scene shape', () => {
     } finally { await act(() => root.unmount()); }
   });
 });
+
+describe('a mounted fixed numeric tuple', () => {
+  it('keeps a later position across the publication of an earlier one', async () => {
+    const { host, created } = stubDom();
+    const committed: JsonValue[] = [];
+    let publish: (value: JsonValue) => void = () => undefined;
+    // The stored value changes only by publication, never by the commit itself.
+    function Host() {
+      const [value, setStored] = useState<JsonValue>([0, 0, 0]);
+      useEffect(() => { publish = setStored; }, []);
+      return <ProgramSchemaValueEditor
+        schema={{ type: 'array', minItems: 3, maxItems: 3, items: { type: 'number' } }}
+        value={value} disabled={false} path="position_m"
+        context={{ entry: setValue, node: { node_id: setValue.id, instance_id: 'set',
+          parameters: {}, children: [] }, parameterId: 'position_m', program }}
+        onCommit={(next) => { committed.push(next); }} />;
+    }
+    const { createRoot } = await import('react-dom/client');
+    const root = createRoot(host as unknown as Element);
+    const field = (index: number) => created.filter((element) => element.tagName === 'INPUT'
+      && reactProps(element)?.type === 'number').slice(-3)[index]!;
+    const type = async (index: number, text: string) => {
+      const target = { value: text };
+      await act(() => { reactProps(field(index))!.onFocus!({ target, currentTarget: target }); });
+      await act(() => { reactProps(field(index))!.onChange!({ target, currentTarget: target }); });
+      await act(() => {
+        reactProps(field(index))!.onBlur!({ target, currentTarget: target, relatedTarget: null });
+      });
+    };
+    try {
+      await act(() => root.render(<Host />));
+      await type(0, '1');
+      await type(1, '2');
+      expect(committed).toEqual([[1, 0, 0], [1, 2, 0]]);
+
+      // Only the first commit is published so far.
+      await act(() => { publish([1, 0, 0]); });
+      expect(reactProps(field(1))?.value).toBe('2');
+      await type(2, '3');
+      expect(committed.at(-1)).toEqual([1, 2, 3]);
+
+      // Once published, a position follows the stored value again.
+      await act(() => { publish([1, 2, 3]); });
+      await act(() => { publish([4, 5, 6]); });
+      expect([0, 1, 2].map((index) => reactProps(field(index))?.value)).toEqual(['4', '5', '6']);
+    } finally { await act(() => root.unmount()); }
+  });
+});

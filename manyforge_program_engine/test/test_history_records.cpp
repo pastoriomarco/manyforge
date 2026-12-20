@@ -753,6 +753,44 @@ TEST(HistoryRecords, FlightRecorderKeepsLast200) {
   EXPECT_EQ(rig.history.refused(), 0U);
 }
 
+// OD-665: only a joined blend's attempt row names B (`blend_joined_into`);
+// a row without a join, and the flight recorder's copy of a joined one,
+// carry no such member.
+TEST(HistoryRecords, OnlyAJoinedAttemptRowNamesTheMotionItJoinedInto) {
+  AttemptRecordFacts facts = Facts(Outcome::succeeded);
+  facts.ended_by = link::P4AttemptEndedBy::target;
+  const auto plain = NodeAttemptRecord(facts);
+  ASSERT_TRUE(std::holds_alternative<CanonicalValue>(plain));
+  EXPECT_EQ(std::get<CanonicalValue>(plain).find_object_member("blend_joined_into"), nullptr);
+  facts.blend_joined_into = "move_2";
+  const auto joined = NodeAttemptRecord(facts);
+  ASSERT_TRUE(std::holds_alternative<CanonicalValue>(joined));
+  EXPECT_EQ(At(std::get<CanonicalValue>(joined), "blend_joined_into"), CanonicalValue("move_2"));
+
+  Recorder rig;
+  rig.history.OpenRun(7U, {{"move_1", "motion.move_to_pose"}});
+  const NodeAttempt identity{7U, "move_1", 1U};
+  rig.history.AttemptStarted(identity);
+  rig.clock.now += 100'000;
+  AttemptRecordFacts finished;
+  finished.attempt = identity;
+  finished.node_id = "motion.move_to_pose";
+  finished.outcome = Outcome::succeeded;
+  finished.ended_by = link::P4AttemptEndedBy::target;
+  finished.blend_joined_into = "move_2";
+  rig.history.AttemptFinished(std::move(finished), false);
+  rig.history.SaveFlightRecorder(7U, FlightRecorderTrigger{"halt", std::nullopt, std::nullopt, 3U, std::nullopt});
+  ASSERT_EQ(rig.sink.attempts.size(), 1U);
+  EXPECT_EQ(At(rig.sink.attempts[0], "blend_joined_into"), CanonicalValue("move_2"));
+  ASSERT_FALSE(rig.sink.records.empty());
+  const CanonicalValue &saved = rig.sink.records.back();
+  EXPECT_EQ(At(saved, "schema_version"), CanonicalValue("manyforge.program_flight_recorder.v1"));
+  const auto &ring = At(saved, "attempts").as_array();
+  ASSERT_EQ(ring.size(), 1U);
+  EXPECT_EQ(ring[0].find_object_member("blend_joined_into"), nullptr);
+  EXPECT_EQ(rig.history.refused(), 0U);
+}
+
 [[nodiscard]] NodeCountsFacts Window(const std::size_t nodes) {
   NodeCountsFacts facts;
   facts.application_start_id = kStartId;

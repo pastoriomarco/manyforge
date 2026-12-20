@@ -2013,6 +2013,9 @@ def test_starter_owns_docker_socket_and_stops_after_the_workbench(tmp_path: Path
     assert f"{tmp_path / 'docker.sock'}:/var/run/docker.sock" in starter
     assert f"--model-root {model_root}" in starter
     assert f"--mesh-store {runtime}/current/artifacts/raw-artifacts/sha256" in starter
+    # The socket path inside the starter is short and fixed, whatever the host cache path.
+    assert ":/run/manyforge-container-starter " in starter
+    assert "--socket /run/manyforge-container-starter/starter.sock " in starter
     assert "docker.sock" not in workbench
     assert "MANYFORGE_CONTAINER_STARTER_SOCKET=/run/manyforge-container-starter/starter.sock" in workbench
     assert commands.index(starter) < commands.index("logs --follow starter-instance") < commands.index(workbench)

@@ -340,3 +340,19 @@ def _refs(node):
     elif isinstance(node, list):
         for value in node:
             yield from _refs(value)
+
+
+def test_attempt_facts_name_the_motion_a_blend_joined_into() -> None:
+    """A joined blend's motion row names B (`blend_joined_into`); absent: no join."""
+    schema = response_schema("manyforge.link.ManagerHistoryAttemptFacts")
+    validator = Draft202012Validator(schema)
+    facts = {
+        "program_run_id": 3, "node_instance_id": "move_to_drop_approach", "node_attempt_id": 7,
+        "started_at_utc_ns": 1, "finished_at_ns": "2", "finished_at_utc_ns": 2,
+        "duration_ms": 1.0, "scene_operation": None, "scene_resource_id": None,
+        "caused_by": None, "ended_by": "commit", "assessment": None,
+    }
+    assert "blend_joined_into" not in schema["required"]
+    assert list(validator.iter_errors(facts)) == []
+    assert list(validator.iter_errors({**facts, "blend_joined_into": "move_to_drop"})) == []
+    assert list(validator.iter_errors({**facts, "blend_joined_into": None})) != []

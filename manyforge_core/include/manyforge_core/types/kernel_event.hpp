@@ -75,9 +75,14 @@ enum class KernelEventType {
   // dispatch when that Stop came first).
   kParticipantDispatchOutcome,
   // OD-662: a hand-over source awaited by the Kernel (`AwaitMotionReplacementSource`)
-  // published its first progress report, or stopped awaiting one. Emitted once
-  // per await; the addressed owner's reconcile lane advances the hand-over.
+  // published its first progress report, or stopped awaiting one without
+  // ending. Emitted once per await; the addressed owner's reconcile lane
+  // advances the hand-over.
   kReplacementSourceReported,
+  // OD-662: the awaited source ended without a report seen: its controller
+  // state never confirmed the cut. Emitted instead of the above; wakes the
+  // same advance.
+  kReplacementSourceEnded,
 };
 
 /// Kernel event structure

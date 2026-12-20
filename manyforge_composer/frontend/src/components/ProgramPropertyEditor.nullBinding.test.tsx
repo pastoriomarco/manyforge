@@ -131,7 +131,7 @@ describe('ProgramPropertyEditor without a compiled binding', () => {
     const facts: ReferenceSelectorFacts = { components: [], rules: [], signals: [], frames: [], bodies: [], targets: [{
       target: { component_id: 'lite6_robot', command_target_id: 'arm' }, capabilities: [], source_joint_names: [], tcp_entries: [], default_tcp: null,
       stop_routes: [{ capability_id: 'execution.trajectory.execute', control_binding_id: 'c', control_binding_revision: 'r', control_route_id: 'route', available: true, reason: null,
-        stages: [{ stage_id: 'motion_controlled_stop', stage_kind: 'nominal', command_kind: 'controlled_stop', stop_action_class: 'controlled_stop' }] }],
+        stages: [{ stage_id: 'motion_controlled_stop', stage_kind: 'nominal', command_kind: 'controlled_stop', stop_action_class: 'controlled_stop', entry: true }] }],
     }] };
     const resolved = render(node, catalog, { selectorFacts: facts });
     expect(resolved).toContain('1. Nominal stop (controlled stop)');

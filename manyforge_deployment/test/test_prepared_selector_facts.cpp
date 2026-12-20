@@ -167,6 +167,12 @@ TEST(PreparedSelectorFacts, StopRouteAvailabilityFollowsIoRuleStopEntryRule) {
         target.find_object_member("target")->find_object_member("component_id")->as_string();
     for (const auto& route : target.find_object_member("stop_routes")->as_array()) {
       const bool available = route.find_object_member("available")->as_bool();
+      // Each stage says whether it is an accepted entry: a route is
+      // available exactly when one of its stages is.
+      bool any_entry = false;
+      for (const auto& stage : route.find_object_member("stages")->as_array())
+        any_entry = any_entry || stage.find_object_member("entry")->as_bool();
+      EXPECT_EQ(any_entry, available);
       const auto* reason = route.find_object_member("reason");
       ASSERT_NE(reason, nullptr);
       if (component == "lite_gripper") {

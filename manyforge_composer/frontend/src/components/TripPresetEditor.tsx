@@ -236,7 +236,8 @@ export function TripPresetEditor({
   disabled: boolean;
   /** An invalid Program field edit blocks leaving the Program, as the Deployment button does. */
   invalidEdit?: boolean;
-  onReplace: (replacement: ProgramTreeNode) => void;
+  /** Built from the node as it is when the edit is sent. */
+  onReplace: (replace: (node: ProgramTreeNode) => ProgramTreeNode) => void;
 }) {
   const presets = tripPresetsFor(node.node_id);
   const current = currentTripPreset(node);
@@ -255,7 +256,7 @@ export function TripPresetEditor({
       return;
     }
     setPendingKey(false);
-    onReplace(tripPresetNode(node, preset));
+    onReplace((current) => tripPresetNode(current, preset));
   };
 
   return (
@@ -302,7 +303,7 @@ export function TripPresetEditor({
             onCommit={(next) => {
               if (typeof next !== 'string' || !keys.has(next)) return;
               setPendingKey(false);
-              onReplace(tripPresetNode(node, 'keep_moving_set_key', next));
+              onReplace((current) => tripPresetNode(current, 'keep_moving_set_key', next));
             }}
           />
         </label>
@@ -314,7 +315,7 @@ export function TripPresetEditor({
         <TripRetryLimit
           maxRetries={recoveryPolicyOf(node).max_retries}
           disabled={disabled}
-          onCommit={(maxRetries) => onReplace(tripRetryLimitNode(node, maxRetries))}
+          onCommit={(maxRetries) => onReplace((current) => tripRetryLimitNode(current, maxRetries))}
         />
       )}
       {INTERRUPT_NODE_IDS.has(node.node_id) && (

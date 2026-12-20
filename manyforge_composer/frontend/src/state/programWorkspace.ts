@@ -66,6 +66,7 @@ export type ProgramWorkspaceStateAction =
     }
   | { type: 'request_refused'; generation: number; message: string | null }
   | { type: 'clear_feedback' }
+  | { type: 'edits_refused'; message: string }
   | {
       type: 'authoring_synced';
       workspace: ProgramWorkspaceResponse;
@@ -116,6 +117,15 @@ export function programWorkspaceReducer(
       };
     }
     return state;
+  }
+  if (action.type === 'edits_refused') {
+    // Queued Draft edits refused before any request of their own: the reason
+    // joins the current feedback and leaves any request in progress as it is.
+    if (state.status === 'loading') return state;
+    return {
+      ...state,
+      error: state.error === null ? action.message : `${state.error} ${action.message}`,
+    };
   }
   if (action.type === 'authoring_synced') {
     // Publishing the shared authoring half is not a user request, so it must

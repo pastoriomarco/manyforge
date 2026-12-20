@@ -1307,6 +1307,41 @@ TEST(MotionBlend, NoJoinedPathLeavesTheStandalonePreparationForBAndRecordsTheMis
   ASSERT_EQ(misses.size(), 1U);
   EXPECT_EQ(Member(Member(misses.front()->as_object(), "facts").as_object(), "reason"),
             Text("joined_path_unavailable"));
+  // No join: A's attempt row names no `blend_joined_into`.
+  const auto a = std::find_if(captured.attempts.begin(), captured.attempts.end(), [](const CanonicalValue &row) {
+    return row.find_object_member("node_instance_id") != nullptr && *row.find_object_member("node_instance_id") == Text("m1");
+  });
+  ASSERT_NE(a, captured.attempts.end());
+  EXPECT_EQ(a->find_object_member("blend_joined_into"), nullptr);
+}
+
+// A joined blend is recorded on A's own attempt row: `blend_joined_into`
+// names B (no record of its own, OD-652).
+TEST(MotionBlend, AJoinedBlendNamesBOnAsAttemptRow) {
+  history_test::HistoryCapture captured;
+  FakeClock clock;
+  RecordingLog log;
+  HistoryRecorder history(captured, clock, [] { return std::int64_t{1'700'000'000'000'000'000}; },
+                          log, "0123456789abcdef");
+  SequenceRig rig(2, true, 0.04, false, &history);
+  rig.PublishScene(1);
+  rig.AcceptFirst();
+  rig.FirstAssessment();
+  ASSERT_EQ(rig.Requests("prepare").size(), 1U);
+  rig.Ready(rig.Requests("prepare").front()->request_id, true);
+  ASSERT_EQ(rig.Requests("arm").size(), 1U);
+  const auto b = rig.Requests("arm").front()->request_id;
+  rig.AcceptArm(b);
+  rig.EndMotion(rig.Submit("m1"), "target_submit", "succeeded", true);
+  EXPECT_EQ(Member(LastBlend(Member(rig.owner->StatusObject(), "motion_marks").as_object(), "m1"), "joined"),
+            CanonicalValue(true));
+  const auto a = std::find_if(captured.attempts.begin(), captured.attempts.end(), [](const CanonicalValue &row) {
+    return row.find_object_member("node_instance_id") != nullptr && *row.find_object_member("node_instance_id") == Text("m1");
+  });
+  ASSERT_NE(a, captured.attempts.end());
+  ASSERT_NE(a->find_object_member("blend_joined_into"), nullptr);
+  EXPECT_EQ(*a->find_object_member("blend_joined_into"), Text("m2"));
+  EXPECT_TRUE(BlendMisses(captured).empty());
 }
 
 TEST(MotionBlend, CollisionMissKeepsTheStandalonePreparationForB) {
@@ -1585,23 +1620,130 @@ TEST(MotionBlend, RefusedArmReportsATimingMissWhenAReachesItsTarget) {
   EXPECT_NE(rig.Submit("m2"), 0U);
 }
 
-// OD-652 (SX-3598 2): B was prepared and armed; a pending admission is no
-// evidence of a preparation timeout. B's send window passed.
-TEST(MotionBlend, ExactEndBeforeArmAdmissionReportsAMissedSendWindow) {
-  SequenceRig rig(2, true, 0.04);
+/// B prepared after A (`m1`) started and its arm sent, not yet admitted.
+void SendArm(SequenceRig &rig, std::uint64_t &prepare, std::uint64_t &arm) {
   rig.PublishScene(1);
   rig.AcceptFirst();
   rig.FirstAssessment();
   ASSERT_EQ(rig.Requests("prepare").size(), 1U);
-  rig.Ready(rig.Requests("prepare").front()->request_id, true);
+  prepare = rig.Requests("prepare").front()->request_id;
+  rig.Ready(prepare, true);
   ASSERT_EQ(rig.Requests("arm").size(), 1U);
+  arm = rig.Requests("arm").front()->request_id;
+}
 
-  rig.EndMotion(rig.Submit("m1"), "target_submit");
-  const auto marks = Member(rig.owner->StatusObject(), "motion_marks").as_object();
-  const auto &last = LastBlendReason(marks, "m1");
-  EXPECT_EQ(Member(last, "code"), Text("send_window_missed"));
-  EXPECT_EQ(Member(LastBlend(marks, "m1"), "prepared"), CanonicalValue(true));
-  EXPECT_NE(rig.Submit("m2"), 0U);
+void DeliverHostMiss(SequenceRig &rig, const std::uint64_t arm) {
+  Deliver(rig.engine.loop, CompleteFactOf(
+      RequestRef{LinkId::kExecutionHost, arm}, "blend_not_possible",
+      test_fixtures::L1FixtureValue("blend_not_possible_speed_changed")));
+  rig.engine.Settle();
+}
+
+// OD-652 (SX review): an admitted arm's miss is the host's (F13) whichever
+// of A's exact end and the F13 arrives first: one blend, one record.
+TEST(MotionBlend, AnAdmittedArmsMissIsRecordedOnceInEitherOrder) {
+  for (const bool host_first : {false, true}) {
+    SCOPED_TRACE(host_first);
+    history_test::HistoryCapture captured;
+    FakeClock clock;
+    RecordingLog log;
+    HistoryRecorder history(captured, clock, [] { return std::int64_t{1'700'000'000'000'000'000}; },
+                            log, "0123456789abcdef");
+    SequenceRig rig(2, true, 0.04, false, &history);
+    std::uint64_t prepare{};
+    std::uint64_t arm{};
+    ASSERT_NO_FATAL_FAILURE(SendArm(rig, prepare, arm));
+    rig.AcceptArm(arm);
+    if (host_first) DeliverHostMiss(rig, arm);
+    rig.EndMotion(rig.Submit("m1"), "target_submit");
+    if (!host_first) {
+      // A's exact end while the arm is admitted: the host answers it.
+      EXPECT_TRUE(BlendMisses(captured).empty());
+      DeliverHostMiss(rig, arm);
+    }
+    rig.EndMotion(arm, "target_arm", "not_started");
+    const auto misses = BlendMisses(captured);
+    ASSERT_EQ(misses.size(), 1U);
+    EXPECT_EQ(Member(Member(misses.front()->as_object(), "facts").as_object(), "reason"),
+              Text("speed_changed_before_commit"));
+    const auto marks = Member(rig.owner->StatusObject(), "motion_marks").as_object();
+    EXPECT_EQ(Member(LastBlend(marks, "m1"), "misses"), Int(1));
+  }
+}
+
+// OD-652 (SX review): a Disarm sent is no proof it beat the host's miss. A's
+// exact end while the arm is being disarmed records nothing; the arm's answer
+// settles it: the host's F13 if it came first, else the run owner's reason.
+TEST(MotionBlend, ADisarmedArmsMissIsRecordedOnceItsAnswerSettlesIt) {
+  for (const bool host_missed : {false, true}) {
+    SCOPED_TRACE(host_missed);
+    history_test::HistoryCapture captured;
+    FakeClock clock;
+    RecordingLog log;
+    HistoryRecorder history(captured, clock, [] { return std::int64_t{1'700'000'000'000'000'000}; },
+                            log, "0123456789abcdef");
+    SequenceRig rig(2, true, 0.04, false, &history);
+    std::uint64_t prepare{};
+    std::uint64_t arm{};
+    ASSERT_NO_FATAL_FAILURE(SendArm(rig, prepare, arm));
+    rig.AcceptArm(arm);
+    Deliver(rig.engine.loop, CompleteFactOf(
+        RequestRef{LinkId::kExecutionHost, prepare}, "preparation_discarded",
+        {{"reason", Text("scene_changed")}}));
+    rig.engine.Settle();
+    ASSERT_EQ(rig.Requests("disarm").size(), 1U);
+    rig.EndMotion(rig.Submit("m1"), "target_submit");
+    EXPECT_TRUE(BlendMisses(captured).empty());
+    if (host_missed) DeliverHostMiss(rig, arm);
+    rig.EndMotion(arm, "target_arm", "not_started");
+    const auto misses = BlendMisses(captured);
+    ASSERT_EQ(misses.size(), 1U);
+    EXPECT_EQ(Member(Member(misses.front()->as_object(), "facts").as_object(), "reason"),
+              Text(host_missed ? "speed_changed_before_commit" : "scene_changed_before_send"));
+    const auto marks = Member(rig.owner->StatusObject(), "motion_marks").as_object();
+    EXPECT_EQ(Member(LastBlend(marks, "m1"), "misses"), Int(1));
+    EXPECT_NE(rig.Submit("m2"), 0U);
+  }
+}
+
+// OD-652 (SX-3598 2): B was prepared and armed; a pending admission is no
+// evidence of a preparation timeout. An arm not yet admitted at A's exact end
+// may still be (SX review): its answer settles it. Admitted, the miss is the
+// host's (F13); refused, B's send window passed. One record either way.
+TEST(MotionBlend, ExactEndBeforeArmAdmissionIsSettledByTheArmsAnswer) {
+  for (const bool admitted : {false, true}) {
+    SCOPED_TRACE(admitted);
+    history_test::HistoryCapture captured;
+    FakeClock clock;
+    RecordingLog log;
+    HistoryRecorder history(captured, clock, [] { return std::int64_t{1'700'000'000'000'000'000}; },
+                            log, "0123456789abcdef");
+    SequenceRig rig(2, true, 0.04, false, &history);
+    std::uint64_t prepare{};
+    std::uint64_t arm{};
+    ASSERT_NO_FATAL_FAILURE(SendArm(rig, prepare, arm));
+
+    rig.EndMotion(rig.Submit("m1"), "target_submit");
+    EXPECT_NE(rig.Submit("m2"), 0U);
+    // No miss yet (A's mark may already show B's blend status).
+    EXPECT_TRUE(BlendMisses(captured).empty());
+    if (admitted) {
+      rig.AcceptArm(arm);
+      DeliverHostMiss(rig, arm);
+      rig.EndMotion(arm, "target_arm", "not_started");
+    } else {
+      Deliver(rig.engine.loop, RefusalFrame(
+          LinkId::kExecutionHost, arm, "execution_rejected", {}, link::ErrorReason::participant_engine_busy));
+      rig.engine.Settle();
+    }
+    const auto misses = BlendMisses(captured);
+    ASSERT_EQ(misses.size(), 1U);
+    EXPECT_EQ(Member(Member(misses.front()->as_object(), "facts").as_object(), "reason"),
+              Text(admitted ? "speed_changed_before_commit" : "send_window_missed"));
+    const auto marks = Member(rig.owner->StatusObject(), "motion_marks").as_object();
+    EXPECT_EQ(Member(LastBlend(marks, "m1"), "prepared"), CanonicalValue(true));
+    EXPECT_EQ(Member(LastBlend(marks, "m1"), "misses"), Int(1));
+  }
 }
 
 TEST(MotionBlend, CommitThatBeatsDisarmDuringHaltAttachesBWithoutAnotherStart) {
@@ -2858,6 +3000,96 @@ TEST(GapRun, AValueChangedSinceTheWalkIsFoundAtTheArmAndTheWalkDoneAgain) {
   const auto again = rig.Requests("prepare");
   ASSERT_GE(again.size(), 2U);
   EXPECT_EQ(PreparedNode(*again.back()), "m3");
+}
+
+// OD-626 on a value change: a value written while A runs (an operator's
+// write) makes the routes due at the next preparation pass, before any arm.
+// A write that flips a confirm-at-blend check discards B's preparation and
+// B is prepared on the route the value now gives, and joins there.
+TEST(GapRun, AWriteThatFlipsAConfirmCheckSelectsTheRouteAgainBeforeTheArm) {
+  GapSetup gap = DecisionGap(false);
+  gap.fallback = true;
+  SequenceRig rig(2, true, 0.04, false, nullptr, nullptr, &gap);
+  rig.PublishScene(1);
+  rig.AcceptFirst();
+  rig.FirstAssessment();
+  const auto prepares = rig.Requests("prepare");
+  ASSERT_EQ(prepares.size(), 1U) << rig.Sent();
+  EXPECT_EQ(PreparedNode(*prepares.front()), "m2") << rig.Sent();  // count == 0.5
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(
+      rig.rig.store->WriteInput("count", CanonicalValue(0.7), OperatorOrigin())));
+  rig.FirstAssessment("executing", 3);  // the next pass
+  const auto discards = rig.Requests("discard_preparation");
+  ASSERT_EQ(discards.size(), 1U) << rig.Sent();
+  rig.Discarded(discards.front()->request_id);
+  rig.Ready(prepares.front()->request_id);  // the discarded preparation's own result
+  rig.FirstAssessment("executing", 4);
+  const auto again = rig.Requests("prepare");
+  ASSERT_EQ(again.size(), 2U) << rig.Sent();
+  EXPECT_EQ(PreparedNode(*again.back()), "m3") << rig.Sent();
+  rig.Ready(again.back()->request_id, true);
+  const auto arms = rig.Requests("arm");
+  ASSERT_EQ(arms.size(), 1U) << rig.Sent();
+  ASSERT_TRUE(arms.front()->node);
+  EXPECT_EQ(arms.front()->node->node_instance_id, "m3");
+}
+
+// A write that leaves the route as it is keeps B's preparation (M2: the
+// same B on the same route; nothing discarded) and B joins as prepared.
+TEST(GapRun, AWriteThatKeepsTheRouteKeepsBsPreparation) {
+  GapSetup gap = DecisionGap(false);
+  gap.fallback = true;
+  gap.keys.push_back(Key("other", "float64", KeyAccess::kReadWrite, CanonicalValue(0.0)));
+  SequenceRig rig(2, true, 0.04, false, nullptr, nullptr, &gap);
+  rig.PublishScene(1);
+  rig.AcceptFirst();
+  rig.FirstAssessment();
+  const auto prepares = rig.Requests("prepare");
+  ASSERT_EQ(prepares.size(), 1U) << rig.Sent();
+  EXPECT_EQ(PreparedNode(*prepares.front()), "m2") << rig.Sent();
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(
+      rig.rig.store->WriteInput("other", CanonicalValue(1.0), OperatorOrigin())));
+  rig.FirstAssessment("executing", 3);
+  EXPECT_TRUE(rig.Requests("discard_preparation").empty()) << rig.Sent();
+  EXPECT_EQ(rig.Requests("prepare").size(), 1U) << rig.Sent();
+  rig.Ready(prepares.front()->request_id, true);
+  const auto arms = rig.Requests("arm");
+  ASSERT_EQ(arms.size(), 1U) << rig.Sent();
+  ASSERT_TRUE(arms.front()->node);
+  EXPECT_EQ(arms.front()->node->node_instance_id, "m2");
+}
+
+// D24: a value taken ahead stays as taken. A write to the key its node
+// writes does not move the route the taken value gave: the check fed by
+// it still passes on the taken value, and B stays prepared.
+TEST(GapRun, AWriteToAKeyAValueTakenAheadWritesDoesNotSelectTheRouteAgain) {
+  GapSetup gap;
+  gap.fallback = true;
+  gap.keys.push_back(Key("seen", "bool", KeyAccess::kReadWrite, CanonicalValue(true)));
+  gap.leaves.push_back({"read", "io.get_input", {{"signal", Obj(Plc("di1"))}, {"output_key", Text("seen")}},
+                        "decide_ahead"});
+  gap.leaves.push_back({"check", "logic.check_value",
+                        {{"key", Text("seen")}, {"operator", Text("==")}, {"value", CanonicalValue(true)}},
+                        "confirm_at_blend"});
+  SequenceRig rig(2, true, 0.04, false, nullptr, nullptr, &gap);
+  const auto reads = rig.Requests("query_target");
+  ASSERT_EQ(reads.size(), 1U) << rig.Sent();
+  const SentRequest read = *reads.front();
+  Deliver(rig.engine.loop,
+          CompleteResultFrame(read.link, read.request_id, read.arm, ReadObserved(read, CanonicalValue(true))));
+  rig.engine.Settle();
+  rig.PublishScene(1);
+  rig.AcceptFirst();
+  rig.FirstAssessment();
+  const auto prepares = rig.Requests("prepare");
+  ASSERT_EQ(prepares.size(), 1U) << rig.Sent();
+  EXPECT_EQ(PreparedNode(*prepares.front()), "m2") << rig.Sent();  // the taken value: true
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(
+      rig.rig.store->WriteInput("seen", CanonicalValue(false), OperatorOrigin())));
+  rig.FirstAssessment("executing", 3);
+  EXPECT_TRUE(rig.Requests("discard_preparation").empty()) << rig.Sent();
+  EXPECT_EQ(rig.Requests("prepare").size(), 1U) << rig.Sent();
+  EXPECT_EQ(rig.Requests("query_target").size(), 1U) << rig.Sent();  // not taken again
 }
 
 // A commit that races a Halt: the tree passes the committed gap in tree

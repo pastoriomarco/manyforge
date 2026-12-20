@@ -328,10 +328,10 @@ describe('TripPresetEditor', () => {
       await act(() => mounted.control('When the signal trips')
         .onChange?.({ target: { value: 'stop_and_ask_operator' } }));
       expect(mounted.onReplace).toHaveBeenCalledTimes(1);
-      expect(mounted.onReplace).toHaveBeenLastCalledWith(tripPresetNode(moveNode, 'stop_and_ask_operator'));
+      expect(mounted.onReplace.mock.lastCall?.[0](moveNode)).toEqual(tripPresetNode(moveNode, 'stop_and_ask_operator'));
       await act(() => mounted.control('When the signal trips')
         .onChange?.({ target: { value: 'stop_and_fail' } }));
-      expect(mounted.onReplace).toHaveBeenLastCalledWith(tripPresetNode(moveNode, 'stop_and_fail'));
+      expect(mounted.onReplace.mock.lastCall?.[0](moveNode)).toEqual(tripPresetNode(moveNode, 'stop_and_fail'));
     } finally {
       await mounted.unmount();
     }
@@ -350,7 +350,7 @@ describe('TripPresetEditor', () => {
       await act(() => input.onChange?.({ target: { value: '3' } }));
       await act(() => (mounted.control('Trip retries per run').onBlur as (event: unknown) => void)({}));
       expect(mounted.onReplace).toHaveBeenCalledTimes(1);
-      expect(mounted.onReplace).toHaveBeenLastCalledWith(tripRetryLimitNode(held, 3));
+      expect(mounted.onReplace.mock.lastCall?.[0](held)).toEqual(tripRetryLimitNode(held, 3));
     } finally {
       await mounted.unmount();
     }
@@ -373,7 +373,7 @@ describe('TripPresetEditor', () => {
       await act(() => mounted.control('Choose blackboard key for trip key')
         .onChange?.({ target: { value: 'part_lost' } }));
       expect(mounted.onReplace).toHaveBeenCalledTimes(1);
-      expect(mounted.onReplace).toHaveBeenLastCalledWith(
+      expect(mounted.onReplace.mock.lastCall?.[0](attachNode)).toEqual(
         tripPresetNode(attachNode, 'keep_moving_set_key', 'part_lost'),
       );
     } finally {
@@ -447,7 +447,10 @@ describe('ProgramPropertyEditor trip preset', () => {
       await act(() => find((props) => props['aria-label'] === 'When the signal trips')
         .onChange?.({ target: { value: 'stop_and_ask_operator' } }));
       expect(onMutate).toHaveBeenCalledTimes(1);
-      expect(onMutate).toHaveBeenCalledWith('tree_draft_replace_subtree', {
+      const [mutation, build] = onMutate.mock.calls[0] as [string, (authoring: unknown) => unknown];
+      expect(mutation).toBe('tree_draft_replace_subtree');
+      // Built from the Draft it is sent on.
+      expect(build({ ...program, forest: [node] })).toEqual({
         instance_id: 'approach',
         subtree: tripPresetNode(node, 'stop_and_ask_operator'),
       });

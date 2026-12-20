@@ -336,7 +336,7 @@ from manyforge_headless_api.service import (
 
 _MEMBER_OVERHEAD = len(',"volatile_motion_trace":') + VOLATILE_MOTION_TRACE_MARGIN_BYTES
 _TRACE = {
-    "schema_version": "manyforge.volatile_motion_trace.v2",
+    "schema_version": "manyforge.volatile_motion_trace.v3",
     "volatile": True,
     "coverage": {"truncated": False, "exported_bytes": 1},
     "goals": [{"goal_key": "g.1", "points": [{"sec": -1, "nanosec": 5}]}],
@@ -347,9 +347,11 @@ class _TraceExecution:
     def __init__(self, result):
         self.result = result
         self.allowances = []
+        self.cursors = []
 
-    def read_volatile_motion_trace(self, allowance_bytes):
+    def read_volatile_motion_trace(self, allowance_bytes, cursor=None):
         self.allowances.append(allowance_bytes)
+        self.cursors.append(cursor)
         if isinstance(self.result, Exception):
             raise self.result
         return deepcopy(self.result)
@@ -479,6 +481,44 @@ def test_execution_client_reads_volatile_trace_with_attributed_allowance():
             _trace_client(bad)[0].read_volatile_motion_trace(4096)
     with pytest.raises(ValueError):
         client.read_volatile_motion_trace(0)
+
+
+def test_execution_client_sends_the_trace_page_cursor_only_when_given():
+    ok = {
+        "api_version": "manyforge.execution_command_response.v8",
+        "ok": True,
+        "command": "read_volatile_motion_trace",
+        "trace": _TRACE,
+    }
+    client, sent = _trace_client(ok)
+    client.read_volatile_motion_trace(4096, "g.12")
+    client.read_volatile_motion_trace(4096)
+    assert [command.get("cursor") for command in sent] == ["g.12", None]
+    assert "cursor" not in sent[1]
+
+
+def test_debug_export_reads_the_trace_page_at_the_route_cursor(monkeypatch):
+    execution = _TraceExecution(_TRACE)
+    service = _export_service(monkeypatch, execution)
+    service.debug_export(HistorianQueryRequest())
+    service.debug_export(HistorianQueryRequest(), trace_cursor="s.1500.1.880")
+    assert execution.cursors == [None, "s.1500.1.880"]
+
+
+@pytest.mark.parametrize("cursor", ["g", "g.0", "g.12", "s", "s.1.2.3", "e", "e.1.0.2.3",
+                                    "e." + ".".join(["18446744073709551615"] * 4)])
+def test_debug_route_accepts_trace_cursors(cursor):
+    request = HistorianDebugRequest.model_validate({"trace_cursor": cursor})
+    assert request.trace_cursor == cursor
+    # The History query never carries the trace cursor.
+    assert "trace_cursor" not in request.history_query().model_dump()
+
+
+@pytest.mark.parametrize("cursor", ["", "x", "g.", "g.1.2", "s.1", "s.1.2", "e.1.2.3",
+                                    "g.-1", "g.1a", "G.1", "g.123456789012345678901"])
+def test_debug_route_refuses_malformed_trace_cursors(cursor):
+    with pytest.raises(ValidationError):
+        HistorianDebugRequest.model_validate({"trace_cursor": cursor})
 
 
 def _stop_row(sequence, kind, journal_payload):

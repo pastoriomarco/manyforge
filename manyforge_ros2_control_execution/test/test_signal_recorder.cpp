@@ -332,16 +332,24 @@ TEST(SignalRecorderTest,
   trace.Attach(token, std::move(goal), 2, ExecutionPortDispatch::kDispatched,
                garbage);
   EXPECT_FALSE(trace.Snapshot(ApplicationStartId{1U}, 1U).ok());
-  const auto result = trace.Snapshot(ApplicationStartId{1U}, 2000U);
+  // A goal no page holds goes alone, without its trajectory, marked with
+  // its size: never silently lost.
+  const auto result = trace.Snapshot(ApplicationStartId{1U}, 4000U);
   ASSERT_TRUE(result.ok());
-  EXPECT_TRUE(Member(result.value(), "goals").as_array().empty());
+  const auto &rows = Member(result.value(), "goals").as_array();
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_TRUE(Member(rows.front(), "trajectory").is_null());
+  EXPECT_TRUE(Member(rows.front(), "trajectory_truncated").as_bool());
+  EXPECT_GT(Member(rows.front(), "row_bytes").as_number(), 4000.0);
   EXPECT_TRUE(
       Member(Member(result.value(), "coverage"), "truncated").as_bool());
-  EXPECT_EQ(Member(Member(result.value(), "coverage"), "omitted_goals")
-                .as_array()
-                .size(),
-            1U);
-  EXPECT_LE(content_identity::canonical_json(result.value()).size(), 2000U);
+  const auto &omissions =
+      Member(Member(result.value(), "coverage"), "omitted_goals").as_array();
+  ASSERT_EQ(omissions.size(), 1U);
+  EXPECT_EQ(Member(omissions.front(), "reason").as_string(), "response_allowance");
+  // Nothing else is retained: the trace ends here.
+  EXPECT_TRUE(Member(result.value(), "next_cursor").is_null());
+  EXPECT_LE(content_identity::canonical_json(result.value()).size(), 4000U);
 }
 TEST(SignalRecorderTest,
      LifetimeChargeIsBoundedUntilDetachedPinsAreReleased) {
@@ -391,7 +399,7 @@ TEST(SignalRecorderTest,
                  garbage);
     garbage.clear();
   }
-  const auto bounded = trace.Snapshot(ApplicationStartId{1U}, 2000U);
+  const auto bounded = trace.Snapshot(ApplicationStartId{1U}, 4000U);
   ASSERT_TRUE(bounded.ok());
   EXPECT_GT(
       Member(Member(bounded.value(), "coverage"), "evicted_goals").as_number(),
@@ -440,6 +448,162 @@ TEST(SignalRecorderTest,
   ASSERT_EQ(events.size(), 2U);
   EXPECT_EQ(Member(events.front(), "kind").as_string(), "published");
   EXPECT_EQ(Member(events.back(), "kind").as_string(), "applied_observed");
+}
+// Debug export paging: every page holds whole rows within its allowance, a
+// page's `next_cursor` reads the next one, and the pages together hold
+// every row of the window exactly once, newest first.
+std::vector<V> Pages(const SignalRecorder &trace, std::size_t allowance) {
+  std::vector<V> pages;
+  MotionTraceCursor cursor;
+  for (int page = 0; page < 1000; ++page) {
+    const auto result = trace.Snapshot(ApplicationStartId{1U}, allowance, cursor);
+    if (!result.ok())
+      throw std::runtime_error("page refused: " + core::ErrorJson(result.error()));
+    EXPECT_LE(content_identity::canonical_json(result.value()).size(), allowance);
+    pages.push_back(result.value());
+    const auto &next = Member(pages.back(), "next_cursor");
+    EXPECT_EQ(Member(Member(pages.back(), "coverage"), "truncated").as_bool(),
+              !next.is_null() ||
+                  !Member(Member(pages.back(), "coverage"), "omitted_goals").as_array().empty());
+    if (next.is_null())
+      return pages;
+    const auto parsed = MotionTraceCursor::Parse(next.as_string());
+    if (!parsed)
+      throw std::runtime_error("next_cursor does not parse: " + next.as_string());
+    EXPECT_EQ(parsed->Format(), next.as_string());
+    cursor = *parsed;
+  }
+  throw std::runtime_error("paging does not end");
+}
+SignalRecorder::Goal Goal(std::size_t points, double position) {
+  auto goal = Goal(position);
+  goal.trajectory.points.resize(points, goal.trajectory.points.front());
+  return goal;
+}
+TEST(SignalRecorderTest, MotionTraceCursorTextRoundTripsAndMalformedTextIsRefused) {
+  for (const char *text : {"g", "g.0", "g.12", "s", "s.1500.1.880", "e", "e.2000.1.1.0",
+                           "e.18446744073709551615.1.18446744073709551615.18446744073709551615"}) {
+    const auto cursor = MotionTraceCursor::Parse(text);
+    ASSERT_TRUE(cursor) << text;
+    EXPECT_EQ(cursor->Format(), text);
+  }
+  EXPECT_EQ(MotionTraceCursor::Parse("g"), MotionTraceCursor{});
+  for (const char *text : {"", "x", "g.", "g.1.2", "s.1", "s.1.2", "e.1.2.3", "g.-1", "g.+1",
+                           "g.1a", "G.1", "g.18446744073709551616", "s.1.2.3."})
+    EXPECT_FALSE(MotionTraceCursor::Parse(text)) << text;
+}
+TEST(SignalRecorderTest, GoalPagesTogetherHoldEveryGoalOnceNewestFirst) {
+  SignalRecorder trace;
+  SignalRecorder::Garbage garbage;
+  constexpr std::uint32_t kGoals = 10U;
+  for (std::uint32_t i = 1U; i <= kGoals; ++i) {
+    auto token = trace.Begin("/arm/fjt", ExecutionBindingEpoch(1U), Key(i), {}, i, garbage);
+    trace.Attach(token, Goal(40U, i), i, ExecutionPortDispatch::kDispatched, garbage);
+  }
+  // The whole window in one page, for the reference.
+  const auto whole = trace.Snapshot(ApplicationStartId{1U}, SignalRecorder::kMaximumTraceBytes);
+  ASSERT_TRUE(whole.ok());
+  ASSERT_EQ(Member(whole.value(), "goals").as_array().size(), kGoals);
+  EXPECT_TRUE(Member(whole.value(), "next_cursor").is_null());
+  EXPECT_FALSE(Member(Member(whole.value(), "coverage"), "truncated").as_bool());
+
+  const auto pages = Pages(trace, 12000U);
+  ASSERT_GT(pages.size(), 2U);
+  std::vector<double> ordinals;
+  for (const auto &page : pages)
+    for (const auto &row : Member(page, "goals").as_array()) {
+      EXPECT_EQ(row.find_object_member("trajectory_truncated"), nullptr);
+      ordinals.push_back(Ordinal(row));
+    }
+  std::vector<double> expected;
+  for (std::uint32_t i = kGoals; i >= 1U; --i)
+    expected.push_back(i);
+  EXPECT_EQ(ordinals, expected);
+  // A page holds only whole goals: the reference rows, unchanged.
+  std::size_t at = 0U;
+  for (const auto &page : pages)
+    for (const auto &row : Member(page, "goals").as_array())
+      EXPECT_EQ(row, Member(whole.value(), "goals").as_array()[at++]);
+}
+TEST(SignalRecorderTest, AGoalLargerThanAPageGoesAloneMarkedAndPagingGoesOn) {
+  SignalRecorder trace;
+  SignalRecorder::Garbage garbage;
+  // Oldest first: small, oversized, small.
+  for (const auto [ordinal, points] :
+       {std::pair{1U, 10U}, std::pair{2U, 2000U}, std::pair{3U, 10U}}) {
+    auto token = trace.Begin("/arm/fjt", ExecutionBindingEpoch(1U), Key(ordinal), {}, ordinal,
+                             garbage);
+    trace.Attach(token, Goal(points, ordinal), ordinal, ExecutionPortDispatch::kDispatched,
+                 garbage);
+  }
+  constexpr std::size_t kAllowance = 16000U;
+  const auto pages = Pages(trace, kAllowance);
+  ASSERT_EQ(pages.size(), 3U);
+  const auto goals = [&](std::size_t page) -> const V::Array & {
+    return Member(pages[page], "goals").as_array();
+  };
+  ASSERT_EQ(goals(0).size(), 1U);
+  EXPECT_EQ(Ordinal(goals(0).front()), 3.0);
+  ASSERT_EQ(goals(1).size(), 1U);
+  const auto &cut = goals(1).front();
+  EXPECT_EQ(Ordinal(cut), 2.0);
+  EXPECT_TRUE(Member(cut, "trajectory").is_null());
+  EXPECT_TRUE(Member(cut, "trajectory_truncated").as_bool());
+  EXPECT_GT(Member(cut, "row_bytes").as_number(), static_cast<double>(kAllowance));
+  const auto &omissions = Member(Member(pages[1], "coverage"), "omitted_goals").as_array();
+  ASSERT_EQ(omissions.size(), 1U);
+  EXPECT_EQ(Member(omissions.front(), "reason").as_string(), "response_allowance");
+  ASSERT_EQ(goals(2).size(), 1U);
+  EXPECT_EQ(Ordinal(goals(2).front()), 1.0);
+  EXPECT_FALSE(Member(goals(2).front(), "trajectory").is_null());
+  // The pages before and after the cut omit nothing.
+  for (const std::size_t page : {0U, 2U})
+    EXPECT_TRUE(Member(Member(pages[page], "coverage"), "omitted_goals").as_array().empty());
+}
+TEST(SignalRecorderTest, SampleAndScalePagesHoldEveryRowOnceAcrossArmsWithEqualStamps) {
+  SignalRecorder trace;
+  const auto left = Arm(trace, "/left/fjt", 7U);
+  const auto right = Arm(trace, "/right/fjt", 7U);
+  ExecutionControllerSampleDTO sample;
+  sample.binding_epoch = ExecutionBindingEpoch(1U);
+  sample.reference_positions_rad.assign(7U, 0.5);
+  sample.command_positions_rad.assign(7U, 0.5);
+  sample.measured_positions_rad.assign(7U, 0.49);
+  sample.measured_velocities_rad_s = std::vector<double>(7U, 0.01);
+  constexpr std::size_t kRows = 300U;
+  for (std::size_t i = 0; i < kRows; ++i) {
+    sample.local_receipt_stamp_ns = static_cast<TimePoint>(1000U + i); // both arms alike
+    sample.applied_factor = 0.5 + 0.001 * static_cast<double>(i % 7U);
+    trace.Sample(*left, sample);
+    trace.Sample(*right, sample);
+    trace.PublishedScale(*left, ExecutionBindingEpoch(1U), static_cast<TimePoint>(1000U + i), 0.5);
+  }
+  const auto whole = trace.Snapshot(ApplicationStartId{1U}, SignalRecorder::kMaximumTraceBytes);
+  ASSERT_TRUE(whole.ok());
+  const auto &all_samples = Member(whole.value(), "controller_samples").as_array();
+  const auto &all_scales = Member(whole.value(), "scale_events").as_array();
+  ASSERT_EQ(all_samples.size(), 2U * kRows);
+  ASSERT_GT(all_scales.size(), SignalRecorder::kScaleRows);
+
+  const auto pages = Pages(trace, 64U * 1024U);
+  ASSERT_GT(pages.size(), 3U);
+  V::Array samples, scales;
+  for (const auto &page : pages) {
+    for (const auto &row : Member(page, "controller_samples").as_array())
+      samples.push_back(row);
+    for (const auto &row : Member(page, "scale_events").as_array())
+      scales.push_back(row);
+  }
+  // Every row once, in the one-page order (newest first).
+  EXPECT_EQ(samples, all_samples);
+  EXPECT_EQ(scales, all_scales);
+  // Each page's count of rows left is what the later pages hold.
+  std::size_t left_samples = samples.size();
+  for (const auto &page : pages) {
+    left_samples -= Member(page, "controller_samples").as_array().size();
+    EXPECT_EQ(Member(Member(page, "coverage"), "omitted_samples").as_number(),
+              static_cast<double>(left_samples));
+  }
 }
 // The encoding of a retained `ExecutionControllerSampleDTO` before samples
 // became compact rows, kept verbatim as the export reference.
