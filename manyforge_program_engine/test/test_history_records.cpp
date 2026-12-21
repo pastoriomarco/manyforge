@@ -8,6 +8,7 @@
 #include "history_capture_support.hpp"
 #include "value_test_support.hpp"
 
+#include "manyforge_program_engine/attempt_inputs.hpp"
 #include "manyforge_program_engine/cycle_owner.hpp"
 
 #include <manyforge_link_schema/l1_generated.h>
@@ -476,10 +477,11 @@ struct Recorder {
   HistoryRecorder history{sink, clock, [this] { return kUtcAtZero + clock.now; }, log, kStartId};
   std::uint64_t next_attempt{0U};
 
-  /// One attempt of `node` that takes `took` and ends with `outcome`.
+  /// One attempt of `node` that takes `took` and ends with `outcome`;
+  /// `instant`: it completed in the step it started (OD-673), with `inputs`.
   void Attempt(const std::string &node, const std::string &kind, const Outcome outcome,
-               const bool counted, const Nanoseconds took = 100'000,
-               std::optional<TypedError> error = std::nullopt) {
+               const bool instant, const Nanoseconds took = 100'000,
+               std::optional<TypedError> error = std::nullopt, AttemptInputs *inputs = nullptr) {
     const NodeAttempt identity{7U, node, ++next_attempt};
     history.AttemptStarted(identity);
     clock.now += took;
@@ -488,7 +490,7 @@ struct Recorder {
     facts.node_id = kind;
     facts.outcome = outcome;
     facts.error = std::move(error);
-    history.AttemptFinished(std::move(facts), counted);
+    history.AttemptFinished(std::move(facts), instant, inputs);
   }
 };
 
@@ -598,17 +600,19 @@ std::set<std::string> Members(const CanonicalValue &value) {
   return names;
 }
 
-// Test 2: a tight loop of an instant kind writes no attempt row, one count
+// OD-673: a tight loop of an attempt that completes in the step it started
+// writes its first attempt row, then counts its identical repeats: one count
 // record at the end of its period, with exact first and last times.
-TEST(HistoryRecords, InstantLoopWritesCountsNotAttempts) {
+TEST(HistoryRecords, InstantLoopRecordsTheFirstAttemptAndCountsTheRepeats) {
   Recorder rig;
   const Nanoseconds opened = rig.clock.now;
   rig.history.OpenRun(7U, {{"set_1", "logic.set_value"}});
   for (int i = 0; i < 10'000; ++i)
     rig.Attempt("set_1", "logic.set_value", Outcome::succeeded, true);
-  const Nanoseconds first = opened + 100'000;
+  const Nanoseconds first = opened + 2 * 100'000;  // the first counted: the second attempt
   const Nanoseconds last = opened + 10'000 * 100'000;
-  EXPECT_TRUE(rig.sink.attempts.empty());
+  ASSERT_EQ(rig.sink.attempts.size(), 1U);
+  EXPECT_EQ(At(rig.sink.attempts[0], "node_attempt_id"), CanonicalValue(1.0));
   EXPECT_TRUE(rig.sink.records.empty());  // its period has not ended
   rig.clock.now = first + kNodeCountsPeriod;
   rig.history.FlushDueCounts();
@@ -623,26 +627,27 @@ TEST(HistoryRecords, InstantLoopWritesCountsNotAttempts) {
   const CanonicalValue &node = Nodes(record, 0U);
   EXPECT_EQ(At(node, "node_instance_id"), CanonicalValue("set_1"));
   EXPECT_EQ(At(node, "node_id"), CanonicalValue("logic.set_value"));
-  EXPECT_EQ(At(node, "succeeded"), CanonicalValue(10'000.0));
+  EXPECT_EQ(At(node, "succeeded"), CanonicalValue(9'999.0));
   EXPECT_EQ(At(node, "failed"), CanonicalValue(0.0));
   EXPECT_EQ(At(node, "first_finished_ns"), CanonicalValue(std::to_string(first)));
   EXPECT_EQ(At(node, "last_finished_ns"), CanonicalValue(std::to_string(last)));
   EXPECT_EQ(At(node, "first_finished_utc_ns"), CanonicalValue(std::to_string(kUtcAtZero + first)));
   EXPECT_EQ(At(node, "last_finished_utc_ns"), CanonicalValue(std::to_string(kUtcAtZero + last)));
-  EXPECT_EQ(At(At(record, "totals"), "succeeded"), CanonicalValue(10'000.0));
+  EXPECT_EQ(At(At(record, "totals"), "succeeded"), CanonicalValue(9'999.0));
   EXPECT_EQ(rig.history.refused(), 0U);
 }
 
-// Test 3: counts are written when their period ends, not earlier, and not
-// again while no counted node ran.
+// Counts are written when their period ends, not earlier, and not again
+// while no attempt was counted.
 TEST(HistoryRecords, CountsFlushOnTheirDeadlineOnly) {
   Recorder rig;
-  rig.history.OpenRun(7U, {{"wait_1", "timer"}});
+  rig.history.OpenRun(7U, {{"check_1", "logic.check_condition"}});
+  rig.Attempt("check_1", "logic.check_condition", Outcome::succeeded, true);  // recorded
   EXPECT_FALSE(rig.history.Deadline().has_value());
-  rig.Attempt("wait_1", "timer", Outcome::succeeded, true);
+  rig.Attempt("check_1", "logic.check_condition", Outcome::succeeded, true);  // counted
   const Nanoseconds first = rig.clock.now;
   ASSERT_EQ(rig.history.Deadline(), std::optional(first + kNodeCountsPeriod));
-  rig.Attempt("wait_1", "timer", Outcome::succeeded, true);  // the period is the first's
+  rig.Attempt("check_1", "logic.check_condition", Outcome::succeeded, true);  // the period is the first's
   EXPECT_EQ(rig.history.Deadline(), std::optional(first + kNodeCountsPeriod));
   rig.clock.now = first + kNodeCountsPeriod - 1;
   rig.history.FlushDueCounts();
@@ -655,24 +660,26 @@ TEST(HistoryRecords, CountsFlushOnTheirDeadlineOnly) {
   rig.clock.now += 60 * kSecondNs;
   rig.history.FlushDueCounts();
   EXPECT_EQ(rig.sink.records.size(), 1U);
-  rig.Attempt("wait_1", "timer", Outcome::succeeded, true);
+  rig.Attempt("check_1", "logic.check_condition", Outcome::succeeded, true);
   EXPECT_EQ(rig.history.Deadline(), std::optional(rig.clock.now + kNodeCountsPeriod));
+  EXPECT_EQ(rig.sink.attempts.size(), 1U);
 }
 
-// Test 4: the run's end writes the counts since the last write.
+// The run's end writes the counts since the last write.
 TEST(HistoryRecords, RunEndFlushesCounts) {
   Recorder rig;
   rig.history.OpenRun(7U, {{"set_1", "logic.set_value"}, {"check_1", "logic.check_value"}});
   rig.Attempt("set_1", "logic.set_value", Outcome::succeeded, true);
+  rig.Attempt("set_1", "logic.set_value", Outcome::succeeded, true);
   rig.clock.now += kNodeCountsPeriod;
   rig.history.FlushDueCounts();
-  rig.Attempt("check_1", "logic.check_value", Outcome::succeeded, true);
-  rig.Attempt("check_1", "logic.check_value", Outcome::succeeded, true);
+  for (int i = 0; i < 3; ++i)
+    rig.Attempt("check_1", "logic.check_value", Outcome::succeeded, true);
   rig.history.ForgetRun(7U);
   ASSERT_EQ(rig.sink.records.size(), 2U);
   const CanonicalValue &end = rig.sink.records[1];
   EXPECT_EQ(At(end, "reason"), CanonicalValue("run_end"));
-  ASSERT_EQ(At(end, "nodes").as_array().size(), 1U);  // only what ran since
+  ASSERT_EQ(At(end, "nodes").as_array().size(), 1U);  // only what was counted since
   EXPECT_EQ(At(Nodes(end, 0U), "node_instance_id"), CanonicalValue("check_1"));
   EXPECT_EQ(At(Nodes(end, 0U), "succeeded"), CanonicalValue(2.0));
   rig.history.ForgetRun(7U);  // forgotten: nothing more
@@ -680,39 +687,130 @@ TEST(HistoryRecords, RunEndFlushesCounts) {
   EXPECT_FALSE(rig.history.Deadline().has_value());
 }
 
-// Test 5: effects, waits and every non-success keep their attempt rows; a
-// failed check of an instant kind is counted under `failed` (Q1 B).
-TEST(HistoryRecords, EffectsWaitsAndNonSuccessKeepAttemptRows) {
+// OD-673 rule 1: an attempt that took time (a wait that waited), acted or
+// ended otherwise (a Stop's interruption) is recorded every time, also when
+// identical; nothing of it is counted.
+TEST(HistoryRecords, AttemptsThatTookTimeOrActedAreAlwaysRecorded) {
   Recorder rig;
-  rig.history.OpenRun(7U, {{"check_1", "logic.check_condition"}, {"timer_1", "timer"}});
-  rig.Attempt("move_1", "motion.move_to_pose", Outcome::succeeded, false);
-  rig.Attempt("out_1", "io.set_output", Outcome::succeeded, false);
-  rig.Attempt("wait_1", "logic.wait_for_value", Outcome::succeeded, false);
-  rig.Attempt("check_1", "logic.check_condition", Outcome::failed, true, 100'000,
-              TypedError::Make("program_node_failed", ErrorReason::condition_false));
-  rig.Attempt("timer_1", "timer", Outcome::interrupted, true, 100'000,
-              TypedError::Make("program_node_interrupted"));
-  std::vector<CanonicalValue> nodes;
-  for (const auto &attempt : rig.sink.attempts)
-    nodes.push_back(At(attempt, "node_instance_id"));
-  EXPECT_EQ(nodes, (std::vector<CanonicalValue>{CanonicalValue("move_1"), CanonicalValue("out_1"),
-                                                CanonicalValue("wait_1"), CanonicalValue("timer_1")}));
-  EXPECT_EQ(At(rig.sink.attempts[3], "outcome"), CanonicalValue("interrupted"));
+  rig.history.OpenRun(7U, {{"move_1", "motion.move_to_pose"}, {"out_1", "io.set_output"},
+                           {"wait_1", "logic.wait_for_value"}, {"timer_1", "timer"}});
+  for (int i = 0; i < 3; ++i) {
+    rig.Attempt("move_1", "motion.move_to_pose", Outcome::succeeded, false);
+    rig.Attempt("out_1", "io.set_output", Outcome::succeeded, false);
+    rig.Attempt("wait_1", "logic.wait_for_value", Outcome::succeeded, false);
+    rig.Attempt("timer_1", "timer", Outcome::interrupted, false, 100'000,
+                TypedError::Make("program_node_interrupted"));
+  }
+  EXPECT_EQ(rig.sink.attempts.size(), 12U);
   rig.history.ForgetRun(7U);
-  ASSERT_EQ(rig.sink.records.size(), 1U);
-  ASSERT_EQ(At(rig.sink.records[0], "nodes").as_array().size(), 1U);
-  EXPECT_EQ(At(Nodes(rig.sink.records[0], 0U), "node_instance_id"), CanonicalValue("check_1"));
-  EXPECT_EQ(At(Nodes(rig.sink.records[0], 0U), "succeeded"), CanonicalValue(0.0));
-  EXPECT_EQ(At(Nodes(rig.sink.records[0], 0U), "failed"), CanonicalValue(1.0));
-  EXPECT_EQ(At(At(rig.sink.records[0], "totals"), "failed"), CanonicalValue(1.0));
+  EXPECT_TRUE(rig.sink.records.empty());  // nothing counted
 }
 
-// Test 6: the flight recorder keeps the run's last 200 attempts, oldest
-// first, instant ones included; a save writes it with the counts of that
-// instant (also as their own record).
-TEST(HistoryRecords, FlightRecorderKeepsLast200) {
+/// Inputs reading `key` = `value` (OD-673: the values an attempt read).
+[[nodiscard]] AttemptInputs ReadInputs(const double value) {
+  AttemptInputs inputs;
+  link::params::LogicWaitForValueParameters parameters;
+  parameters.key = "count";
+  inputs.parameters = std::move(parameters);
+  inputs.blackboard.emplace("count", CanonicalValue(value));
+  return inputs;
+}
+
+// OD-673 rule 2: an instant attempt is recorded when what it read changed;
+// the repeats of a recorded outcome are counted.
+TEST(HistoryRecords, AnInstantAttemptIsRecordedWhenTheValueItReadChanges) {
+  Recorder rig;
+  rig.history.OpenRun(7U, {{"wait_1", "logic.wait_for_value"}});
+  const double seen[] = {1.0, 1.0, 1.0, 2.0, 2.0, 1.0};
+  for (const double value : seen) {
+    AttemptInputs inputs = ReadInputs(value);
+    rig.Attempt("wait_1", "logic.wait_for_value", Outcome::succeeded, true, 100'000, std::nullopt, &inputs);
+  }
+  std::vector<CanonicalValue> recorded;
+  for (const auto &attempt : rig.sink.attempts)
+    recorded.push_back(At(attempt, "node_attempt_id"));
+  // 1 (first), 4 (2.0), 6 (back to 1.0); 2, 3 and 5 are counted.
+  EXPECT_EQ(recorded, (std::vector<CanonicalValue>{CanonicalValue(1.0), CanonicalValue(4.0), CanonicalValue(6.0)}));
+  for (const auto &attempt : rig.sink.attempts)
+    EXPECT_NE(attempt.find_object_member("resolved_inputs"), nullptr);  // the values it read
+  rig.history.ForgetRun(7U);
+  ASSERT_EQ(rig.sink.records.size(), 1U);
+  EXPECT_EQ(At(Nodes(rig.sink.records[0], 0U), "succeeded"), CanonicalValue(3.0));
+}
+
+// OD-673 rule 2 for failures: a failure repeated identically is recorded once
+// and then counted (its error's own reference aside); a different error is
+// recorded; a success after it is recorded (its outcome changed).
+TEST(HistoryRecords, AnIdenticalInstantFailureIsRecordedOnceThenCounted) {
+  Recorder rig;
+  rig.history.OpenRun(7U, {{"check_1", "logic.check_condition"}});
+  const auto condition_false = [] { return TypedError::Make("program_node_failed", ErrorReason::condition_false); };
+  for (int i = 0; i < 4; ++i)  // each Make carries its own error reference
+    rig.Attempt("check_1", "logic.check_condition", Outcome::failed, true, 100'000, condition_false());
+  rig.Attempt("check_1", "logic.check_condition", Outcome::failed, true, 100'000,
+              TypedError::Make("program_node_failed", ErrorReason::comparison_failed));
+  rig.Attempt("check_1", "logic.check_condition", Outcome::failed, true, 100'000,
+              TypedError::Make("program_node_failed", ErrorReason::comparison_failed));
+  rig.Attempt("check_1", "logic.check_condition", Outcome::succeeded, true);
+  std::vector<CanonicalValue> recorded;
+  for (const auto &attempt : rig.sink.attempts)
+    recorded.push_back(At(attempt, "node_attempt_id"));
+  EXPECT_EQ(recorded, (std::vector<CanonicalValue>{CanonicalValue(1.0), CanonicalValue(5.0), CanonicalValue(7.0)}));
+  rig.history.ForgetRun(7U);
+  ASSERT_EQ(rig.sink.records.size(), 1U);
+  EXPECT_EQ(At(Nodes(rig.sink.records[0], 0U), "failed"), CanonicalValue(4.0));
+  EXPECT_EQ(At(Nodes(rig.sink.records[0], 0U), "succeeded"), CanonicalValue(0.0));
+}
+
+// OD-673: the comparison is with the node's previous RECORDED attempt: an
+// attempt that waited in between is recorded and becomes that attempt.
+TEST(HistoryRecords, AnAttemptThatWaitedBecomesTheOutcomeInstantRepeatsAreComparedWith) {
+  Recorder rig;
+  rig.history.OpenRun(7U, {{"wait_1", "io.wait_for_input"}});
+  rig.Attempt("wait_1", "io.wait_for_input", Outcome::succeeded, true);
+  rig.Attempt("wait_1", "io.wait_for_input", Outcome::succeeded, true);   // counted
+  rig.Attempt("wait_1", "io.wait_for_input", Outcome::failed, false, 5 * kSecondNs,
+              TypedError::Make("io_wait_timeout", ErrorReason::not_matched_in_time));  // waited: recorded
+  rig.Attempt("wait_1", "io.wait_for_input", Outcome::succeeded, true);   // changed since: recorded
+  rig.Attempt("wait_1", "io.wait_for_input", Outcome::succeeded, false);  // waited: recorded
+  EXPECT_EQ(rig.sink.attempts.size(), 4U);
+}
+
+// OD-673: an attempt row lost at admission (the writer's queue full) is no
+// recorded attempt: the next identical instant attempt is recorded, not
+// counted, and only an admitted row is compared with.
+TEST(HistoryRecords, AnInstantAttemptLostAtAdmissionIsRecordedAgainOnItsRetry) {
   Recorder rig;
   rig.history.OpenRun(7U, {{"set_1", "logic.set_value"}});
+  rig.sink.full = true;
+  rig.Attempt("set_1", "logic.set_value", Outcome::succeeded, true);  // lost
+  rig.Attempt("set_1", "logic.set_value", Outcome::succeeded, true);  // lost again
+  rig.sink.full = false;
+  rig.Attempt("set_1", "logic.set_value", Outcome::succeeded, true);  // recorded
+  rig.Attempt("set_1", "logic.set_value", Outcome::succeeded, true);  // counted
+  rig.Attempt("set_1", "logic.set_value", Outcome::failed, true, 100'000,
+              TypedError::Make("program_node_failed", ErrorReason::condition_false));
+  ASSERT_EQ(rig.sink.attempts.size(), 2U);
+  EXPECT_EQ(At(rig.sink.attempts[0], "node_attempt_id"), CanonicalValue(3.0));
+  EXPECT_EQ(At(rig.sink.attempts[1], "node_attempt_id"), CanonicalValue(5.0));
+  // A row lost after a recorded one drops the baseline too.
+  rig.sink.full = true;
+  rig.Attempt("set_1", "logic.set_value", Outcome::succeeded, true);  // changed: a row, lost
+  rig.sink.full = false;
+  rig.Attempt("set_1", "logic.set_value", Outcome::succeeded, true);  // recorded, not counted
+  ASSERT_EQ(rig.sink.attempts.size(), 3U);
+  EXPECT_EQ(At(rig.sink.attempts[2], "node_attempt_id"), CanonicalValue(7.0));
+  rig.history.ForgetRun(7U);
+  ASSERT_EQ(rig.sink.records.size(), 1U);
+  EXPECT_EQ(At(Nodes(rig.sink.records[0], 0U), "succeeded"), CanonicalValue(1.0));
+}
+
+// The flight recorder keeps the run's last 200 attempts, oldest first,
+// counted ones included; a save writes it with the counts of that instant
+// (also as their own record).
+TEST(HistoryRecords, FlightRecorderKeepsLast200) {
+  Recorder rig;
+  rig.history.OpenRun(7U, {{"set_1", "logic.set_value"}, {"move_1", "motion.move_to_pose"}});
   for (int i = 0; i < 249; ++i)
     rig.Attempt("set_1", "logic.set_value", Outcome::succeeded, true);
   rig.Attempt("move_1", "motion.move_to_pose", Outcome::failed, false, 100'000,
@@ -720,10 +818,11 @@ TEST(HistoryRecords, FlightRecorderKeepsLast200) {
                                {.external_text = std::string(1500U, 'm')}));
   rig.history.SaveFlightRecorder(7U, FlightRecorderTrigger{"failure_pause", "move_1", 250U, std::nullopt,
                                                            "planning_failed"});
-  // The motion's row carries the error whole: its outside text is cut once, at
-  // the external ceiling.
-  ASSERT_EQ(rig.sink.attempts.size(), 1U);
-  const CanonicalValue &row_error = At(rig.sink.attempts[0], "error");
+  // set_1's first attempt and the motion's row; the motion's carries the
+  // error whole: its outside text is cut once, at the external ceiling.
+  ASSERT_EQ(rig.sink.attempts.size(), 2U);
+  EXPECT_EQ(At(rig.sink.attempts[0], "node_instance_id"), CanonicalValue("set_1"));
+  const CanonicalValue &row_error = At(rig.sink.attempts[1], "error");
   EXPECT_EQ(At(At(row_error, "external_text"), "text").as_string().size(), link::kExternalTextBytes);
   EXPECT_EQ(At(At(row_error, "external_text"), "cut"), CanonicalValue(true));
   ASSERT_EQ(rig.sink.records.size(), 2U);
@@ -746,7 +845,7 @@ TEST(HistoryRecords, FlightRecorderKeepsLast200) {
   EXPECT_EQ(At(trigger, "at_ns"), CanonicalValue(std::to_string(rig.clock.now)));
   // Its counts name the window, totals and parts; the nodes are in the
   // count record of the same instant.
-  EXPECT_EQ(At(Nodes(rig.sink.records[0], 0U), "succeeded"), CanonicalValue(249.0));
+  EXPECT_EQ(At(Nodes(rig.sink.records[0], 0U), "succeeded"), CanonicalValue(248.0));
   EXPECT_EQ(At(At(saved, "counts"), "window"), At(rig.sink.records[0], "window"));
   EXPECT_EQ(At(At(saved, "counts"), "totals"), At(rig.sink.records[0], "totals"));
   EXPECT_EQ(At(At(saved, "counts"), "parts"), CanonicalValue(1.0));
@@ -1025,12 +1124,14 @@ TEST(HistoryRecords, FlightRecorderFormat) {
   // A record that does not fit is dropped, counted and logged.
   Recorder rig;
   rig.history.OpenRun(7U, {{"set_1", ""}});  // a kind the format refuses
-  rig.Attempt("set_1", "", Outcome::succeeded, true);
+  rig.Attempt("set_1", "", Outcome::succeeded, true);  // its row, refused
+  rig.Attempt("set_1", "", Outcome::succeeded, true);  // OD-673: none recorded yet, so a row again
   rig.history.SaveFlightRecorder(7U, FlightRecorderTrigger{"stop", std::nullopt, std::nullopt, 4U, std::nullopt});
   EXPECT_TRUE(rig.sink.records.empty());
-  EXPECT_EQ(rig.history.refused(), 2U);  // its counts and the flight recorder
-  ASSERT_EQ(rig.log.lines.size(), 2U);
-  EXPECT_NE(rig.log.lines[1].find("flight recorder dropped"), std::string::npos);
+  EXPECT_TRUE(rig.sink.attempts.empty());
+  EXPECT_EQ(rig.history.refused(), 3U);  // both rows and the flight recorder (nothing counted)
+  ASSERT_EQ(rig.log.lines.size(), 3U);
+  EXPECT_NE(rig.log.lines[2].find("flight recorder dropped"), std::string::npos);
 }
 
 }  // namespace

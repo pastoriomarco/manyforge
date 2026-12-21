@@ -130,19 +130,20 @@ RecordsWriter::Entry *RecordsWriter::FreeSlotLocked() {
   return &entries_[(entries_head_ + entries_count_++) % entries_.size()];
 }
 
-void RecordsWriter::SubmitAttempt(const AttemptRecordFacts &attempt) noexcept {
+bool RecordsWriter::SubmitAttempt(const AttemptRecordFacts &attempt) noexcept {
   try {
     {
       const std::lock_guard lock(mutex_);
       Entry *slot = FreeSlotLocked();
       if (slot == nullptr)
-        return;
+        return false;
       slot->kind = Entry::Kind::kAttempt;
       slot->attempt_facts = attempt;  // memory only: the slot's buffers kept
     }
     ready_.notify_one();
+    return true;
   } catch (...) {
-    // No OOM engineering (core rules).
+    return false;  // No OOM engineering (core rules).
   }
 }
 

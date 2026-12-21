@@ -1,44 +1,22 @@
 # ROS Environment Profiles
 
-Sourceable ROS 2 environment profiles for shells that take part in a
-multi-machine cell (the Isaac Sim shell, a perception container, the shell that
-runs `./scripts/compose-dev.sh start`). Sourcing one is optional.
+The ManyForge cell needs none of these: the site settings' `ros` section
+chooses its middleware, domain and discovery. The default is plain ROS
+(every machine on the subnet with the same middleware and domain, nothing to
+set); a cell restricted with `listed_hosts` writes a peer kit for each listed
+machine (Isaac Sim, a perception PC) to source there
+([ROS middleware and discovery](../../docs/operations/DEVELOPMENT_WORKBENCH.md#ros-and-dds)).
 
-The workbench itself needs none of them: `./scripts/compose-dev.sh start`
-passes `ROS_DOMAIN_ID` (default `0`), `RMW_IMPLEMENTATION` (default
-`rmw_fastrtps_cpp`), `ROS_AUTOMATIC_DISCOVERY_RANGE`, `ROS_STATIC_PEERS` and the
-DDS profile variables through from its own environment when they are set, and
-never picks peers itself. With `ROS_AUTOMATIC_DISCOVERY_RANGE` unset ROS uses
-`SUBNET`, which reaches Isaac Sim and other ROS machines on the LAN;
-`LOCALHOST` isolates a machine.
+Never source a profile below in the shell that starts ManyForge: its
+variables would switch the cell to manual discovery (the start-up line and the
+GUI badge then show "manual").
 
-Both profiles unset stale Fast DDS discovery-server/profile and Cyclone DDS
-inputs, then set `ROS_DOMAIN_ID`, `RMW_IMPLEMENTATION`,
-`ROS_AUTOMATIC_DISCOVERY_RANGE` and `ROS_STATIC_PEERS`. Override each with its
-`MANYFORGE_`-prefixed counterpart (`MANYFORGE_ROS_DOMAIN_ID`,
-`MANYFORGE_RMW_IMPLEMENTATION`, `MANYFORGE_ROS_AUTOMATIC_DISCOVERY_RANGE`,
-`MANYFORGE_ROS_STATIC_PEERS`), identically in every participant shell.
+## `isaac_lite6_trocar_foundationpose.env.sh`: Isaac ROS perception container
 
-## `isaac_static_peers.env.sh`: explicit peer list
-
-```bash
-MANYFORGE_ROOT="${MANYFORGE_ROOT:-${HOME}/workspaces/dev_ws/src/manyforge}"
-source "${MANYFORGE_ROOT}/config/ros/isaac_static_peers.env.sh"
-```
-
-Defaults (an already set standard variable is kept):
-
-- `ROS_DOMAIN_ID=0`
-- `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`
-- `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`
-- `ROS_STATIC_PEERS=192.168.1.132;192.168.1.68`
-
-Set the peers to your machines' addresses before sourcing.
-
-## `isaac_lite6_trocar_foundationpose.env.sh`: Isaac Sim + Isaac ROS perception
-
-For Isaac Sim on one machine, Isaac ROS YOLOv8/FoundationPose on a Jetson, and
-ManyForge on that Jetson. Override the host addresses before sourcing:
+For the Isaac ROS 4.4 YOLOv8/FoundationPose container that runs on the
+ManyForge host (Jetson) beside a cell restricted with `listed_hosts`, in the
+[Isaac Lite6 trocar workflow](../../docs/operations/ISAAC_LITE6_TROCAR_FOUNDATIONPOSE.md).
+Override the host addresses before sourcing:
 
 ```bash
 export MANYFORGE_THOR_IP=<jetson-ip>            # default 192.168.1.136
@@ -47,7 +25,9 @@ MANYFORGE_ROOT="${MANYFORGE_ROOT:-${HOME}/workspaces/dev_ws/src/manyforge}"
 source "${MANYFORGE_ROOT}/config/ros/isaac_lite6_trocar_foundationpose.env.sh"
 ```
 
-It sets `ROS_DOMAIN_ID=0`, Fast DDS, `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`
-and `ROS_STATIC_PEERS=<jetson>;<isaac-sim>`, overwriting what the shell had
-(only the `MANYFORGE_` overrides change them). See
-`docs/operations/ISAAC_LITE6_TROCAR_FOUNDATIONPOSE.md` for that workflow.
+It unsets stale Fast DDS discovery-server/profile and Cyclone DDS inputs and
+sets `ROS_DOMAIN_ID=0`, Fast DDS, `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`
+and `ROS_STATIC_PEERS=<jetson>;<isaac-sim>`, overwriting what the shell had.
+The domain and middleware must match the cell's `ros.domain_id` and
+`ros.middleware`; change them with `MANYFORGE_ROS_DOMAIN_ID` and
+`MANYFORGE_RMW_IMPLEMENTATION`.

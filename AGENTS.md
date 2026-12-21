@@ -133,7 +133,7 @@ and the runbook's troubleshooting table before changing anything.
 ### Configure
 
 - **Site settings** (machine facts, never in a Scenario): a JSON file
-  `{"schema":"manyforge.site.v2","device_addresses":{"lite6_main":"192.168.1.31"}}`,
+  `{"schema":"manyforge.site.v4","device_addresses":{"lite6_main":"192.168.1.31"}}`,
   optionally with `project_folders` (absolute host paths) and the disk limits
   (`disk_always_free_bytes`, `disk_machine_minimum_bytes`;
   built-in defaults apply when absent) and `core_dumps`
@@ -142,11 +142,15 @@ and the runbook's troubleshooting table before changing anything.
   `MANYFORGE_DEV_SITE_SETTINGS` before `./scripts/compose-dev.sh start`; it is
   read only at start. A Real robot controller's card names the `device_addresses` key
   (`configuration.device_address_ref`), never the address.
-- **ROS/DDS**: `ROS_DOMAIN_ID` (default 0) must match Isaac Sim and other ROS
-  machines; leave `ROS_AUTOMATIC_DISCOVERY_RANGE` unset or `SUBNET` to reach
-  them on the LAN (`LOCALHOST` isolates a test machine unless
-  `ROS_STATIC_PEERS` lists the hosts). A running container keeps the values it
-  was started with.
+- **ROS**: the site settings' `ros` section (`manyforge.site.v4`: `middleware`,
+  `domain_id`, `discovery` `ros_default` (shipped default, plain ROS over the
+  subnet) | `this_host` | `listed_hosts`), fixed per session. The single
+  reference, with the "Which choice?" list, the peer kit for other ROS
+  machines and the manual override, is
+  [ROS middleware and discovery](docs/operations/DEVELOPMENT_WORKBENCH.md#ros-and-dds).
+  When helping put a cell into production, propose its checklist
+  ([Taking a cell to production: ROS network](docs/operations/DEVELOPMENT_WORKBENCH.md#taking-a-cell-to-production-ros-network)):
+  own `domain_id`, `this_host` or `listed_hosts`.
 - **Deployment**: each component has a `lane` (`mock`, `isaac`, `real`); a
   UFACTORY or UR arm comes with its robot controller (`kind:
   robot_controller`), the owner that carries the lane and address, with

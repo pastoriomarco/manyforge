@@ -25,15 +25,61 @@ namespace {
   return Obj({{"component_id", Text("plc")}, {"signal_name", Text("di1")}});
 }
 
+/// The rig's leaves, with a Halt raised right after each entry step: between
+/// the step that judged what its wait met at once and the round that acts on
+/// it.
+class HaltAfterEntry final : public LeafFactory {
+ public:
+  HaltAfterEntry(LeafFactory &inner, ::manyforge::program_engine::Run *&run) : inner_(inner), run_(run) {}
+  std::variant<std::unique_ptr<LeafAction>, NodeFailure> NewAttempt(const NodeSpec &leaf,
+                                                                    const NodeAttempt &attempt) override {
+    auto made = inner_.NewAttempt(leaf, attempt);
+    if (auto *action = std::get_if<std::unique_ptr<LeafAction>>(&made))
+      *action = std::make_unique<Action>(std::move(*action), run_);
+    return made;
+  }
+
+ private:
+  class Action final : public LeafAction {
+   public:
+    Action(std::unique_ptr<LeafAction> inner, ::manyforge::program_engine::Run *&run)
+        : inner_(std::move(inner)), run_(run) {}
+    AttemptInputs *FinishedInputs() noexcept override { return inner_->FinishedInputs(); }
+    LeafHistoryFacts HistoryFacts() const noexcept override { return inner_->HistoryFacts(); }
+    LeafStep Enter(LeafContext &context) override {
+      LeafStep step = inner_->Enter(context);
+      if (run_ != nullptr)
+        run_->SetHalted(true);
+      return step;
+    }
+    bool Judge(LeafContext &context, const RunEvent &event) override { return inner_->Judge(context, event); }
+    bool JudgeOwned(LeafContext &context, RunEvent &&event) override {
+      return inner_->JudgeOwned(context, std::move(event));
+    }
+    LeafStep Act(LeafContext &context) override { return inner_->Act(context); }
+    EndResult End(LeafContext &context) override { return inner_->End(context); }
+    bool PausesWithHalt() const override { return inner_->PausesWithHalt(); }
+    std::optional<PendingEffect> Pending() const override { return inner_->Pending(); }
+    LeafStep ResumeAfterHalt(LeafContext &context) override { return inner_->ResumeAfterHalt(context); }
+
+   private:
+    std::unique_ptr<LeafAction> inner_;
+    ::manyforge::program_engine::Run *&run_;
+  };
+  LeafFactory &inner_;
+  ::manyforge::program_engine::Run *&run_;
+};
+
 struct HaltRig {
   HaltRig(std::vector<KeyDeclaration> keys, const std::string &node_id,
-          CanonicalValue::Object parameters)
+          CanonicalValue::Object parameters, const bool halt_after_entry = false)
       : rig(std::move(keys)) {
     rig.Register(node_id, std::move(parameters), "w");
+    halting.emplace(*rig.factory, run);
     RunSetup setup;
     setup.program_run_id = 7U;
     setup.root = WaitLeaf("w", node_id);
-    setup.leaves = rig.factory.get();
+    setup.leaves = halt_after_entry ? static_cast<LeafFactory *>(&*halting) : rig.factory.get();
     setup.observer = &observer;
     auto opened = engine.loop.OpenRun(std::move(setup));
     EXPECT_TRUE(std::holds_alternative<::manyforge::program_engine::Run *>(opened));
@@ -82,10 +128,79 @@ struct HaltRig {
   // The rig (and its store) outlives the loop, whose runs' node actions
   // release their store watches when they are destroyed.
   Rig rig;
+  ::manyforge::program_engine::Run *run{nullptr};
+  std::optional<HaltAfterEntry> halting;
   Engine engine;
   RecordingObserver observer;
-  ::manyforge::program_engine::Run *run{nullptr};
 };
+
+// OD-673: the run's fact "completed in the step it started". A check decided
+// in its entry step is never left waiting; a wait whose condition does not
+// hold yet is, and so is a wait a Halt pauses.
+TEST(LeafWaitingFact, ACheckDecidedInItsEntryStepNeverWaits) {
+  HaltRig check({Key("count", "float64", KeyAccess::kReadWrite, CanonicalValue(0.5))}, "logic.check_value",
+                {{"key", Text("count")}, {"operator", Text("==")}, {"value", Num(0.5)}});
+  ASSERT_EQ(check.run->tree_end(), TreeEnd::kSucceeded);
+  ASSERT_EQ(check.observer.finished.size(), 1U);
+  EXPECT_EQ(check.observer.finished[0].end, LeafEnd::kSucceeded);
+  EXPECT_TRUE(check.observer.waiting.empty());
+}
+
+TEST(LeafWaitingFact, AWaitWhoseConditionDoesNotHoldYetWaits) {
+  HaltRig halt({Key("count", "int64", KeyAccess::kReadWrite, Int(0))}, "logic.wait_for_value",
+               {{"key", Text("count")}, {"operator", Text("==")}, {"value", Int(3)}});
+  ASSERT_FALSE(halt.run->tree_end().has_value());
+  ASSERT_FALSE(halt.observer.waiting.empty());
+  EXPECT_EQ(halt.observer.waiting.front().node_instance_id, "w");
+  EXPECT_EQ(halt.observer.waiting.front().node_attempt_id, 1U);
+  const std::size_t before = halt.observer.waiting.size();
+  halt.run->SetHalted(true);
+  halt.run->SetHalted(false);
+  halt.Settle();
+  EXPECT_GT(halt.observer.waiting.size(), before);  // a Halt paused it
+  halt.Write("count", Int(3));
+  ASSERT_EQ(halt.run->tree_end(), TreeEnd::kSucceeded);
+}
+
+// OD-673: a value write that changed the stored value is reported (the
+// commit's fact); one that left it as it was is not, and neither waits.
+TEST(LeafWaitingFact, AWriteThatChangedTheStoredValueIsReportedAndAnEqualOneIsNot) {
+  for (const std::int64_t value : {1, 0}) {
+    SCOPED_TRACE(value);
+    HaltRig set({Key("count", "int64", KeyAccess::kReadWrite, Int(0))}, "logic.set_value",
+                {{"key", Text("count")}, {"value", Int(value)}});
+    ASSERT_EQ(set.run->tree_end(), TreeEnd::kSucceeded);
+    EXPECT_TRUE(set.observer.waiting.empty());
+    EXPECT_EQ(set.observer.changed_values.size(), value == 1 ? 1U : 0U);
+  }
+}
+
+// OD-673 across a Halt: a local value watch met at its arm is judged in its
+// entry step and acted on in the next round (run.cpp Waiting queues its
+// resume without calling it waiting): it completed in the step it started.
+// A Halt raised between that step and the round keeps it queued; at Execute
+// it is evaluated again (ResumeWaitsAfterHalt): a Halt held it, so it
+// waited, and History records it in full.
+TEST(LeafWaitingFact, AWatchMetAtItsArmIsInstantUnlessAHaltHeldItBeforeItActed) {
+  const auto keys = [] { return std::vector<KeyDeclaration>{Key("count", "int64", KeyAccess::kReadWrite, Int(3))}; };
+  const CanonicalValue::Object met{{"key", Text("count")}, {"operator", Text("==")}, {"value", Int(3)}};
+  HaltRig instant(keys(), "logic.wait_for_value", met);
+  ASSERT_EQ(instant.run->tree_end(), TreeEnd::kSucceeded);
+  EXPECT_TRUE(instant.observer.waiting.empty());
+
+  HaltRig held(keys(), "logic.wait_for_value", met, true);
+  ASSERT_TRUE(held.run->halted());
+  EXPECT_FALSE(held.run->tree_end().has_value());  // judged, queued: not acted on while halted
+  EXPECT_TRUE(held.observer.finished.empty());
+  EXPECT_TRUE(held.observer.waiting.empty());
+  held.run->SetHalted(false);
+  held.Settle();
+  ASSERT_EQ(held.run->tree_end(), TreeEnd::kSucceeded);
+  ASSERT_EQ(held.observer.finished.size(), 1U);
+  EXPECT_EQ(held.observer.finished[0].end, LeafEnd::kSucceeded);
+  ASSERT_EQ(held.observer.waiting.size(), 1U);  // a Halt held it
+  EXPECT_EQ(held.observer.waiting[0].node_attempt_id, held.observer.finished[0].attempt.node_attempt_id);
+}
 
 // A change during a Halt that is undone before the resume is not recorded;
 // the timeout stays frozen with the Program clock meanwhile.

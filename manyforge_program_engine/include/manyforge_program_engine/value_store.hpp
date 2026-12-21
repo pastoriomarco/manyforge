@@ -293,8 +293,11 @@ class ValueStore {
   /// Writes the prepared values in the step that records the node's result
   /// (also for a parent-ended node that completed, E4). A persistent value
   /// the register cannot hold fails the node with the register's code and
-  /// invalidates an admitted publication of the write.
-  [[nodiscard]] std::optional<NodeFailure> CommitAtResult(PreparedWrite write);
+  /// invalidates an admitted publication of the write. `changed_values`,
+  /// when given, is set to whether the commit changed a stored value (a
+  /// value written that differs from the one held, or a held value
+  /// forgotten; OD-673).
+  [[nodiscard]] std::optional<NodeFailure> CommitAtResult(PreparedWrite write, bool *changed_values = nullptr);
   /// The node ended without its result (its request not sent): the
   /// prepared write is forgotten.
   void Abandon(const PreparedWrite &write);

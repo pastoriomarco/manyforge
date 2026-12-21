@@ -2981,10 +2981,10 @@ TEST(GapRun, AReadTakenAheadRoutesTheWalkByItsValue) {
   EXPECT_EQ(rig.Requests("query_target").size(), 1U);
 }
 
-// OD-455 (Q1 B): a Check value, an instant kind by its catalog entry, is
-// counted in History, success and failure alike: no attempt row (a motion
-// keeps its row), one count under its outcome in the run's count record.
-TEST(GapRun, ACheckValueIsCountedInHistoryOnSuccessAndFailure) {
+// OD-673: a Check value completes in the step it started; its first attempt
+// in the run is recorded in full, success and failure alike (nothing before
+// it to repeat), and nothing is counted for it.
+TEST(GapRun, ACheckValuesFirstAttemptIsRecordedOnSuccessAndFailure) {
   for (const bool holds : {true, false}) {
     SCOPED_TRACE(holds ? "succeeded" : "failed");
     RigHistory recorded;
@@ -2999,24 +2999,15 @@ TEST(GapRun, ACheckValueIsCountedInHistoryOnSuccessAndFailure) {
     EXPECT_EQ(rig.owner->NodeStatuses().at("check"), holds ? "succeeded" : "failed");
     EXPECT_NE(rig.Submit(holds ? "m2" : "m3"), 0U);
     EXPECT_EQ(recorded.Outcomes("m1"), std::vector<std::string>{"succeeded"});
-    EXPECT_EQ(recorded.Attempt("check"), nullptr);
+    EXPECT_EQ(recorded.Outcomes("check"), std::vector<std::string>{holds ? "succeeded" : "failed"});
     recorded.history.ForgetRun(7U);  // the run's end writes the counts since the last write
-    double succeeded = 0.0;
-    double failed = 0.0;
     for (const auto &record : recorded.captured.records) {
       const CanonicalValue *schema = record.find_object_member("schema_version");
       if (schema == nullptr || *schema != Text(std::string(kProgramNodeCountsSchema)))
         continue;
-      for (const auto &node : record.find_object_member("nodes")->as_array()) {
-        if (*node.find_object_member("node_instance_id") != Text("check"))
-          continue;
-        EXPECT_EQ(*node.find_object_member("node_id"), Text("logic.check_value"));
-        succeeded += node.find_object_member("succeeded")->as_number();
-        failed += node.find_object_member("failed")->as_number();
-      }
+      for (const auto &node : record.find_object_member("nodes")->as_array())
+        EXPECT_NE(*node.find_object_member("node_instance_id"), Text("check"));
     }
-    EXPECT_EQ(succeeded, holds ? 1.0 : 0.0);
-    EXPECT_EQ(failed, holds ? 0.0 : 1.0);
   }
 }
 

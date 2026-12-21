@@ -865,7 +865,6 @@ TEST(CycleHistory, ARunsStartItsAttemptsAndItsEndGoToHistory) {
 // are written at the turn at that deadline, not before.
 TEST(CycleHistory, TheLoopTurnsAtTheCountDeadline) {
   CycleRig rig;
-  rig.starter.counted = true;
   rig.WithHistory();
   rig.Start();
   const auto counts = [&rig] {
@@ -874,14 +873,17 @@ TEST(CycleHistory, TheLoopTurnsAtTheCountDeadline) {
       found += Field(record, "schema_version") == Text("manyforge.program_node_counts.v1");
     return found;
   };
-  // The leaf's attempt ends as an instant kind's does: counted.
-  const NodeAttempt attempt{1U, "a", 1U};
-  rig.history->AttemptStarted(attempt);
-  AttemptRecordFacts facts;
-  facts.attempt = attempt;
-  facts.node_id = "test.wait";
-  facts.outcome = link::P4AttemptOutcome::succeeded;
-  rig.history->AttemptFinished(std::move(facts), true);
+  // OD-673: the leaf's attempts complete in the step they started; the
+  // first is recorded, its identical repeat counted.
+  for (std::uint64_t id = 1U; id <= 2U; ++id) {
+    const NodeAttempt attempt{1U, "a", id};
+    rig.history->AttemptStarted(attempt);
+    AttemptRecordFacts facts;
+    facts.attempt = attempt;
+    facts.node_id = "test.wait";
+    facts.outcome = link::P4AttemptOutcome::succeeded;
+    rig.history->AttemptFinished(std::move(facts), true);
+  }
   const Nanoseconds due = rig.engine.clock.Now() + kNodeCountsPeriod;
   ASSERT_EQ(rig.history->Deadline(), std::optional(due));
   ASSERT_TRUE(rig.engine.loop.NextDeadline().has_value());

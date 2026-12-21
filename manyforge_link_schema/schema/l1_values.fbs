@@ -690,11 +690,15 @@ table GripperCommandResult {
 }
 
 /// register_io_watch's acceptance (elements.cpp:1065): the registration
-/// alone (today's reply's `result` is dropped), plus `mock_simulation` when
-/// the request carried a script. Consumer: engine node_actions.cpp:984-989.
+/// (today's reply's `result` is dropped), plus `mock_simulation` when the
+/// request carried a script. `matched_when_armed` (OD-673): the host's
+/// RegisterIoWatchReply fact, copied: the condition already held on the
+/// sample the watch was armed on; its `watch_matched` follows as for any
+/// match. Consumer: engine node_actions.cpp WaitForInputAction.
 table RegisterIoWatchAccepted {
   registration:IoWatchRegistration (required);
   mock_simulation:StartMockIoNodeSimulationReply (omittable);
+  matched_when_armed:bool;
 }
 
 /// A watch's end (EndWatch elements.cpp:1169-1196): released_by, the met

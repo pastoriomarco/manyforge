@@ -184,8 +184,6 @@ struct OwnerRigOptions {
   std::optional<std::vector<std::string>> free_stop_scope;
   /// Nodes whose `operator_stop_policy` is `continue` (the others hold).
   std::set<std::string> continue_nodes;
-  /// OD-455: nodes History counts as an instant kind's (no attempt rows).
-  std::set<std::string> counted_nodes;
   /// OD-511: `tool_move`'s interrupt rule reads this many signals (its rows'
   /// own bound, RunOwner::RowBoundOf; none: no rule).
   std::size_t tool_rule_signals{0U};
@@ -296,9 +294,6 @@ struct OwnerRig {
     for (const auto &node : options.continue_nodes)
       if (setup.leaves.contains(node))
         setup.leaves.at(node).stop_policy = StopPolicy::kContinue;
-    for (const auto &node : options.counted_nodes)
-      if (setup.leaves.contains(node))
-        setup.leaves.at(node).counted_in_history = true;
     if (options.history) {
       history = std::make_unique<HistoryRecorder>(
           records, engine.clock, [] { return std::int64_t{1'700'000'000'000'000'000}; }, engine.log, "0123456789abcdef");

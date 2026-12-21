@@ -281,7 +281,6 @@ class Compiler {
     const auto &children = *node.children();
     row.leaf = children.size() == 0U && execution->owner_api != "orchestration.control_flow";
     row.owner_api = execution->owner_api;
-    row.counted_in_history = CountedInHistory(execution->owner_api, execution->awaits_result);
     row.later_motions_depend = execution->later_motions_depend;
     row.accepted_timings = execution->accepted_timings;
     row.motion = OneOf(row.node_id, kMotionKinds);
@@ -551,7 +550,6 @@ void FillOwnerSetup(const CapturedProgram &program, RunOwnerSetup &setup) {
     OwnedLeaf leaf;
     leaf.node_id = node.node_id;
     leaf.owner_api = node.owner_api;
-    leaf.counted_in_history = node.counted_in_history;
     leaf.groups = node.groups;
     leaf.stop_policy = node.stop_policy;
     leaf.hold_scope = node.hold_scope;

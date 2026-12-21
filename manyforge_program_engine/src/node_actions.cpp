@@ -539,8 +539,12 @@ class TimerAction final : public ActionBase {
   }
   LeafStep OnResult(LeafContext &) override { return Waiting(); }
   LeafStep OnOther(LeafContext &context, const RunEvent &event) override {
-    if (std::holds_alternative<DeadlineReached>(event) && TimeLimitReached(context, duration_, pause_))
+    if (std::holds_alternative<DeadlineReached>(event) && TimeLimitReached(context, duration_, pause_)) {
+      // OD-673: History compares it (its resolved duration) and counts it
+      // when unchanged, unless a Halt or a Stop's hold held it (RunOwner).
+      history_facts_.timed_wait_completed = true;
       return LeafStep::Succeeded();
+    }
     return Waiting();
   }
 
@@ -1564,6 +1568,7 @@ class WaitForInputAction final : public ActionBase {
   bool PausesWithHalt() const override { return true; }
   LeafStep ResumeAfterHalt(LeafContext &context) override {
     DropWatchReports();  // 0.4.1 DropHaltReports
+    held_ = true;  // OD-673: a Halt held it; it waited
     if (matched_ || timed_out_ || ending() || !request().has_value())
       return Waiting();
     // The attempt's input script keeps running (the Halt paused it): the
@@ -1589,6 +1594,7 @@ class WaitForInputAction final : public ActionBase {
     registration_.program_run_id = registration->scope()->program_run_id();
     registration_.node_attempt_id = registration->scope()->node()->node_attempt_id();
     registration_.node_instance_id.assign(View(registration->scope()->node()->node_instance_id()));
+    armed_met_ = accepted->matched_when_armed();
   }
 
   LeafStep OnRequestFact(LeafContext &context, const link::L1Fact fact, const FactSlot) override {
@@ -1612,6 +1618,9 @@ class WaitForInputAction final : public ActionBase {
     ReleaseView release;
     Release(release, false);
     AfterResult(context, release.request);
+    // OD-673: met when the host armed the watch, no Halt since: completed in
+    // effect in the step it started (History counts it when identical).
+    history_facts_.matched_when_armed = armed_met_ && !held_;
     return LeafStep::Succeeded();
   }
 
@@ -1691,6 +1700,7 @@ class WaitForInputAction final : public ActionBase {
       scripted_ = members.mock_simulation != nullptr;
     }
     registration_.present = false;
+    armed_met_ = false;
     OutgoingRequest request;
     request.frame =
         OutgoingRequest::L1{IoElement(p.signal->component_id), {link::L1Request::io_register_io_watch, &members}};
@@ -1750,6 +1760,10 @@ class WaitForInputAction final : public ActionBase {
   bool matched_{false};
   bool timed_out_{false};
   bool scripted_{false};
+  /// OD-673: the current registration's `matched_when_armed`.
+  bool armed_met_{false};
+  /// OD-673: a Halt held the attempt (ResumeAfterHalt ran).
+  bool held_{false};
 };
 
 /// The input views of one Kernel call (`rules.set_active`,

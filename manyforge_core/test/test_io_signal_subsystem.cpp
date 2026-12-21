@@ -284,6 +284,48 @@ TEST(IoSignalSubsystemTest, AShortPulseMeetsLevelAndEdgeWatchesAndIsKept) {
   }
 }
 
+// OD-673: "matched when armed" is decided at the registration, from the
+// sample the watch is armed on, under the lock later samples are matched
+// under. A sample published right after the arm and before the first read
+// (a change racing the arm) is a later match: the read says matched, not
+// matched when armed. An edge watch is never met when armed; neither is a
+// level watch on a stale sample.
+TEST(IoSignalSubsystemTest, MatchedWhenArmedIsTheArmsOwnFactNotALaterMatch) {
+  FakeClock clock;
+  auto created = IoSignalSubsystem::Create(catalog(), limits(), clock);
+  ASSERT_TRUE(created.ok());
+  auto subsystem = std::move(created.value());
+  ASSERT_TRUE(subsystem->InstallSource(kSourceA, kIncarnation, std::nullopt).ok());
+  ASSERT_TRUE(subsystem->Publish(acquisition(publication(1, true), clock.now())).ok());
+  const auto armed = subsystem->RegisterLevelWatch({scope(1U), signal_id(), true});
+  const auto edge = subsystem->RegisterLevelWatch({scope(2U), signal_id(), true, IoWatchTrigger::kEdge});
+  const auto racing = subsystem->RegisterLevelWatch({scope(3U), signal_id(), false});
+  ASSERT_TRUE(armed.ok());
+  ASSERT_TRUE(edge.ok());
+  ASSERT_TRUE(racing.ok());
+  ASSERT_TRUE(subsystem->Publish(acquisition(publication(2, false), clock.now())).ok());  // after the arms
+  const auto first = subsystem->ReadWatch(armed.value()).value();
+  EXPECT_EQ(first.state, IoWatchState::kMatched);
+  EXPECT_TRUE(first.matched_when_armed);
+  EXPECT_EQ(first.matched_sample->publication.source_sequence, 1U);
+  const auto later = subsystem->ReadWatch(racing.value()).value();
+  EXPECT_EQ(later.state, IoWatchState::kMatched);
+  EXPECT_FALSE(later.matched_when_armed);
+  EXPECT_EQ(later.matched_sample->publication.source_sequence, 2U);
+  EXPECT_FALSE(subsystem->ReadWatch(edge.value()).value().matched_when_armed);
+  // Kept: the fact stays the arm's while the watch lives.
+  ASSERT_TRUE(subsystem->Publish(acquisition(publication(3, true), clock.now())).ok());
+  EXPECT_TRUE(subsystem->ReadWatch(armed.value()).value().matched_when_armed);
+  EXPECT_FALSE(subsystem->ReadWatch(racing.value()).value().matched_when_armed);
+  // A level watch armed on a stale sample is not met by it.
+  clock.advance(11);
+  const auto stale = subsystem->RegisterLevelWatch({scope(4U), signal_id(), true});
+  ASSERT_TRUE(stale.ok());
+  const auto unmet = subsystem->ReadWatch(stale.value()).value();
+  EXPECT_EQ(unmet.state, IoWatchState::kPending);
+  EXPECT_FALSE(unmet.matched_when_armed);
+}
+
 // D8: an edge watch registered while the signal already has the expected
 // value is not met by it; it is met by the next rise after a fall.
 TEST(IoSignalSubsystemTest, AnEdgeWatchNeedsATransitionAfterRegistration) {

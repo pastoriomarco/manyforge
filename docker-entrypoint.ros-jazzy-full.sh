@@ -9,6 +9,16 @@ export PYTHONPYCACHEPREFIX="/tmp/manyforge-pycache"
 ROS_DISTRO="${ROS_DISTRO:-lyrical}"
 MANYFORGE_VENV="${MANYFORGE_VENV:-/opt/manyforge/venv}"
 
+# ROS's ros_environment hook sets ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET when it
+# is unset. Only the operator's own value counts as a manual discovery setting
+# (scripts/lib/ros_discovery.py, OD-672): keep it, or its absence, across the
+# setups below.
+if [ -n "${ROS_AUTOMATIC_DISCOVERY_RANGE+set}" ]; then
+    manyforge_operator_discovery_range="set:${ROS_AUTOMATIC_DISCOVERY_RANGE}"
+else
+    manyforge_operator_discovery_range=unset
+fi
+
 if [ -f "/opt/ros/${ROS_DISTRO}/setup.bash" ]; then
     # shellcheck disable=SC1090
     set +u
@@ -88,5 +98,12 @@ PYBIND_BUILD="$MANYFORGE_BUILD_DIR/pybind"
 if [ -d "$PYBIND_BUILD" ]; then
     export PYTHONPATH="$PYBIND_BUILD:${PYTHONPATH}"
 fi
+
+if [ "$manyforge_operator_discovery_range" = unset ]; then
+    unset ROS_AUTOMATIC_DISCOVERY_RANGE
+else
+    export ROS_AUTOMATIC_DISCOVERY_RANGE="${manyforge_operator_discovery_range#set:}"
+fi
+unset manyforge_operator_discovery_range
 
 exec "$@"

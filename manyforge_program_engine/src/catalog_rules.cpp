@@ -429,9 +429,4 @@ std::optional<Problem> CatalogParameterRules::CheckParameter(const params::Param
   return std::nullopt;
 }
 
-bool CountedInHistory(const std::string_view owner_api, const bool awaits_result) noexcept {
-  return owner_api == "orchestration.clock" ||
-         (owner_api == "orchestration.blackboard" && !awaits_result);
-}
-
 }  // namespace manyforge::program_engine

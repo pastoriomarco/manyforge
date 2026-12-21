@@ -37,12 +37,25 @@
 // with `caused_by`, the causing node's own failed attempt, and for a
 // trigger its entry's `error` (`motion_trigger_write_failed`, D33).
 //
-// OD-455 (History records what debugging needs): an attempt of an instant
-// node kind (catalog_rules.hpp CountedInHistory: Timer, Check condition, Set
-// value, Check value) that succeeded or failed gets no batch entry; it is
-// counted per node in `manyforge.program_node_counts.v1`, written every
-// count period (5 s) while such nodes run, at the run's end and with each
-// flight-recorder save. Every attempt, counted ones included, also goes into
+// OD-455, OD-673 (History records changes and counts identical instant
+// repeats): an attempt that took time (it waited, or is a committed gap's
+// node), acted (sent a request of its own: a motion, an I/O write or read,
+// any effect; or its own value write changed a stored value,
+// RunObserver::OnLeafHistoryFacts), ended otherwise than by succeeding or
+// failing on its own (a Stop, an interruption, not started) gets its batch
+// entry, always. An attempt that completed in the step it started (the run's
+// fact, RunObserver::OnLeafWaiting never named it; or, no Halt or hold
+// during it, an I/O wait whose watch the host found met when it armed it, or
+// a Timer that ran its whole duration: LeafHistoryFacts), succeeded or
+// failed, gets its
+// batch entry when its outcome (outcome, detail, error without its
+// reference, resolved inputs: the values it read) differs from the same
+// node's previous recorded attempt in the run (one the writer admitted; an
+// entry refused or lost at admission leaves none); otherwise it is counted per
+// node in `manyforge.program_node_counts.v1` (number, first and last time),
+// written every count period (5 s) while such nodes run, at the run's end
+// and with each flight-recorder save. Every attempt, counted ones included,
+// also goes into
 // the run's flight recorder: a ring of its last 200 attempts, kept in memory
 // and saved as `manyforge.program_flight_recorder.v1` when the run fails,
 // takes a failure pause, is touched by a Stop or Halt, or the cell latches.
@@ -447,8 +460,9 @@ class RecordSubmitter {
  public:
   virtual ~RecordSubmitter() = default;
   /// One finished attempt's batch entry (copied: the recorder keeps the
-  /// facts in its flight recorder).
-  virtual void SubmitAttempt(const AttemptRecordFacts &attempt) noexcept = 0;
+  /// facts in its flight recorder). True when it was admitted (taken for
+  /// writing, not yet written); false when it was lost at admission.
+  virtual bool SubmitAttempt(const AttemptRecordFacts &attempt) noexcept = 0;
   virtual void SubmitRunEvent(RunEventFacts &&event) noexcept = 0;
   /// A trigger answer that arrived after its motion's attempt (D35).
   virtual void SubmitTriggerAnswer(const TriggerAnswerFacts &answer) noexcept = 0;
@@ -510,21 +524,28 @@ class HistoryRecorder {
   HistoryRecorder(RecordSubmitter &records, const MonotonicClock &clock, UtcClock utc, LogSink &log,
                   std::string application_start_id);
 
-  /// One counted leaf of a run (OD-455).
-  struct CountedNode {
+  /// One leaf of a run (OD-455, OD-673).
+  struct RunLeaf {
     std::string node_instance_id;
     std::string node_id;
   };
-  /// A run opened: its counts and its flight recorder are reserved here
-  /// (`counted`: its leaves of an instant kind).
-  void OpenRun(RunId run, std::vector<CountedNode> counted);
+  /// A run opened: its counts, its leaves' last recorded outcomes and its
+  /// flight recorder are reserved here, one count row per leaf.
+  void OpenRun(RunId run, std::vector<RunLeaf> leaves);
   /// An attempt began (its start stamps).
   void AttemptStarted(const NodeAttempt &attempt);
   /// It ended: `facts` without times; the times come from its start and now.
-  /// It goes into the run's flight recorder; an attempt of a counted kind
-  /// (`counted`) that succeeded or failed is counted, any other gets its
-  /// batch entry.
-  void AttemptFinished(AttemptRecordFacts facts, bool counted);
+  /// It goes into the run's flight recorder. OD-673: an `instant` attempt
+  /// (completed in the step it started) that succeeded or failed with the
+  /// outcome of its node's previous recorded attempt is counted; any other
+  /// gets its batch entry, and once the writer admitted it, it is the one
+  /// later attempts are compared with. `inputs`: an instant attempt's
+  /// resolved inputs, compared in place and moved into its entry only when it
+  /// gets one. Allocation: a counted success allocates nothing; a recorded
+  /// attempt (the first, a changed one) allocates its entry and its kept
+  /// comparison form, and a failure's error is compared by a JSON form made
+  /// for each failed attempt, counted repeats included.
+  void AttemptFinished(AttemptRecordFacts facts, bool instant, AttemptInputs *inputs = nullptr);
   /// Writes the run's counts since its last write (`reason` run_end or
   /// period); nothing when no counted node ran since.
   void FlushCounts(RunId run, std::string_view reason);
@@ -566,12 +587,25 @@ class HistoryRecorder {
   void ForgetRun(RunId run);
 
  private:
+  /// OD-673: a leaf's previous recorded attempt in the run, as compared:
+  /// one per leaf, bounded by the leaf's own inputs and error.
+  struct LastRecorded {
+    bool present{false};
+    link::P4AttemptOutcome outcome{link::P4AttemptOutcome::succeeded};
+    std::optional<link::P4AttemptDetail> detail;
+    /// Its error without its reference (every error made has its own); null
+    /// when none.
+    CanonicalValue error;
+    std::shared_ptr<const AttemptInputs> inputs;
+  };
   /// One run's counts and flight recorder (memory only, reserved at open).
   struct RunRecords {
-    /// One per counted leaf, sorted by node_instance_id.
+    /// One per leaf, sorted by node_instance_id.
     std::vector<NodeCountFacts> counts;
+    /// OD-673: one per leaf, as `counts`.
+    std::vector<LastRecorded> last;
     std::unordered_map<std::string, std::size_t> index;
-    /// The counted leaves that ran in the current window.
+    /// The leaves counted in the current window.
     std::vector<std::size_t> ran;
     Nanoseconds window_from_ns{};
     std::int64_t window_from_utc_ns{};

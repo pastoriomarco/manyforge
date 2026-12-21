@@ -124,13 +124,26 @@ def test_no_free_inode_counts_as_below_the_floor() -> None:
 
 
 @pytest.mark.parametrize(
-    ("full", "writer", "path", "text"),
+    ("full", "writer", "path", "message"),
     [
-        ("journal", OPERATION_JOURNAL, JOURNAL, "the operation journal"),
-        ("history", EVENT_HISTORY, HISTORY, "the event history"),
+        (
+            "journal", OPERATION_JOURNAL, JOURNAL,
+            f"Disk not taking records: the operation journal could not write its records "
+            f"({JOURNAL}). Check the disk.",
+        ),
+        # OD-673 (3): History's queue is full only after historian_queue_overflow,
+        # which a stalled disk or the cell's record rate can cause: the text
+        # names both without guessing.
+        (
+            "history", EVENT_HISTORY, HISTORY,
+            f"History fell behind: records arrived faster than the event history could "
+            f"write them ({HISTORY}). The disk may have stalled, or the cell is recording "
+            f"faster than History can write. The alarm clears once they are written; "
+            f"then press Execute.",
+        ),
     ],
 )
-def test_a_full_queue_enters(full: str, writer: str, path: Path, text: str) -> None:
+def test_a_full_queue_enters(full: str, writer: str, path: Path, message: str) -> None:
     harness = Harness()
     if full == "journal":
         harness.journal = (True, False)
@@ -142,9 +155,7 @@ def test_a_full_queue_enters(full: str, writer: str, path: Path, text: str) -> N
     assert details["cause"] == "queue_full"
     assert details["writer"] == writer
     assert details["path"] == str(path)
-    assert details["failure"]["message"] == (
-        f"Disk not taking records: {text} could not write its records ({path}). Check the disk."
-    )
+    assert details["failure"]["message"] == message
 
 
 def test_a_single_failed_record_does_not_enter_but_rereads_free_space_at_once() -> None:

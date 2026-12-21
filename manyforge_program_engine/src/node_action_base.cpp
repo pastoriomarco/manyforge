@@ -681,7 +681,7 @@ LeafStep ActionBase::OnFrameResult() {
 LeafStep ActionBase::CommitWrite() {
   PreparedWrite write = std::move(*write_);
   write_.reset();
-  if (auto failure = store().CommitAtResult(std::move(write)))
+  if (auto failure = store().CommitAtResult(std::move(write), &history_facts_.changed_values))
     return LeafStep::Failed(std::move(*failure));
   LeafStep step = std::move(*after_write_);
   after_write_.reset();

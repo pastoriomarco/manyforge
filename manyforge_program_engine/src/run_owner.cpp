@@ -754,14 +754,15 @@ void RunOwner::Attach(Run &run) {
   committed_gap_.reserve(nodes_.size());
   committed_gap_fails_.clear();
   committed_gap_fails_.reserve(nodes_.size());
-  // OD-455: the run's counts and flight recorder, reserved for its counted
-  // leaves (instant kinds).
+  // OD-455, OD-673: the run's counts, last recorded outcomes and flight
+  // recorder, reserved for every leaf (any leaf's attempt can complete in
+  // the step it started).
   if (setup_.history != nullptr) {
-    std::vector<HistoryRecorder::CountedNode> counted;
+    std::vector<HistoryRecorder::RunLeaf> leaves;
+    leaves.reserve(setup_.leaves.size());
     for (const auto &[node, leaf] : setup_.leaves)
-      if (leaf.counted_in_history)
-        counted.push_back({node, leaf.node_id});
-    setup_.history->OpenRun(setup_.program_run_id, std::move(counted));
+      leaves.push_back({node, leaf.node_id});
+    setup_.history->OpenRun(setup_.program_run_id, std::move(leaves));
   }
   if (!preparations_.empty())
     run.WatchFact(SceneRevisionFactKey());
@@ -2963,6 +2964,9 @@ void RunOwner::OnRunScope(const link::L1FactFrame *const frame) {
     } else if (frozen == "halt") {
       if (run_ != nullptr)
         run_->SetHalted(true);
+      for (auto &record : records_)  // OD-673: a Halt held each active attempt
+        if (record != nullptr && record->active)
+          record->paused = true;
       SetState(scope_.stopping_nodes.empty() ? RunState::kHalted : RunState::kHalting);
       SendMockPause();
     } else if (was == "halt") {
@@ -3227,6 +3231,20 @@ void RunOwner::WakeWaiting() {
 // The tree.
 // ---------------------------------------------------------------------------
 
+void RunOwner::OnLeafWaiting(const NodeAttempt &attempt) {
+  // Bookkeeping only: the node's view does not change (no M1 mark).
+  const Slot slot = attempt.node_index < slot_of_image_.size() ? slot_of_image_[attempt.node_index] : kNoSlot;
+  if (slot != kNoSlot && records_[slot]->attempt == attempt.node_attempt_id)
+    records_[slot]->waited = true;
+}
+
+void RunOwner::OnLeafHistoryFacts(const NodeAttempt &attempt, const LeafHistoryFacts &facts) {
+  // Bookkeeping only, as OnLeafWaiting.
+  const Slot slot = attempt.node_index < slot_of_image_.size() ? slot_of_image_[attempt.node_index] : kNoSlot;
+  if (slot != kNoSlot && records_[slot]->attempt == attempt.node_attempt_id)
+    records_[slot]->history_facts = facts;
+}
+
 void RunOwner::OnLeafEntered(const NodeAttempt &attempt) {
   NodeRecord *record = Node(attempt);
   if (record == nullptr)
@@ -3277,7 +3295,7 @@ void RunOwner::OnLeafEntered(const NodeAttempt &attempt) {
   }
   // A committed gap node is entered with its reserved attempt (run.cpp
   // EnterLeaf); its CommitPass is its leaf's from here.
-  std::erase(committed_gap_, attempt);
+  const bool gap_member = std::erase(committed_gap_, attempt) != 0U;
   const bool had_offer = record->offer_id != 0U;
   const Slot slot = record->slot;
   // A fresh record; its fact and failure buffers are kept (C2: reserved at
@@ -3294,6 +3312,9 @@ void RunOwner::OnLeafEntered(const NodeAttempt &attempt) {
   CountOperation(*record);  // no request: none active
   record->attempt = attempt.node_attempt_id;
   record->active = true;
+  // OD-673: a committed gap's node is decided at its motion's commit; it is
+  // recorded as an attempt that took time.
+  record->waited = gap_member;
   record->status = "running";
   if (had_offer)
     UpdateInterventionState();  // its recorded intervention ended with the hold
@@ -3697,10 +3718,21 @@ void RunOwner::OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end,
           link::ConditionFailurePolicy::pause_for_operator;
     }
   }
+  // OD-673: an attempt that completed in the step it started (it never
+  // waited and sent no request of its own; or its only wait was an I/O watch
+  // the host found met when it armed it, or a Timer's whole duration, and no
+  // Halt or Stop hold held it), changed no stored value and succeeded or
+  // failed on its own: History records it only when its outcome or inputs
+  // changed.
+  const LeafHistoryFacts &own = record->history_facts;
+  const bool own_step = (!record->waited && !record->request.has_value()) ||
+                        (!record->paused && (own.matched_when_armed || own.timed_wait_completed));
+  const bool instant = !ended_by_parent && own_step && !own.changed_values && !record->cancelled &&
+                       (end == LeafEnd::kSucceeded || end == LeafEnd::kFailed);
   // A held attempt may outlive its action. Transfer the final successful
-  // resolution now, without reading the store again or projecting JSON.
-  if (inputs != nullptr && setup_.history != nullptr &&
-      !(leaf.counted_in_history && (end == LeafEnd::kSucceeded || end == LeafEnd::kFailed)))
+  // resolution now, without reading the store again or projecting JSON; an
+  // instant attempt's inputs are handed over only when it is recorded.
+  if (inputs != nullptr && setup_.history != nullptr && !instant)
     record->resolved_inputs = std::make_shared<AttemptInputs>(std::move(*inputs));
   // Contract §5.2 row 3: a pneumatic command (no Kernel operation, so no
   // recorded hold) that a hold of its node ended is held like a recorded
@@ -3787,7 +3819,7 @@ void RunOwner::OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end,
     // wait, a question; nothing sent or nothing to cancel) too (OD-448).
     RecordAttempt(attempt, LeafEnd::kInterrupted, &ProgramNodeInterrupted(), *record);
   } else {
-    RecordAttempt(attempt, end, failure, *record);
+    RecordAttempt(attempt, end, failure, *record, instant, instant ? inputs : nullptr);
   }
   // An interruption that is no hold is the node's failure (S2.3, run.cpp
   // FinishLeaf): it takes the failure pause like any failure (R4).
@@ -3862,7 +3894,8 @@ void RunOwner::OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end,
 }
 
 void RunOwner::RecordAttempt(const NodeAttempt &attempt, const LeafEnd end,
-                             const NodeFailure *failure, NodeRecord &record) {
+                             const NodeFailure *failure, NodeRecord &record, const bool instant,
+                             AttemptInputs *instant_inputs) {
   // runtime.py `_attempt_result` and `_NodeAttemptHistory._close`, with v3's
   // members (contract §7): one entry per attempt, at its end.
   if (setup_.history == nullptr) {
@@ -4002,7 +4035,7 @@ void RunOwner::RecordAttempt(const NodeAttempt &attempt, const LeafEnd end,
   if (deciding.get() != nullptr)
     facts.assessment.Keep(std::string_view(reinterpret_cast<const char *>(deciding.bytes().data()), deciding.bytes().size()),
                           deciding.get());
-  setup_.history->AttemptFinished(std::move(facts), leaf.counted_in_history);
+  setup_.history->AttemptFinished(std::move(facts), instant, instant_inputs);
   if (record.request.has_value())
     if (LateAnswer *late = LateAnswerOf(*record.request); late != nullptr && !late->effect && late->recorded)
       SettleLateAnswer(*late);
@@ -4293,8 +4326,15 @@ void RunOwner::UpdateHeldClock() {
       ++it;
     }
   }
-  for (const auto &held : held_scopes)
-    held_since_.try_emplace(held, now);
+  for (const auto &held : held_scopes) {
+    if (!held_since_.try_emplace(held, now).second)
+      continue;
+    // OD-673: the hold begins: each active attempt of the scope was held.
+    for (const auto &[node, leaf] : setup_.leaves)
+      if (leaf.hold_scope == held)
+        if (NodeRecord *record = Node(node); record != nullptr && record->active)
+          record->paused = true;
+  }
 }
 
 Nanoseconds RunOwner::HeldNanoseconds(const std::string_view hold_scope) const {

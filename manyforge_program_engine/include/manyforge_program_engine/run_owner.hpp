@@ -149,9 +149,6 @@ struct OwnedLeaf {
   std::string node_id;
   /// The catalog entry's `execution.owner_api` (failure_details.py `failure_origin`).
   std::string owner_api;
-  /// OD-455: an instant kind; History counts its successful (and failed)
-  /// attempts instead of giving each a row (captured_program.cpp).
-  bool counted_in_history{false};
   /// The motion groups the node belongs to (its selection).
   std::vector<std::string> groups;
   StopPolicy stop_policy{StopPolicy::kHold};
@@ -529,6 +526,8 @@ class RunOwner final : public RunObserver,
   void OnTickEnd() override;
   void OnParallelBranch(NodeIndex root, bool entered) override;
   void OnLeafEntered(const NodeAttempt &attempt) override;
+  void OnLeafWaiting(const NodeAttempt &attempt) override;
+  void OnLeafHistoryFacts(const NodeAttempt &attempt, const LeafHistoryFacts &facts) override;
   [[nodiscard]] CommittedMotion *CommittedMotionFor(std::string_view node) override;
   [[nodiscard]] std::optional<std::uint32_t> CommittedSuccessor(const NodeAttempt &attempt) const override;
   void CommittedMotionEntered(const NodeAttempt &attempt) override;
@@ -684,6 +683,14 @@ class RunOwner final : public RunObserver,
     };
     std::optional<HeldAttempt> held_attempt;
     std::shared_ptr<const AttemptInputs> resolved_inputs;
+    /// OD-673: the attempt was left waiting (OnLeafWaiting), or is a
+    /// committed gap's node; false: it completes in the step it started.
+    bool waited{false};
+    /// OD-673: its own action's History facts (OnLeafHistoryFacts).
+    LeafHistoryFacts history_facts;
+    /// OD-673: a Halt was raised, or a Stop's hold of its hold scope began,
+    /// while the attempt was active (set when it begins, however short).
+    bool paused{false};
   };
   /// An owner request as plain values (ruling 10: its typed input views are
   /// built when it is sent, SendRequest).
@@ -863,9 +870,11 @@ class RunOwner final : public RunObserver,
   void ApplyWrite(const RunCommand &command);
   void ApplyResetValue(const RunCommand &command);
   /// One attempt's History entry; a motion's lists its triggers (D35), the
-  /// answers that arrived before it merged in.
+  /// answers that arrived before it merged in. `instant` (OD-673): it
+  /// completed in the step it started; `instant_inputs` its inputs, not yet
+  /// moved into the record (HistoryRecorder::AttemptFinished).
   void RecordAttempt(const NodeAttempt &attempt, LeafEnd end, const NodeFailure *failure,
-                     NodeRecord &record);
+                     NodeRecord &record, bool instant = false, AttemptInputs *instant_inputs = nullptr);
   void SendRetryAfterAttention(std::uint64_t row, const std::string &node);
   /// A frame was answered, lost or not sent: the rows waiting for it, and
   /// the next level frame (OD-510 (9)).

@@ -207,6 +207,17 @@ class RunObserver {
     static_cast<void>(request);
     static_cast<void>(sent);
   }
+  /// OD-673: the attempt was left waiting for something outside its own
+  /// step (a request's answer, a fact, a deadline, a value that does not hold
+  /// yet, a Halt); called each time. An attempt never named here completed
+  /// in the step it started (a value wait met when armed included).
+  virtual void OnLeafWaiting(const NodeAttempt &attempt) { static_cast<void>(attempt); }
+  /// OD-673: the attempt's own action's History facts (LeafHistoryFacts),
+  /// when any is set; called just before OnLeafFinished.
+  virtual void OnLeafHistoryFacts(const NodeAttempt &attempt, const LeafHistoryFacts &facts) {
+    static_cast<void>(attempt);
+    static_cast<void>(facts);
+  }
   /// `ended_by_parent`: its parent (or Run::EndTree) ended the attempt; `end`
   /// is then the result it recorded once its cancel was confirmed, or kEnded.
   virtual void OnLeafFinished(const NodeAttempt &attempt, LeafEnd end,

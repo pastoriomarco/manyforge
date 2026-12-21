@@ -517,8 +517,16 @@ struct Run::Impl {
       Queue(b);
     } else {
       branches[b].at = At::kWaiting;
+      LeafWaits(leaf);
     }
     branches[b].node = leaf;
+  }
+
+  /// OD-673: the attempt waits for something outside its own step (its
+  /// result is not decided in the step it started).
+  void LeafWaits(const Index leaf) {
+    if (setup.observer != nullptr)
+      setup.observer->OnLeafWaiting(state[leaf].attempt);
   }
 
   /// Around each call into a leaf action that may have effects.
@@ -918,6 +926,7 @@ struct Run::Impl {
     branches[b].at = At::kWaiting;
     if (node.action == nullptr || !node.judged) {
       MarkLoopsWaited(leaf);
+      LeafWaits(leaf);
       return;
     }
     node.judged = false;
@@ -946,6 +955,10 @@ struct Run::Impl {
       }
       loop_marked_attempt[leaf] = node.attempt.node_attempt_id;
     }
+    if (setup.observer != nullptr && node.action)
+      if (const LeafHistoryFacts facts = node.action->HistoryFacts();
+          facts.changed_values || facts.matched_when_armed || facts.timed_wait_completed)
+        setup.observer->OnLeafHistoryFacts(node.attempt, facts);
     if (setup.observer != nullptr)
       setup.observer->OnLeafFinished(node.attempt, end_of_leaf, ended || late, failure,
                                      node.action ? node.action->FinishedInputs() : nullptr);
@@ -1462,6 +1475,7 @@ struct Run::Impl {
       if (!PausedWait(leaf))
         continue;
       const Index b = state[leaf].branch;
+      LeafWaits(leaf);  // a Halt held it
       Context context(*this, leaf);
       BeginStep(leaf);
       const LeafStep step = state[leaf].action->ResumeAfterHalt(context);

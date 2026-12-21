@@ -1241,7 +1241,9 @@ def test_version_one_site_file_is_read_with_the_defaults(tmp_path):
     path.write_text(json.dumps({'schema': 'manyforge.site.v3'}))
     assert run_session.read_site_disk_limits(path) == run_session.DiskLimits()
     path.write_text(json.dumps({'schema': 'manyforge.site.v4'}))
-    with pytest.raises(ValueError, match='site settings schema must be manyforge.site.v3'):
+    assert run_session.read_site_disk_limits(path) == run_session.DiskLimits()
+    path.write_text(json.dumps({'schema': 'manyforge.site.v5'}))
+    with pytest.raises(ValueError, match='site settings schema must be manyforge.site.v4'):
         run_session.read_site_disk_limits(path)
 
 

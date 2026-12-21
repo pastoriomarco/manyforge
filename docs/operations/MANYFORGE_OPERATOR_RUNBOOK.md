@@ -109,6 +109,10 @@ shutdown was unclean or could not be verified.
 - A package root (next section) and the node and alarm catalogs:
   `manyforge_behavior/resources/node_catalog.yaml` and
   `manyforge_headless/resources/operator-alarm-catalog.v1.yaml`.
+- For commissioning a production cell, a site file that restricts the
+  cell's ROS network and gives it its own domain (the default is plain ROS
+  discovery over the whole subnet):
+  [Taking a cell to production: ROS network](DEVELOPMENT_WORKBENCH.md#taking-a-cell-to-production-ros-network).
 
 ## Prepare the package root
 
@@ -208,7 +212,7 @@ the runtime host with
 | `--remote-target` | Required: your runtime host, as an SSH target (`user@host`). Key login must work without a prompt. |
 | `--advertised-host` | Required: your runtime host's address. Composer is at `http://<advertised-host>:9000/`. |
 | `--simulator-host` | Required: your Isaac host. Recorded in the launch identity. |
-| `--site-settings` | Absolute path on the runtime host. Use a v3 site file and list the Isaac host under `ros_discovery.allowed_peers` with the cell interface. |
+| `--site-settings` | Absolute path on the runtime host. Without a `ros` section the runtime uses plain ROS discovery (the Isaac host is found with nothing to set); a restricted cell uses `ros.discovery` `listed_hosts` with the Isaac host in `ros.hosts` and the cell `ros.interface`. The launcher's Fast DDS and domain take precedence over the file's `middleware` and `domain_id`. |
 | `--static-peer` | Repeatable manual override, required without a site file. List your Isaac host and your runtime host. Becomes `ROS_STATIC_PEERS`. |
 | `--remote-source-root` | Required. Clean checkout on the runtime host, same commit as `--source-root`. |
 | `--remote-container-image-id` | Required. Full `sha256:<64 hex>` ID of the Lyrical image on the runtime host. The launcher neither pulls nor builds images. |
@@ -225,9 +229,16 @@ the runtime host with
 | `--joint-commands-topic` | Recorded in the launch identity only. |
 | `--readiness-timeout-s` (60, max 600), `--poll-interval-s` (0.25), `--manager-timeout-s` (60, max 60) | Validated and recorded but not used by the container; its build and start calls have the fixed bounds below. |
 
-The ROS topology is fixed: `ROS_DOMAIN_ID=0`, `rmw_fastrtps_cpp`,
-`ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`, and the static peers above. Isaac
-Sim's ROS bridge must use the same settings.
+The launcher always uses `rmw_fastrtps_cpp` and domain 0. With
+`--site-settings` and no `ros` section, Isaac Sim started with its defaults
+needs nothing. With `listed_hosts` and the Isaac host, the runtime host writes
+a peer kit for the Isaac host at start-up
+(`<remote runtime root>/current/ros-discovery/peer-kits/<isaac host>`): copy
+it to the Isaac host and source its `ros.env.sh` in the shell that starts
+Isaac Sim ([peer kit](DEVELOPMENT_WORKBENCH.md#two-machines-the-peer-kit)).
+With `--static-peer` instead (manual override), the runtime uses
+`ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` and those peers, and Isaac Sim's ROS
+bridge must use the same values.
 
 Isaac Sim is attach-only. The launcher does not start, stop or play it. Start
 Isaac Sim on the Isaac host and open the scene before you Load the Scenario.
@@ -313,8 +324,9 @@ settings file whose optional `disk_always_free_bytes` and
 [Site settings](DEVELOPMENT_WORKBENCH.md#site-settings); a missing member
 keeps its default). The standard profile reads the disk limits from the
 local file. The Isaac profile passes its remote site-file path to the
-container launcher for site configuration and disk limits. Invalid discovery
-settings refuse the Isaac startup with `site_settings_ros_discovery_invalid`.
+container launcher for site configuration and disk limits. An invalid `ros`
+section, or an Isaac host missing from `ros.hosts`, refuses the Isaac startup
+with `site_settings_ros_discovery_invalid`.
 While free space is below the limit, the same pass
 also deletes previous runs and older History files below the five-run and
 2 GiB limits, oldest first, at most eight per pass, with the same

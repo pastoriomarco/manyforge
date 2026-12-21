@@ -14,14 +14,14 @@
 
 namespace manyforge::component_manager {
 
-/// A `manyforge.site.v2` document or site resolution that breaks its rules: the
+/// A site settings document or site resolution that breaks its rules: the
 /// typed problem (path, kind) and, where a library/OS text entered, that text.
 class SiteSettingsError : public core::ProblemError {
 public:
   using core::ProblemError::ProblemError;
 };
 
-/// The `ros_discovery` entry of a site document that breaks its rules
+/// The `ros` entry of a site document that breaks its rules
 /// (`site_settings_ros_discovery_invalid`); the typed problem names the member.
 class SiteRosDiscoverySettingsError final : public SiteSettingsError {
 public:
@@ -36,7 +36,7 @@ inline constexpr std::string_view kSiteDeviceAddressRefUnknown =
     "site_device_address_ref_unknown";
 
 /// One structurally decoded generic machine-level site document
-/// (`manyforge.site.v3`). It holds machine facts only, such as a device's
+/// (`manyforge.site.v4`). It holds machine facts only, such as a device's
 /// host name or IP keyed by a portable reference name. No file access or
 /// defaults.
 class SiteSettings final {
@@ -72,12 +72,14 @@ private:
 /// 2^53-1), validated and not
 /// carried (the launchers read them), and the optional `core_dumps`
 /// (`{"enabled": bool, "max_bytes": integer 1 to 2^53-1}`, both members
-/// required). Schema v3 also accepts the optional `ros_discovery` object and
-/// the optional `client_origins` array (unique `http(s)://host[:port]`
-/// browser origins, at most 32; validated and not carried, the launchers pass
-/// them to Composer).
-/// The launcher resolves its hosts and interface before ROS starts. Schema
-/// v2 omits `ros_discovery`; v1 also omits disk limits and `core_dumps`.
+/// required). Schema v3 and v4 also accept the optional `client_origins`
+/// array (unique `http(s)://host[:port]` browser origins, at most 32;
+/// validated and not carried, the launchers pass them to Composer); v4 also
+/// the optional `ros` object (middleware, domain and discovery; validated and
+/// not carried, the launcher generates the session's ROS configuration from
+/// it and resolves its hosts and interface before ROS starts). v3 omits
+/// `ros`; v2 also omits `client_origins`; v1 also omits disk limits and
+/// `core_dumps`.
 /// References are portable ids; addresses are non-empty host names or IPs of
 /// at most 253 characters from [A-Za-z0-9.:-]. Throws SiteSettingsError.
 [[nodiscard]] SiteSettings ParseSiteSettings(std::string_view bytes);

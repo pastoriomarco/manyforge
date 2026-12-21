@@ -24,6 +24,7 @@ API, `http://127.0.0.1:9020`.
 | Retry/Resume/Reset only works on the second press | Stale recovery offer or a lifecycle command still pending; this is not expected UX | Save cycle status, alarm snapshot, and execution history; see [§Alarm and recovery behavior](#alarm-and-recovery-behavior) |
 | Program node shows **Will stop exactly** or **Last blend was not possible** | The next move could not join the current path | Read the node's motion indicator tooltip and [Blend misses and Stop](#blend-misses-and-stop) |
 | Prepare or Recover waits at **Awaiting camera**, or **Observe parts** reports no fresh capture | The camera's colour or depth stream is absent or stale | See [Camera and perception](#camera-and-perception) |
+| Apply is slow, or `controller_manager` logs "Waiting for data on robot_description" | ROS discovery packets lost: host UDP buffers too small | `nstat -az UdpRcvbufErrors`; see [§Slow Apply](#slow-apply-waiting-for-robot_description) |
 | Apply reports `component_process_stop_failed` | ManyForge could not confirm the component's process stopped | Inspect the fault details and see [Component process failed to stop](#component-process-failed-to-stop) |
 | Reset fails with **Program cycle needs recovery**, cause `program_run_cleanup_failed` | The ended run's resources could not be released (the message names the cause); the Program cycle stays needing recovery and the cleanup is not retried by itself | Press Reset again: each Reset retries the cleanup once. If it keeps failing, save the logs and restart ManyForge |
 | Motion refused with `validation_collision` | Stale pose source, scene drift, or genuine collision | See [§Collision rejection](#collision-rejection) below |
@@ -285,20 +286,44 @@ sources ROS):
 
 ```bash
 W=manyforge-development-workbench   # ./manyforge run: W=manyforge
-docker exec $W docker-entrypoint.ros-jazzy-full.sh ros2 topic list
-docker exec $W docker-entrypoint.ros-jazzy-full.sh ros2 control list_controllers
-docker exec $W docker-entrypoint.ros-jazzy-full.sh ros2 action list
+# The cell's own ROS settings of this session (middleware, domain, discovery):
+ros() { docker exec $W docker-entrypoint.ros-jazzy-full.sh bash -c \
+  '. /tmp/manyforge-state/current/ros-discovery/cell.env.sh && exec "$@"' ros "$@"; }
+ros ros2 topic list
+ros ros2 control list_controllers
+ros ros2 action list
 ```
 
 **Common causes**:
 
-- DDS discovery isolation: a different `ROS_DOMAIN_ID`, RMW or DDS profile in
-  Isaac Sim and in the shell that ran `./scripts/compose-dev.sh start`, or
-  `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` without `ROS_STATIC_PEERS` naming
-  the Isaac host.
+- ROS discovery isolation: a different middleware or domain in Isaac Sim and
+  in the cell (start-up line `ROS: ...`, `status`, the header badge), or the
+  cell's `ros.discovery` is `this_host` (or `listed_hosts` without the Isaac
+  host, or without its peer kit sourced there) while Isaac runs on another
+  host
+  ([ROS middleware and discovery](DEVELOPMENT_WORKBENCH.md#ros-and-dds)).
 - The Isaac scene does not publish the joint-state topic named in the
   Deployment (for the UR10e example, `/isaac_joint_states`), or its ROS 2
   bridge is not enabled.
+
+### Slow Apply: "Waiting for data on robot_description"
+
+**Symptom**: now and then an Apply takes about a second longer, and the
+component's `controller_manager` log says `Waiting for data on robot_description`
+although the description is published.
+
+**Cause**: with Fast DDS or Cyclone DDS, a starting component's discovery burst
+overflows the host's UDP receive buffer (Linux default `net.core.rmem_max`
+212992); the lost announcement is recovered only by the next heartbeat, about
+1 s later. The start-up `ROS:` line notes "Host UDP buffers are small".
+
+**Check**: `nstat -az UdpRcvbufErrors` on the host, before and after a few Applies;
+a growing count confirms it. `sysctl net.core.rmem_max net.core.wmem_max` shows
+the limits.
+
+**Fix**: raise the limits on the host
+([Host UDP buffers](DEVELOPMENT_WORKBENCH.md#host-udp-buffers)), then `stop` and
+`start` the cell.
 
 ### Site file errors
 
@@ -311,10 +336,11 @@ docker exec $W docker-entrypoint.ros-jazzy-full.sh ros2 action list
 | `Development site settings must be an absolute path` | Export the absolute host path, e.g. `export MANYFORGE_DEV_SITE_SETTINGS=$HOME/manyforge.site.json`. |
 | `Development site settings file is unavailable: <path>` | The file doesn't exist at that path on the host. |
 | `project_folder_invalid: site settings file must be JSON: …` | Fix the JSON syntax. |
-| `project_folder_invalid: site settings schema must be manyforge.site.v2` | Add `"schema": "manyforge.site.v2"`. |
+| `project_folder_invalid: site settings schema must be manyforge.site.v4, v3, v2 or v1` | Add `"schema": "manyforge.site.v4"`. |
 | `project_folder_invalid: site settings <member> needs schema manyforge.site.v2: …` | A `manyforge.site.v1` file has a disk limit or `core_dumps`: change the first line's schema to `manyforge.site.v2`. |
 | `project_folder_invalid: site settings <member> must be an integer from … to …` | Fix the disk limit; see [Site settings](DEVELOPMENT_WORKBENCH.md#site-settings). |
-| `project_folder_invalid: site settings has unknown fields: …` | Only `schema`, `device_addresses`, `project_folders`, `disk_always_free_bytes`, `disk_machine_minimum_bytes` and `core_dumps` are accepted. |
+| `project_folder_invalid: site settings has unknown fields: …` | Only `schema`, `device_addresses`, `project_folders`, `disk_always_free_bytes`, `disk_machine_minimum_bytes`, `core_dumps`, `client_origins` and `ros` are accepted. A former `ros_discovery` section becomes `"ros": {"discovery": "listed_hosts", "hosts": [...], "interface": "..."}` in a `manyforge.site.v4` file. |
+| `{"code":"site_settings_ros_discovery_invalid", … "path":"ros.<member>" …}` | The `ros` section is wrong at that member, a listed host does not resolve, or the interface has no address for it; see [ROS middleware and discovery](DEVELOPMENT_WORKBENCH.md#ros-and-dds). |
 | `project_folder_invalid: site settings core_dumps must be an object with exactly enabled (true or false) and max_bytes` / `… core_dumps.max_bytes must be an integer from 1 to …` | Write `"core_dumps": {"enabled": true, "max_bytes": 1073741824}` (or `"enabled": false`); see [Site settings](DEVELOPMENT_WORKBENCH.md#site-settings). |
 | `<variable> is no longer read: set <member> in the site settings file …` | Unset `MANYFORGE_LOG_EVIDENCE_MIN_FREE_BYTES`; put the value in the named site settings member. |
 | `project_folder_invalid: project folder must be an existing absolute directory: …` | Create the folder, fix the path, or remove it from `project_folders`. |
@@ -353,15 +379,16 @@ blocks Execute. Robot and tool health still follows their own reported states.
 1. Press Play in Isaac Sim, or let the Program play it with a **Set simulation
    state** node (`play`) before its first motion. The reason clears when the
    samples are fresh again; then press **Run** to continue the held node.
-1. If the simulation is playing and the reason stays, check DDS: the same
-   `ROS_DOMAIN_ID` on both machines, and `ROS_AUTOMATIC_DISCOVERY_RANGE` unset
-   or `SUBNET` (or `LOCALHOST` with `ROS_STATIC_PEERS` listing the Isaac host)
-   in the shell that ran `start`. A running workbench keeps the values it was
-   started with: `stop`, export, `start`.
+1. If the simulation is playing and the reason stays, check ROS: the same
+   middleware and domain on both machines, and the cell's `ros.discovery`
+   reaching the Isaac host (`listed_hosts` with it, then its peer kit sourced
+   in Isaac's shell, or `ros_default`). A running workbench keeps its settings:
+   `stop`, edit the site file, `start`.
 1. Check that the topics arrive in the container:
 
    ```bash
-   docker exec manyforge-development-workbench docker-entrypoint.ros-jazzy-full.sh ros2 topic list
+   docker exec manyforge-development-workbench docker-entrypoint.ros-jazzy-full.sh bash -c \
+     '. /tmp/manyforge-state/current/ros-discovery/cell.env.sh && ros2 topic list'
    ```
 
 ### Real robot does not connect
@@ -496,18 +523,28 @@ seconds up to about 30 s; New or Load may be refused meanwhile
 I/O timeout. Every process waiting on that disk stalls, including the ManyForge
 Manager, which writes its status files with a sync every 500 ms. A move already
 sent to the controller keeps executing; ManyForge's supervision may be delayed
-while it waits on the disk (being reviewed). The execution host's actions and
+while it waits on the disk. The execution host's actions and
 Stops never wait for its operation journal; during a stall its rows, and
 History, appear late. A stall long enough to fill the journal's queue drops
 records: the alarm "Operation records are being lost" shows, History and the
 previous-session report have gaps, and motion is not affected. The alarm
-clears by itself when the journal writes again.
+clears by itself when the journal writes again. History's own queue fills the same way: a cell
+that records steadily (for example about 90 records/s) fills it in about
+11 s, and ManyForge then stops operation because the disk is not taking
+records (`historian_queue_overflow`).
 
 **Steps**:
 
 1. Disable NVMe power saving: add `nvme_core.default_ps_max_latency_us=0` to the
    kernel command line (Jetson: `/boot/extlinux/extlinux.conf`, `APPEND` line)
-   and reboot; check with `cat /sys/module/nvme_core/parameters/default_ps_max_latency_us`.
+   and reboot; check with `cat /sys/module/nvme_core/parameters/default_ps_max_latency_us`
+   (it prints `0`) and that `journalctl -k | grep nvme` shows no new timeouts.
+   The SSD then stays in its working power states instead of its deep sleep
+   states: a few tenths of a watt more at idle and a slightly warmer drive,
+   with no effect on its wear (wear comes from writes). The drive throttles
+   itself before it overheats; check its temperature under load with
+   `sudo nvme smart-log /dev/nvme0` (`temperature`, compared with the drive's
+   warning temperature `wctemp` from `sudo nvme id-ctrl /dev/nvme0`, in kelvin).
 1. If it still happens, update the SSD firmware or use another drive.
 1. Until fixed, don't run a real robot on that host.
 
@@ -516,23 +553,21 @@ clears by itself when the journal writes again.
 Use [`ISAAC_LITE6_TROCAR_FOUNDATIONPOSE.md`](ISAAC_LITE6_TROCAR_FOUNDATIONPOSE.md)
 as the primary runbook. The short diagnostic order is:
 
-1. Confirm the DDS environment is set in all three contexts: Isaac Sim host,
-   Isaac ROS container, and the shell that runs `./scripts/compose-dev.sh start`.
+1. Confirm each participant's ROS settings: the ManyForge start-up line (or
+   `status`) shows the intended discovery (plain ROS by default, or
+   `listed hosts <isaac-sim-ip> on <interface>` for a restricted cell), not
+   `manual` (no ROS variables in the shell that starts it). For a restricted
+   cell, the Isaac Sim shell sourced the cell's current peer kit and the
+   Isaac ROS container sourced
+   `config/ros/isaac_lite6_trocar_foundationpose.env.sh`. In the Isaac Sim
+   shell and the container:
 
    ```bash
-   echo "$ROS_DOMAIN_ID"
-   echo "$RMW_IMPLEMENTATION"
-   echo "$ROS_AUTOMATIC_DISCOVERY_RANGE"
-   echo "$ROS_STATIC_PEERS"
+   echo "$ROS_DOMAIN_ID $RMW_IMPLEMENTATION $ROS_AUTOMATIC_DISCOVERY_RANGE"
+   echo "${ROS_STATIC_PEERS-} ${FASTDDS_DEFAULT_PROFILES_FILE-}"
    ```
 
-   If any value is empty or different from the runbook baseline, source the
-   profile before launching that participant:
-
-   ```bash
-   MANYFORGE_ROOT="${MANYFORGE_ROOT:-${HOME}/workspaces/dev_ws/src/manyforge}"
-   source "${MANYFORGE_ROOT}/config/ros/isaac_lite6_trocar_foundationpose.env.sh"
-   ```
+   The domain and middleware must be the cell's everywhere.
 
 1. Check low-payload graph info before subscribing to raw image topics:
 

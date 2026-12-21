@@ -45535,10 +45535,34 @@
         ],
         "type": "object"
       },
-      "manyforge_link_SiteRosDiscoveryRead": {
+      "manyforge_link_SiteRosDiscovery": {
+        "enum": [
+          "this_host",
+          "listed_hosts",
+          "ros_default"
+        ],
+        "type": "string"
+      },
+      "manyforge_link_SiteRosMiddleware": {
+        "enum": [
+          "fast_dds",
+          "cyclone_dds",
+          "zenoh"
+        ],
+        "type": "string"
+      },
+      "manyforge_link_SiteRosRead": {
         "additionalProperties": false,
         "properties": {
-          "allowed_peers": {
+          "discovery": {
+            "$ref": "#/components/schemas/manyforge_link_SiteRosDiscovery"
+          },
+          "domain_id": {
+            "maximum": 255,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "hosts": {
             "items": {
               "type": "string"
             },
@@ -45546,11 +45570,12 @@
           },
           "interface": {
             "type": "string"
+          },
+          "middleware": {
+            "$ref": "#/components/schemas/manyforge_link_SiteRosMiddleware"
           }
         },
-        "required": [
-          "allowed_peers"
-        ],
+        "required": [],
         "type": "object"
       },
       "manyforge_link_SiteSettingsRead": {
@@ -45581,8 +45606,8 @@
             },
             "type": "array"
           },
-          "ros_discovery": {
-            "$ref": "#/components/schemas/manyforge_link_SiteRosDiscoveryRead"
+          "ros": {
+            "$ref": "#/components/schemas/manyforge_link_SiteRosRead"
           },
           "schema": {
             "type": "string"

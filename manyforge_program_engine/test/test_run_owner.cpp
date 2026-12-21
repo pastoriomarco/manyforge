@@ -1971,6 +1971,57 @@ TEST(RunStatus, ANewPendingAssessmentWithholdsResumeOnTheRecordedHold) {
   EXPECT_EQ(Member(arm, "resume_unavailable_reason"), Text("assessment_pending"));
 }
 
+TEST(RunStatus, ASecondOperatorStopBecomesResumableInEverySettlementOrder) {
+  // After the first pending assessment, the final scope (S), settled
+  // assessment (A) and submit result (R) can arrive on different turns.
+  for (const std::string_view order : {"SAR", "SRA", "ASR", "ARS", "RSA", "RAS"}) {
+    SCOPED_TRACE(std::string(order));
+    OwnerRig rig;
+    const auto first = rig.Submit("arm_move");
+    rig.OperatorStop({"arm_move"}, 2U);
+    ASSERT_EQ(Member(GroupRow(rig, "arm"), "resume_allowed"), CanonicalValue(true));
+    rig.Command(1U, "resume_motion",
+                {{"group_id", Text("arm")},
+                 {"expected_hold_revision", IntegerValue(2)},
+                 {"request_key", Text("0123456789abcdef0123456789abcd01")}});
+    rig.AnswerAttention();
+    ASSERT_EQ(rig.Sent("apply_operation_recovery").size(), 1U);
+    rig.Result(SentAt(rig, "apply_operation_recovery", 0)->request_id,
+               {{"result", Obj({{"accepted", CanonicalValue(true)}})}});
+    ASSERT_EQ(rig.Sent("release_program_selection").size(), 1U);
+    rig.engine.Answer(SentAt(rig, "release_program_selection", 0)->request_id);
+    rig.engine.Settle();
+    ASSERT_TRUE(rig.progress.ended.contains(1U));
+    ASSERT_FALSE(rig.progress.ended[1U].has_value());
+    rig.Scope({}, {}, 3U);
+    ASSERT_EQ(rig.Submits("arm_move"), 2U);
+    const auto second = rig.Submit("arm_move");
+    ASSERT_NE(second, first);
+    rig.Accept(second);
+    rig.engine.Settle();
+
+    rig.Scope({"arm_move"}, {"arm_move"}, 4U, "none", {}, {}, {}, 4);
+    rig.Assessment(second, "stopped", "ordinary_operator_stop", true, 4);
+    EXPECT_EQ(Member(GroupRow(rig, "arm"), "resume_allowed"), CanonicalValue(false));
+    for (const char step : order) {
+      if (step == 'S')
+        rig.Scope({"arm_move"}, {}, 4U, "none", {}, {}, {}, 4);
+      else if (step == 'A')
+        rig.Assessment(second, "stopped", "ordinary_operator_stop", false, 4);
+      else
+        rig.Result(second, {{"outcome", Text("interrupted")}});
+    }
+
+    ASSERT_NE(rig.Hold("arm_move"), nullptr);
+    EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "held");
+    const auto arm = GroupRow(rig, "arm");
+    EXPECT_EQ(Member(arm, "state"), Text("held"));
+    EXPECT_EQ(Member(arm, "resume_allowed"), CanonicalValue(true));
+    EXPECT_TRUE(Member(arm, "resume_unavailable_reason").is_null());
+    EXPECT_EQ(rig.Submits("arm_move"), 2U);
+  }
+}
+
 
 // A group's row carries its own Kernel release block (F3
 // `group_release_block_reasons`): an admission pending for the arm's node

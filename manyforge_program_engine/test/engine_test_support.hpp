@@ -440,6 +440,13 @@ class RecordingObserver final : public RunObserver {
   void OnLeafEntered(const NodeAttempt &attempt) override {
     entered.push_back(attempt);
   }
+  void OnLeafWaiting(const NodeAttempt &attempt) override { waiting.push_back(attempt); }
+  void OnLeafHistoryFacts(const NodeAttempt &attempt, const LeafHistoryFacts &facts) override {
+    if (facts.changed_values)
+      changed_values.push_back(attempt);
+    if (facts.matched_when_armed)
+      matched_when_armed.push_back(attempt);
+  }
   void OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end,
                       const bool ended_by_parent,
                       const NodeFailure *failure, AttemptInputs *) override {
@@ -461,6 +468,12 @@ class RecordingObserver final : public RunObserver {
   std::uint64_t events{0U};
   std::uint64_t tick_starts{0U};
   std::vector<NodeAttempt> entered;
+  /// OD-673: each time an attempt was left waiting.
+  std::vector<NodeAttempt> waiting;
+  /// OD-673: each attempt whose own result write changed a stored value.
+  std::vector<NodeAttempt> changed_values;
+  /// OD-673: each attempt whose I/O watch matched when armed.
+  std::vector<NodeAttempt> matched_when_armed;
   std::vector<Finished> finished;
   std::vector<std::pair<std::string, NodeFailure>> composite_failures;
   std::optional<TreeEnd> tree_end;

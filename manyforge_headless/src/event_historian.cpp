@@ -879,6 +879,8 @@ AsyncEventHistorian::AsyncEventHistorian(
   Require(commit_gap_.count() >= 0 && commit_gap_ <= std::chrono::seconds(1),
           "historian_configuration_invalid", "commit_gap",
           core::ProblemKind::out_of_range);
+  in_flight_.reserve(kMaximumHistorianBatchEvents);
+  spent_.reserve(kMaximumHistorianBatchEvents);
   work_wake_fd_ = ::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK);
   Require(work_wake_fd_ >= 0, "historian_internal_failure", "work_wake",
           core::ProblemKind::unavailable);
@@ -992,12 +994,16 @@ bool AsyncEventHistorian::EnqueueLocked(HistorianEvent &&event) {
   Require(accepting_, "historian_closed", "historian.queue",
           core::ProblemKind::not_allowed);
   if (queued_ids_.contains(event.event_id)) {
-    // Rare path: only a repeated identity walks the queue to compare content.
-    const auto duplicate =
-        std::find_if(queue_.begin(), queue_.end(), [&event](const auto &queued) {
-          return queued.event_id == event.event_id;
-        });
-    Require(duplicate != queue_.end(), "historian_internal_failure",
+    // Rare path: only a repeated identity walks the queue (and the batch in
+    // flight, read only here and by the writer) to compare content.
+    const auto same = [&event](const auto &queued) { return queued.event_id == event.event_id; };
+    const HistorianEvent *duplicate = nullptr;
+    if (const auto queued = std::find_if(queue_.begin(), queue_.end(), same); queued != queue_.end())
+      duplicate = &*queued;
+    else if (const auto flying = std::find_if(in_flight_.begin(), in_flight_.end(), same);
+             flying != in_flight_.end())
+      duplicate = &*flying;
+    Require(duplicate != nullptr, "historian_internal_failure",
             "historian.queue", core::ProblemKind::integrity_failed);
     // The same content: every member, the payload by its encoded bytes.
     Require(duplicate->component == event.component &&
@@ -1015,7 +1021,7 @@ bool AsyncEventHistorian::EnqueueLocked(HistorianEvent &&event) {
   // which ordinary records never fill.
   const auto limit =
       queue_capacity_ + (IsHistorianStopRecord(event) ? core::kJournalQueueStopReserve : 0U);
-  if (queue_.size() >= limit) {
+  if (queue_.size() + in_flight_.size() >= limit) {
     if (event.operation_sequence != 0U) {
       // The writer cannot drain between observing full and arming the edge.
       awaiting_queue_limit_ = limit;
@@ -1043,7 +1049,7 @@ AsyncHistorianHealth AsyncEventHistorian::Health() const {
       accepting_,
       health_generation_,
       error_,
-      queue_.size(),
+      queue_.size() + in_flight_.size(),
       queue_capacity_ + core::kJournalQueueStopReserve,
       write_in_flight_,
       accepted_count_,
@@ -1107,12 +1113,23 @@ void AsyncEventHistorian::MarkLossLocked(core::ErrorDTO error) {
 
 void AsyncEventHistorian::Run() {
   LowerWriterThreadPriority();
+  // What a Stop with a failing store drops: freed once the lock is released
+  // (declared before it, so destroyed after it).
+  std::deque<HistorianEvent> discarded;
+  std::unordered_set<std::string> discarded_ids;
   std::unique_lock lock(mutex_);
   const auto work = [this]() {
     return stop_requested_ || unlogged_loss_.has_value() || operation_loss_unobserved_ ||
            !queue_.empty();
   };
   while (true) {
+    // The last batch's records, freed outside the lock (its bookkeeping, the
+    // queue-full end and the room decision, was done under it).
+    if (!spent_.empty()) {
+      lock.unlock();
+      spent_.clear();
+      lock.lock();
+    }
     // OD-589: a store whose owner returns its written watermark is serviced
     // here even when idle: the work wake and the reply descriptor in one
     // poll, outside the lock; no reply queue (the latest W only).
@@ -1187,9 +1204,18 @@ void AsyncEventHistorian::Run() {
                             [this]() { return stop_requested_; });
     }
     write_in_flight_ = true;
+    // The batch is moved, not copied, into the writer's own buffer (reserved
+    // at construction): under the lock only pointers change hands, so a
+    // producer never waits for a copy of payloads. Its records still count
+    // against the queue's capacity and keep their identities in
+    // `queued_ids_` until confirmed; an unconfirmed tail goes back to the
+    // queue's front, in order.
     const auto count = std::min(queue_.size(), kMaximumHistorianBatchEvents);
-    const std::vector<HistorianEvent> batch(
-        queue_.begin(), queue_.begin() + static_cast<std::ptrdiff_t>(count));
+    for (std::size_t index = 0U; index < count; ++index) {
+      in_flight_.push_back(std::move(queue_.front()));
+      queue_.pop_front();
+    }
+    const std::span<const HistorianEvent> batch(in_flight_);
     // Losses are counted when they happen, before later events are written;
     // the store may use the cumulative value only to mark coverage uncertain.
     const auto delivery_loss = overflow_count_ + delivery_failure_count_;
@@ -1228,10 +1254,7 @@ void AsyncEventHistorian::Run() {
     std::optional<core::ErrorDTO> store_failure;
     if (result.failure) store_failure = StoreFailure(result.failure);
     for (std::size_t index = 0; index < written + dropped; ++index) {
-      if (!queue_.empty() && queue_.front().event_id == batch[index].event_id) {
-        queued_ids_.erase(queue_.front().event_id);
-        queue_.pop_front();
-      }
+      queued_ids_.erase(batch[index].event_id);
       // AppendBatch confirms only its successful prefix, including records
       // already stored. Its positions are unrelated to the store's row ids.
       // Journal positions may be sparse. A dropped row breaks this chain
@@ -1268,11 +1291,18 @@ void AsyncEventHistorian::Run() {
         Advance(delivered_count_);
       }
     }
+    // What the store did not confirm waits, in order, for the next commit.
+    for (std::size_t index = batch.size(); index > written + dropped; --index)
+      queue_.push_front(std::move(in_flight_[index - 1U]));
+    // The confirmed and dropped records go to the spare buffer (both keep
+    // their room); their payloads are freed at the next iteration's start,
+    // outside the lock, once this batch's bookkeeping is done.
+    in_flight_.swap(spent_);
     // OD-215: "queue full" ends once the queue is empty, whether or not the
     // batch was written (a store failing for another reason cannot hold the
     // disk check's stop).
     if (queue_.empty()) queue_full_ = false;
-    const bool room = queue_.size() < awaiting_queue_limit_;
+    const bool room = queue_.size() + in_flight_.size() < awaiting_queue_limit_;
     if (room) awaiting_queue_limit_ = 0U;
     if (room || queue_.empty() || committed_operation_sequence_.load() != committed_before ||
         chain_failure_.has_value() != failure_before) {
@@ -1314,8 +1344,8 @@ void AsyncEventHistorian::Run() {
     MarkLossLocked(*store_failure);
     idle_condition_.notify_all();
     if (stop_requested_) {
-      queue_.clear();
-      queued_ids_.clear();
+      discarded.swap(queue_);  // freed after the lock is released
+      discarded_ids.swap(queued_ids_);
       idle_condition_.notify_all();
       break;
     }
@@ -1324,6 +1354,8 @@ void AsyncEventHistorian::Run() {
   }
   write_in_flight_ = false;
   idle_condition_.notify_all();
+  lock.unlock();
+  spent_.clear();  // the last batch's records, outside the lock
 }
 
 } // namespace manyforge::headless

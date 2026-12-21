@@ -417,7 +417,7 @@ export interface ProgramNodeCountRow {
   lastFinishedUtcNs: string;
 }
 
-/** The counts of a run's instant nodes in one window (a count row, or a flight recorder's `counts`). */
+/** The counted repeats of a run's nodes in one window (a count row, or a flight recorder's `counts`; OD-673). */
 export interface ProgramNodeCounts {
   fromUtcNs: string;
   toUtcNs: string;

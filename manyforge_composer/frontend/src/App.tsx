@@ -2,6 +2,7 @@ import { LANE_LABELS } from './types/deploymentLanes';
 import { useReferenceValidation } from './hooks/useReferenceValidation';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DirectControlMotionStatus } from './types/robotControl';
+import type { RosDiscoveryStatus } from './types/api';
 import type { CSSProperties } from 'react';
 
 import { displayApplyId } from './api/applicationIdentity';
@@ -142,6 +143,26 @@ import {
   WORKBENCH_DIVIDER_WIDTH,
   inspectorWidthMax as centeredInspectorWidthMax,
 } from './state/workbenchLayout';
+
+const ROS_MIDDLEWARE_LABELS: Record<string, string> = {
+  rmw_fastrtps_cpp: 'Fast DDS',
+  rmw_fastrtps_dynamic_cpp: 'Fast DDS',
+  rmw_cyclonedds_cpp: 'Cyclone DDS',
+  rmw_zenoh_cpp: 'Zenoh',
+};
+
+/** The header badge: the session's ROS middleware, domain and discovery. */
+function rosDiscoveryLabel(status: RosDiscoveryStatus): string {
+  const discovery = {
+    this_host: 'this host only',
+    listed_hosts: `${status.hosts.join(', ')} on ${status.interface ?? ''}`,
+    ros_default: status.rmw === 'rmw_zenoh_cpp'
+      ? 'ROS default (router listens on all interfaces; no multicast scouting)'
+      : 'whole subnet (ROS default)',
+    manual: 'manual ROS settings',
+  }[status.discovery];
+  return `${ROS_MIDDLEWARE_LABELS[status.rmw] ?? status.rmw} · domain ${status.domainId} · ${discovery}`;
+}
 
 function isNotFound(error: unknown): boolean {
   return error instanceof ApiError && error.status === 404;
@@ -1472,9 +1493,7 @@ export default function App() {
     : `${deploymentStatus.accessibleLabel}. ${deploymentStatus.detail}`;
   const componentsStatus = componentsTabStatus(cellState);
   const discovery = health.status === 'ready' ? health.data.rosDiscovery : undefined;
-  const discoveryLabel = discovery?.scope === 'peers'
-    ? `Peers: ${discovery.peers.join(', ')} on ${discovery.interface}`
-    : discovery?.scope === 'manual' ? 'Manual env override' : 'This host only (loopback)';
+  const discoveryLabel = discovery === undefined ? '' : rosDiscoveryLabel(discovery);
   // New/Save/Save as/Load act on the whole Scenario in every workspace.
   const scenarioCommands = (
     <ScenarioDocumentCommands
@@ -1519,7 +1538,9 @@ export default function App() {
           )}
           {discovery !== undefined && (
             <span className="ros-discovery-badge"
-              title={`${discoveryLabel} · ${discovery.rmw} · SHM ${discovery.shm}`}>
+              title={`ROS ${discovery.rmw}, domain ${discovery.domainId}: ${discoveryLabel}`
+                + (discovery.peers.length > 0 ? ` (${discovery.peers.join(', ')})` : '')
+                + ` · SHM ${discovery.shm} · restart ManyForge to change`}>
               {discoveryLabel}
             </span>
           )}

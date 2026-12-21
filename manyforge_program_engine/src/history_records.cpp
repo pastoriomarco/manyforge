@@ -862,14 +862,15 @@ HistoryRecorder::HistoryRecorder(RecordSubmitter &records, const MonotonicClock 
       log_(log),
       application_start_id_(std::move(application_start_id)) {}
 
-void HistoryRecorder::OpenRun(const RunId run, std::vector<CountedNode> counted) {
-  std::sort(counted.begin(), counted.end(),
-            [](const CountedNode &a, const CountedNode &b) { return a.node_instance_id < b.node_instance_id; });
+void HistoryRecorder::OpenRun(const RunId run, std::vector<RunLeaf> leaves) {
+  std::sort(leaves.begin(), leaves.end(),
+            [](const RunLeaf &a, const RunLeaf &b) { return a.node_instance_id < b.node_instance_id; });
   RunRecords records;
-  records.counts.reserve(counted.size());
-  records.index.reserve(counted.size());
-  records.ran.reserve(counted.size());
-  for (auto &node : counted) {
+  records.counts.reserve(leaves.size());
+  records.last.resize(leaves.size());
+  records.index.reserve(leaves.size());
+  records.ran.reserve(leaves.size());
+  for (auto &node : leaves) {
     records.index.emplace(node.node_instance_id, records.counts.size());
     NodeCountFacts row;
     row.node_instance_id = std::move(node.node_instance_id);
@@ -905,7 +906,33 @@ void HistoryRecorder::CloseOpen(const std::size_t slot) {
   --open_count_;
 }
 
-void HistoryRecorder::AttemptFinished(AttemptRecordFacts facts, const bool counted) {
+namespace {
+
+/// OD-673: an error as two attempts' outcomes are compared: whole, without
+/// its reference (each error the engine makes carries its own). Failure path
+/// only; allocates.
+[[nodiscard]] CanonicalValue ErrorOutcome(const std::optional<TypedError> &error) {
+  if (!error.has_value() || error->empty())
+    return CanonicalValue();
+  CanonicalValue value = ErrorValue(*error);
+  if (!value.is_object())
+    return value;
+  CanonicalValue::Object members = std::move(value).take_object();
+  std::erase_if(members, [](const auto &member) { return member.first == "reference"; });
+  return CanonicalValue(std::move(members));
+}
+
+/// The same values read: the resolved parameters, the keys read and where
+/// each sourced value came from. Compares in place; allocates nothing.
+[[nodiscard]] bool SameInputs(const AttemptInputs *a, const AttemptInputs *b) {
+  if (a == nullptr || b == nullptr)
+    return a == b;
+  return a->parameters == b->parameters && a->blackboard == b->blackboard && a->origins == b->origins;
+}
+
+}  // namespace
+
+void HistoryRecorder::AttemptFinished(AttemptRecordFacts facts, const bool instant, AttemptInputs *inputs) {
   const Nanoseconds now = clock_.Now();
   const std::int64_t wall = utc_();
   std::pair<Nanoseconds, std::int64_t> started{now, wall};
@@ -924,16 +951,27 @@ void HistoryRecorder::AttemptFinished(AttemptRecordFacts facts, const bool count
     facts.duration_ms = 0.0;
   const auto run = runs_.find(facts.attempt.program_run_id);
   RunRecords *records = run != runs_.end() ? &run->second : nullptr;
-  // OD-455: a counted kind that succeeded, or failed (Q1 B), is counted;
-  // every other attempt gets its batch entry.
   const bool succeeded = facts.outcome == link::P4AttemptOutcome::succeeded;
   std::size_t counted_index = 0U;
-  bool count = false;
-  if (records != nullptr && counted && (succeeded || facts.outcome == link::P4AttemptOutcome::failed))
+  LastRecorded *last = nullptr;
+  if (records != nullptr)
     if (const auto index = records->index.find(facts.attempt.node_instance_id); index != records->index.end()) {
       counted_index = index->second;
-      count = true;
+      last = &records->last[counted_index];
     }
+  // OD-673: an instant attempt that succeeded or failed with its node's
+  // previous recorded outcome is counted; every other attempt gets its batch
+  // entry, and once the writer admitted it, it is its node's previous
+  // recorded attempt. An entry refused or lost at admission leaves none, so
+  // the next attempt is recorded.
+  const bool count = last != nullptr && instant && last->present &&
+                     (succeeded || facts.outcome == link::P4AttemptOutcome::failed) &&
+                     last->outcome == facts.outcome && last->detail == facts.detail &&
+                     SameInputs(inputs, last->inputs.get()) &&
+                     (facts.error.has_value() ? !last->error.is_null() && ErrorOutcome(facts.error) == last->error
+                                              : last->error.is_null());
+  if (!count && instant && inputs != nullptr)
+    facts.resolved_inputs = std::make_shared<AttemptInputs>(std::move(*inputs));
   if (count) {
     NodeCountFacts &node = records->counts[counted_index];
     if (node.succeeded + node.failed == 0U) {
@@ -946,10 +984,21 @@ void HistoryRecorder::AttemptFinished(AttemptRecordFacts facts, const bool count
     ++(succeeded ? node.succeeded : node.failed);
     node.last_finished_ns = now;
     node.last_finished_utc_ns = wall;
-  } else if (auto why = AttemptRefusal(facts)) {
-    Refused("node attempt", *why);
   } else {
-    records_.SubmitAttempt(facts);
+    bool admitted = false;
+    if (auto why = AttemptRefusal(facts))
+      Refused("node attempt", *why);
+    else
+      admitted = records_.SubmitAttempt(facts);
+    if (last != nullptr) {
+      last->present = admitted;
+      if (admitted) {
+        last->outcome = facts.outcome;
+        last->detail = facts.detail;
+        last->error = ErrorOutcome(facts.error);
+        last->inputs = facts.resolved_inputs;
+      }
+    }
   }
   if (records == nullptr)
     return;

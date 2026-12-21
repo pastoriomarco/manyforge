@@ -10,6 +10,13 @@ name: manyforge-image
 # runs workflow_run from this file on the default branch) and builds exactly
 # that tagged commit. Rerun by hand on the tag with
 #   gh workflow run manyforge-image.yml --ref vX.Y.Z
+# A release candidate is started by hand on dev:
+#   gh workflow run manyforge-image.yml --ref dev
+# It builds the dispatched dev commit FROM the manyforge-ros:inputs-<hash>
+# image of that commit (which must already be published by ros-image; nothing
+# builds ROS here) and publishes manyforge:dev-<12-char sha> and
+# manyforge-handeye:dev-<12-char sha> only: never the VERSION tag or latest.
+# A run on any other branch is refused.
 on:
   workflow_run:
     workflows: [ros-image]
@@ -43,30 +50,48 @@ jobs:
       image: ${{ steps.key.outputs.image }}
       version: ${{ steps.key.outputs.version }}
       sha: ${{ steps.key.outputs.sha }}
+      tag: ${{ steps.key.outputs.tag }}
       ros_image: ${{ steps.ros.outputs.ros_image }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
-      # The release tag vVERSION must name exactly the commit checked out.
+      # Release: the tag vVERSION must name exactly the commit checked out, and
+      # the image tag is VERSION. Candidate (a manual run on dev): the image tag
+      # is dev-<12-char sha> of the commit checked out. Any other manual branch
+      # run is refused.
       - id: key
         env:
           TAG: ${{ github.event.workflow_run.head_branch || github.ref_name }}
           SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
           version=$(<VERSION)
-          if [[ "$TAG" != "v$version" ]] ||
-              ! git fetch --quiet --no-tags --depth=1 origin "+refs/tags/$TAG:refs/tags/$TAG" ||
-              [[ $(git rev-parse "refs/tags/$TAG^{commit}") != "$SHA" ]]; then
-            echo "Run this workflow on the release tag v$version; $TAG is not that tag at $SHA." >&2
-            exit 1
+          if [[ "$EVENT" == workflow_dispatch && "$GITHUB_REF" == refs/heads/* ]]; then
+            if [[ "$GITHUB_REF" != refs/heads/dev ]]; then
+              echo "Run this workflow on dev (release candidate) or on the release tag v$version; $GITHUB_REF is neither." >&2
+              exit 1
+            fi
+            tag="dev-${SHA:0:12}"
+            ros_tag=$(scripts/ci/ros-image-inputs.sh)
+          else
+            if [[ "$TAG" != "v$version" ]] ||
+                ! git fetch --quiet --no-tags --depth=1 origin "+refs/tags/$TAG:refs/tags/$TAG" ||
+                [[ $(git rev-parse "refs/tags/$TAG^{commit}") != "$SHA" ]]; then
+              echo "Run this workflow on the release tag v$version; $TAG is not that tag at $SHA." >&2
+              exit 1
+            fi
+            tag=$version
+            ros_tag=$version
           fi
           {
             echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/manyforge"
             echo "version=$version"
             echo "sha=$SHA"
+            echo "tag=$tag"
+            echo "ros_tag=$ros_tag"
           } | tee -a "$GITHUB_OUTPUT"
 
       - uses: docker/login-action@v3
@@ -78,11 +103,15 @@ jobs:
       - id: ros
         env:
           ROS: ghcr.io/${{ github.repository_owner }}/manyforge-ros
-          VERSION: ${{ steps.key.outputs.version }}
+          ROS_TAG: ${{ steps.key.outputs.ros_tag }}
         run: |
           set -euo pipefail
           ros=${ROS,,}
-          digest=$(docker buildx imagetools inspect "$ros:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          if ! manifest=$(docker buildx imagetools inspect "$ros:$ROS_TAG" --format '{{json .Manifest}}'); then
+            echo "The ROS image $ros:$ROS_TAG is not published. Wait for ros-image to finish for this commit (or run it), then start this workflow again." >&2
+            exit 1
+          fi
+          digest=$(jq -r .digest <<< "$manifest")
           [[ "$digest" == sha256:* ]]
           echo "ros_image=$ros@$digest" | tee -a "$GITHUB_OUTPUT"
 
@@ -264,15 +293,15 @@ jobs:
         id: publish-handeye
         env:
           IMAGE: ${{ needs.inputs.outputs.image }}-handeye
-          VERSION: ${{ needs.inputs.outputs.version }}
+          TAG: ${{ needs.inputs.outputs.tag }}
         run: |
           set -euo pipefail
           sources=()
           for digest in "$RUNNER_TEMP"/handeye-digests/*; do
             sources+=("$IMAGE@sha256:$(basename "$digest")")
           done
-          docker buildx imagetools create --tag "$IMAGE:$VERSION" "${sources[@]}"
-          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          docker buildx imagetools create --tag "$IMAGE:$TAG" "${sources[@]}"
+          digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' | jq -r .digest)
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - uses: actions/attest-build-provenance@v2
@@ -285,6 +314,7 @@ jobs:
         env:
           IMAGE: ${{ needs.inputs.outputs.image }}
           VERSION: ${{ needs.inputs.outputs.version }}
+          TAG: ${{ needs.inputs.outputs.tag }}
           ROS_IMAGE: ${{ needs.inputs.outputs.ros_image }}
           REVISION: ${{ needs.inputs.outputs.sha }}
           SOURCE: ${{ github.server_url }}/${{ github.repository }}
@@ -294,19 +324,19 @@ jobs:
           for digest in "$RUNNER_TEMP"/digests/*; do
             sources+=("$IMAGE@sha256:$(basename "$digest")")
           done
-          docker buildx imagetools create --tag "$IMAGE:$VERSION" \
+          docker buildx imagetools create --tag "$IMAGE:$TAG" \
             --annotation "index:org.opencontainers.image.source=$SOURCE" \
             --annotation "index:org.opencontainers.image.revision=$REVISION" \
             --annotation "index:org.opencontainers.image.version=$VERSION" \
             --annotation "index:org.opencontainers.image.base.name=$ROS_IMAGE" \
             "${sources[@]}"
-          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' | jq -r .digest)
+          digest=$(docker buildx imagetools inspect "$IMAGE:$TAG" --format '{{json .Manifest}}' | jq -r .digest)
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           {
             echo "### ManyForge image"
             echo
             echo "- Image: \`$IMAGE@$digest\`"
-            echo "- Release tag: \`$IMAGE:$VERSION\` (commit \`$REVISION\`)"
+            echo "- Tag: \`$IMAGE:$TAG\` (commit \`$REVISION\`, VERSION $VERSION)"
             echo "- Built FROM: \`$ROS_IMAGE\`"
             echo
             echo '```'

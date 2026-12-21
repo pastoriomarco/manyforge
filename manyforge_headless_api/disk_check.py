@@ -240,11 +240,21 @@ class DiskRecordsCheck:
         for writer, full in ((OPERATION_JOURNAL, journal_full), (EVENT_HISTORY, history_full)):
             folder = next((item for item in self._folders if item.writer == writer), None)
             if full and folder is not None:
-                return self._details(
-                    "queue_full", folder, self._free.get(writer), writer,
-                    f"Disk not taking records: {_WRITER_TEXT[writer]} could not write its "
-                    f"records ({folder.path}). Check the disk.",
+                # History's queue is full only when a record overflowed it
+                # (`historian_queue_overflow`): records arrived faster than
+                # they were written, from a stalled disk or from the cell's
+                # record rate; the text names both. A full disk is the floor
+                # rule above.
+                headline = (
+                    "History fell behind: records arrived faster than "
+                    f"{_WRITER_TEXT[writer]} could write them ({folder.path}). The disk "
+                    "may have stalled, or the cell is recording faster than History can "
+                    "write. The alarm clears once they are written; then press Execute."
+                    if writer == EVENT_HISTORY
+                    else f"Disk not taking records: {_WRITER_TEXT[writer]} could not write its "
+                    f"records ({folder.path}). Check the disk."
                 )
+                return self._details("queue_full", folder, self._free.get(writer), writer, headline)
         return None
 
     def _details(

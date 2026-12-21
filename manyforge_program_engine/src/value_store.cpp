@@ -761,8 +761,10 @@ std::variant<PreparedWrite, NodeFailure> ValueStore::PrepareResultWrite(
   return prepared;
 }
 
-std::optional<NodeFailure> ValueStore::CommitAtResult(PreparedWrite write) {
+std::optional<NodeFailure> ValueStore::CommitAtResult(PreparedWrite write, bool *changed_values) {
   pending_.erase(write.write_id);
+  if (changed_values != nullptr)
+    *changed_values = false;
   const auto commit_refused = [&](TypedError refusal) -> NodeFailure {
     // The host may already have admitted values the register refused.
     if (write.frame.has_value() && publisher_ != nullptr)
@@ -796,6 +798,12 @@ std::optional<NodeFailure> ValueStore::CommitAtResult(PreparedWrite write) {
   std::set<std::string, std::less<>> changed;
   for (auto &item : write.writes) {
     changed.insert(item.key);
+    if (changed_values != nullptr && !*changed_values) {
+      const auto current = values_.find(item.key);
+      *changed_values = item.value.has_value()
+                            ? current == values_.end() || !(current->second.value == *item.value)
+                            : current != values_.end();
+    }
     if (item.value.has_value()) {
       NoteText(item.key, *item.value);
       values_[item.key] = ValueRecord{std::move(*item.value), write.origin};

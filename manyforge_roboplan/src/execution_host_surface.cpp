@@ -1309,7 +1309,10 @@ ReplyOutcome ExecutionCommandSurface::IoWatchResponse(
       return RefuseKernel(observed.error());
     const auto registration = typed_values::WriteIoWatchRegistration(fbb, registered.value());
     const auto result = typed_values::WriteIoWatchResult(fbb, observed.value());
-    return Ok(link::Reply::register_io_watch, link::CreateRegisterIoWatchReply(fbb, registration, result));
+    // OD-673: the arm's own fact, kept by the watch at its registration (a
+    // match by a sample after it is not it).
+    return Ok(link::Reply::register_io_watch,
+              link::CreateRegisterIoWatchReply(fbb, registration, result, observed.value().matched_when_armed));
   }
   if (command.kind == CommandKind::kReadIoWatch) {
     const auto observed =

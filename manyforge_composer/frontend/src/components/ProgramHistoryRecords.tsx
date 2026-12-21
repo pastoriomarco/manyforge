@@ -5,9 +5,10 @@ import type {
   ProgramNodeCounts,
 } from '../types/headless';
 
-// OD-455: History's two Program record kinds. Instant nodes (Timer, Check
-// condition, Set value, Check value) are counted per node and window, not
-// recorded per attempt; a run's last 200 attempts are kept in memory and
+// OD-455, OD-673: History's two Program record kinds. An attempt that
+// completed in the engine step it started and repeated its node's previous
+// recorded outcome is counted per node and window (number, first and last
+// time), not recorded again; a run's last 200 attempts are kept in memory and
 // saved as a flight recorder at a failure, failure pause, Stop, Halt or cell
 // latch, where it opens a failure capture.
 

@@ -84,11 +84,13 @@ Composer:
 ./scripts/compose-dev.sh start --project examples/sim_ur10e_pick_and_place.scenario
 ```
 
-The workbench uses host networking so DDS can discover the Isaac endpoints.
-Use the same `ROS_DOMAIN_ID` (default 0) on both machines and leave
-`ROS_AUTOMATIC_DISCOVERY_RANGE` unset or `SUBNET` when Isaac runs on another
-host; export these in the shell that runs `start` (see
-[ROS and DDS](DEVELOPMENT_WORKBENCH.md#ros-and-dds)).
+The workbench uses host networking so ROS can discover the Isaac endpoints.
+With the default plain ROS discovery, Isaac on this host or on another host
+of the subnet is found with nothing to set, as long as both use the same
+middleware and domain. A cell restricted for production uses `this_host`
+(Isaac on this host) or `listed_hosts` with the Isaac host in `ros.hosts`
+and the printed peer kit sourced on the Isaac machine (see
+[ROS middleware and discovery](DEVELOPMENT_WORKBENCH.md#ros-and-dds)).
 
 A simulation that is not playing never blocks Enable, Activate or Execute.
 Simulated robots and tools keep their lifecycle with the reason **Simulation
@@ -107,7 +109,7 @@ own reported states.
 Isaac Sim's ROS 2 bridge uses the ROS libraries bundled with Isaac Sim when no
 ROS installation is sourced. Set the distribution, the middleware and the
 library path in the shell that starts Isaac Sim, with the same middleware and
-domain as the workbench ([Choosing the ROS middleware](DEVELOPMENT_WORKBENCH.md#choosing-the-ros-middleware)):
+domain as the workbench ([ROS middleware and discovery](DEVELOPMENT_WORKBENCH.md#ros-and-dds)):
 
 ```bash
 export ROS_DISTRO=jazzy
@@ -116,6 +118,10 @@ export ROS_DOMAIN_ID=0
 export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:$HOME/isaac-sim/exts/isaacsim.ros2.bridge/jazzy/lib
 ./isaac-sim.sh
 ```
+
+With `listed_hosts`, `source <peer kit>/ros.env.sh` in that shell instead of
+the `RMW_IMPLEMENTATION` and `ROS_DOMAIN_ID` lines: it also names this host
+as the discovery peer.
 
 Without the library path the bridge does not start (Isaac's log shows
 `ROS2 Bridge startup failed`), the Simulation Interfaces extension fails with
@@ -281,6 +287,10 @@ Setup and checks: [`ASSISTANT_E2E_COOKBOOK.md`](ASSISTANT_E2E_COOKBOOK.md).
 - **Docker**: Docker Engine. Building the image (`build`) also needs BuildKit
   and the Compose v2 plugin (`docker compose ...`, not the legacy
   `docker-compose`); `pull` and `start` do not.
+- **UDP buffers**: raise `net.core.rmem_max` and `net.core.wmem_max` to
+  4 MiB (`/etc/sysctl.d/60-manyforge-ros.conf`) so ROS discovery does not
+  stall while components start
+  ([Host UDP buffers](DEVELOPMENT_WORKBENCH.md#host-udp-buffers)).
 - **GPU**: not required by ManyForge. A local model server for the AI
   assistant usually needs one; it runs outside ManyForge.
 - **RAM**: 16 GB minimum for the C++ build; lower `MANYFORGE_DEV_BUILD_JOBS`

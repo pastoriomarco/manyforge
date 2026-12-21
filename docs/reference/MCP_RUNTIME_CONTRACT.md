@@ -3,7 +3,7 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py mcp
-  Last regenerated: 2026-12-20 19:12:55 UTC
+  Last regenerated: 2026-12-21 09:47:30 UTC
   Generator source: scripts/regen-public-contracts.py:gen_mcp_api
 -->
 
@@ -9921,7 +9921,7 @@ Schema definitions (`#/$defs/<name>` or `#/definitions/<name>` in the schemas be
 
 Read GET /api/site-settings. Site Settings
 
-Schema definitions (`#/$defs/<name>` or `#/definitions/<name>` in the schemas below) are in [Shared schemas](#shared-schemas): [`manyforge_link_SiteCoreDumpsRead`](#def-manyforge-link-sitecoredumpsread), [`manyforge_link_SiteRosDiscoveryRead`](#def-manyforge-link-siterosdiscoveryread), [`manyforge_link_SiteSettingsRead`](#def-manyforge-link-sitesettingsread).
+Schema definitions (`#/$defs/<name>` or `#/definitions/<name>` in the schemas below) are in [Shared schemas](#shared-schemas): [`manyforge_link_SiteCoreDumpsRead`](#def-manyforge-link-sitecoredumpsread), [`manyforge_link_SiteRosDiscovery`](#def-manyforge-link-siterosdiscovery), [`manyforge_link_SiteRosMiddleware`](#def-manyforge-link-siterosmiddleware), [`manyforge_link_SiteRosRead`](#def-manyforge-link-siterosread), [`manyforge_link_SiteSettingsRead`](#def-manyforge-link-sitesettingsread).
 
 ```json
 {
@@ -9967,8 +9967,8 @@ Schema definitions (`#/$defs/<name>` or `#/definitions/<name>` in the schemas be
         },
         "type": "array"
       },
-      "ros_discovery": {
-        "$ref": "#/definitions/manyforge_link_SiteRosDiscoveryRead"
+      "ros": {
+        "$ref": "#/definitions/manyforge_link_SiteRosRead"
       },
       "schema": {
         "type": "string"
@@ -72515,14 +72515,50 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
 }
 ```
 
-<a id="def-manyforge-link-siterosdiscoveryread"></a>
-### `manyforge_link_SiteRosDiscoveryRead`
+<a id="def-manyforge-link-siterosdiscovery"></a>
+### `manyforge_link_SiteRosDiscovery`
+
+```json
+{
+  "enum": [
+    "this_host",
+    "listed_hosts",
+    "ros_default"
+  ],
+  "type": "string"
+}
+```
+
+<a id="def-manyforge-link-siterosmiddleware"></a>
+### `manyforge_link_SiteRosMiddleware`
+
+```json
+{
+  "enum": [
+    "fast_dds",
+    "cyclone_dds",
+    "zenoh"
+  ],
+  "type": "string"
+}
+```
+
+<a id="def-manyforge-link-siterosread"></a>
+### `manyforge_link_SiteRosRead`
 
 ```json
 {
   "additionalProperties": false,
   "properties": {
-    "allowed_peers": {
+    "discovery": {
+      "$ref": "#/definitions/manyforge_link_SiteRosDiscovery"
+    },
+    "domain_id": {
+      "maximum": 255,
+      "minimum": 0,
+      "type": "integer"
+    },
+    "hosts": {
       "items": {
         "type": "string"
       },
@@ -72530,11 +72566,12 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
     },
     "interface": {
       "type": "string"
+    },
+    "middleware": {
+      "$ref": "#/definitions/manyforge_link_SiteRosMiddleware"
     }
   },
-  "required": [
-    "allowed_peers"
-  ],
+  "required": [],
   "type": "object"
 }
 ```
@@ -72571,8 +72608,8 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
       },
       "type": "array"
     },
-    "ros_discovery": {
-      "$ref": "#/definitions/manyforge_link_SiteRosDiscoveryRead"
+    "ros": {
+      "$ref": "#/definitions/manyforge_link_SiteRosRead"
     },
     "schema": {
       "type": "string"

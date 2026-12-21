@@ -1172,6 +1172,7 @@ def test_generated_zenoh_waits_for_the_router_container_and_stops_it_after_manag
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("RMW_IMPLEMENTATION", "rmw_zenoh_cpp")
     workbench = dev_workbench.Workbench(project_path=None, headless_port=1, composer_port=3, frontend_port=4)
+    workbench.ros_setting = dev_workbench.run_session.RosSetting(discovery="this_host")
     workbench.runtime_root.mkdir()
     directory = workbench.runtime_root / "ros-discovery"
     actions = []
@@ -1192,10 +1193,65 @@ def test_generated_zenoh_waits_for_the_router_container_and_stops_it_after_manag
     monkeypatch.setattr(workbench, "_stop_manager", lambda: actions.append("halt") or True)
     workbench._start_ros_discovery()
     assert workbench.ros_discovery_environment["ZENOH_SESSION_CONFIG_URI"] == str(directory / "client.json")
+    assert workbench.ros_discovery_environment["RMW_IMPLEMENTATION"] == "rmw_zenoh_cpp"
     with monkeypatch.context() as closing:
         closing.setattr(dev_workbench.os, "close", lambda fd: actions.append(("close", fd)))
         workbench.close()
     assert actions == [("listening", 123), "halt", (124, dev_workbench.signal.SIGTERM), ("close", 124)]
+
+
+@pytest.mark.parametrize(("middleware", "router"), [("zenoh", True), ("fast_dds", False), ("cyclone_dds", False)])
+def test_the_router_follows_the_sites_effective_middleware(
+    tmp_path: Path, monkeypatch: Any, capsys: Any, middleware: str, router: bool,
+) -> None:
+    """OD-672: the router is asked for when Zenoh is effective, whatever the launcher's own shell holds."""
+    monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path)
+    for key in (*dev_workbench.ros_discovery.MANUAL_VARIABLES, "MANYFORGE_DEV_ISAAC_HOST",
+                "RMW_IMPLEMENTATION", "ROS_DOMAIN_ID"):
+        monkeypatch.delenv(key, raising=False)
+    site = tmp_path / "site.json"
+    site.write_text(json.dumps({"schema": "manyforge.site.v4",
+                                "ros": {"middleware": middleware, "domain_id": 12, "discovery": "ros_default"}}))
+    workbench = dev_workbench.Workbench(project_path=None, headless_port=1, composer_port=3, frontend_port=4,
+                                        site_settings=site)
+    workbench.runtime_root.mkdir()
+    if router:
+        def router_started(_delay):
+            (workbench.runtime_root / "ros-discovery/router.pid").write_text("123\n")
+        monkeypatch.setattr(dev_workbench.time, "sleep", router_started)
+        monkeypatch.setattr(dev_workbench.os, "pidfd_open", lambda pid: pid + 1)
+        monkeypatch.setattr(dev_workbench.ros_discovery, "router_listening", lambda pid: True)
+        monkeypatch.setattr(dev_workbench.ros_discovery, "router_exited", lambda fd, timeout_ms=0: False)
+    workbench._start_ros_discovery()
+    output = capsys.readouterr().out
+    assert ("manyforge-zenoh-router-required" in output) is router
+    assert "ROS: rmw=" in output and "domain=12" in output
+    environment = workbench.ros_discovery_environment
+    assert environment["ROS_DOMAIN_ID"] == "12"
+    assert environment["ROS_AUTOMATIC_DISCOVERY_RANGE"] == "SUBNET"
+    workbench.zenoh_router = None
+
+
+def test_generated_variables_win_over_a_later_ros_setup(tmp_path: Path, monkeypatch: Any) -> None:
+    """The overlay import (`_ros_setup_environment`) may put ROS's SUBNET default into os.environ after the
+    configuration was generated; the Manager still gets the generated values."""
+    monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path)
+    for key in (*dev_workbench.ros_discovery.MANUAL_VARIABLES, "MANYFORGE_DEV_ISAAC_HOST",
+                "RMW_IMPLEMENTATION", "ROS_DOMAIN_ID"):
+        monkeypatch.delenv(key, raising=False)
+    workbench = dev_workbench.Workbench(project_path=None, headless_port=1, composer_port=3, frontend_port=4)
+    workbench.ros_setting = dev_workbench.run_session.RosSetting(discovery="this_host")
+    workbench.runtime_root.mkdir()
+    workbench._start_ros_discovery()
+    monkeypatch.setenv("ROS_AUTOMATIC_DISCOVERY_RANGE", "SUBNET")
+    spawned: dict[str, str] = {}
+    monkeypatch.setattr(dev_workbench.subprocess, "Popen",
+                        lambda command, env, preexec_fn: spawned.update(env) or SimpleNamespace())
+    workbench._spawn_manager(["manager"], environment={})
+    assert spawned["ROS_AUTOMATIC_DISCOVERY_RANGE"] == "SYSTEM_DEFAULT"
+    assert spawned["RMW_IMPLEMENTATION"] == "rmw_fastrtps_cpp"
+    assert spawned["ROS_DOMAIN_ID"] == "0"
+    assert spawned["FASTDDS_DEFAULT_PROFILES_FILE"].endswith("ros-discovery/fastdds.xml")
 
 
 def test_serve_waits_on_the_manager_and_reports_its_exit(tmp_path: Path, monkeypatch: Any) -> None:
@@ -1213,7 +1269,7 @@ def test_serve_waits_on_the_manager_and_reports_its_exit(tmp_path: Path, monkeyp
 
     def start() -> None:
         discovery_path = Path(workbench.ros_discovery_environment["MANYFORGE_ROS_DISCOVERY_STATUS"])
-        assert json.loads(discovery_path.read_text())["mode"] == "site-default"
+        assert json.loads(discovery_path.read_text())["discovery"] == "ros_default"  # The shipped default.
         workbench.manager = _FakeManager(observed, status=72, timeouts=1)
 
     monkeypatch.setattr(workbench, "start", start)

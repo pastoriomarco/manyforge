@@ -227,11 +227,28 @@ struct PendingEffect {
 /// One node attempt's action. A new object per attempt.
 struct AttemptInputs;
 
+/// OD-673: what the attempt's own action knows of how it completed, for
+/// History (RunOwner: recorded in full, or counted when identical).
+struct LeafHistoryFacts {
+  /// Its own result write changed a stored value (the commit's fact,
+  /// ValueStore::CommitAtResult): it acted.
+  bool changed_values{false};
+  /// Its I/O watch matched when the host armed it (RegisterIoWatchAccepted
+  /// `matched_when_armed`) and it completed on that match, no Halt between:
+  /// it waited for nothing, although its registration was a round trip.
+  bool matched_when_armed{false};
+  /// Its timed wait (a Timer) ran its whole duration and ended it: its
+  /// waiting is what it is for, compared like an outcome.
+  bool timed_wait_completed{false};
+};
+
 class LeafAction {
  public:
   virtual ~LeafAction() = default;
   /// Move from this view only at FinishLeaf, just before destroying the action.
   [[nodiscard]] virtual AttemptInputs *FinishedInputs() noexcept { return nullptr; }
+  /// OD-673: read at FinishLeaf, before the action is destroyed.
+  [[nodiscard]] virtual LeafHistoryFacts HistoryFacts() const noexcept { return {}; }
   /// Entry: resolve inputs from one snapshot (S2.2), send the one request.
   [[nodiscard]] virtual LeafStep Enter(LeafContext &context) = 0;
   /// One event that matched the leaf's wait, at its arrival, in arrival

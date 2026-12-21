@@ -121,7 +121,7 @@ class RecordsWriter final : public LogSink, public RecordSubmitter {
   void Line(core::LogSeverity severity, std::string_view code,
             std::string text) noexcept override;
   /// One finished node attempt (its facts, checked by HistoryRecorder).
-  void SubmitAttempt(const AttemptRecordFacts &attempt) noexcept override;
+  bool SubmitAttempt(const AttemptRecordFacts &attempt) noexcept override;
   /// One run event (started, finished, audit), stamped by its producer.
   void SubmitRunEvent(RunEventFacts &&event) noexcept override;
   /// One late trigger answer (D35), a batch entry like an attempt.

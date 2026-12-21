@@ -839,6 +839,8 @@ class FakeHost final : public EngineHost {
   std::optional<core::ErrorDTO> retirement_refusal;
   std::atomic<int> retirements{0};
   std::optional<engine_facts::WatchMet> io_watch_met;
+  /// OD-673: the Kernel's register_io_watch reply's `matched_when_armed`.
+  bool watch_matched_when_armed{false};
   std::optional<engine_facts::WatchMet> rule_watch_met;
   PneumaticPlan plan;
   std::optional<core::ErrorDTO> valve_refusal;
@@ -977,8 +979,9 @@ class FakeHost final : public EngineHost {
         const auto registration_id = b.CreateString(std::to_string(id));
         const auto scope = link::CreateIoWatchScope(b, kRun, link::CreateNodeAddress(b, 1U, b.CreateString("n1")));
         const auto registration = link::CreateIoWatchRegistration(b, generation, registration_id, scope);
-        const auto result = link::CreateIoWatchResult(b, link::IoWatchState::pending);
-        return ok(link::CreateRegisterIoWatchReply(b, registration, result).Union());
+        const auto result = link::CreateIoWatchResult(
+            b, watch_matched_when_armed ? link::IoWatchState::matched : link::IoWatchState::pending);
+        return ok(link::CreateRegisterIoWatchReply(b, registration, result, watch_matched_when_armed).Union());
       }
       case link::Command::start_mock_io_node_simulation: {
         const auto binding = b.CreateString("binding");
@@ -3645,6 +3648,7 @@ TEST_F(Bench, IoWritesOnTheDeviceLineReadsAtOnceWatchesKeptUntilReleased) {
   ASSERT_NE(registered, nullptr);
   EXPECT_EQ(Str(registered->registration()->registration_id()), "1");
   EXPECT_EQ(registered->mock_simulation(), nullptr);
+  EXPECT_FALSE(registered->matched_when_armed());
   const auto watch = host.CallsOf(link::Command::register_io_watch);
   ASSERT_EQ(watch.size(), 1U);
   EXPECT_EQ(watch.front().at("trigger"), "edge");
@@ -3750,6 +3754,24 @@ TEST_F(Bench, AWatchsInputScriptStartsBeforeItAndEndsWithIt) {
   const auto unscripted = Expect(150U, Frame::kRefusal);
   ASSERT_NE(unscripted.root()->message_as_result(), nullptr);
   EXPECT_EQ(unscripted.root()->message_as_result()->mock_simulation(), nullptr);
+}
+
+// OD-673: the Kernel's "matched when armed" (decided at its registration)
+// rides on the watch's `accepted` as it is; the match itself still comes as
+// the watch's fact and result.
+TEST_F(Bench, AWatchMatchedWhenArmedSaysSoOnItsAccepted) {
+  host.watch_matched_when_armed = true;
+  Route(250U, Row::io_register_io_watch, Io(), RegisterWatch(link::WatchTrigger::level));
+  const auto armed = Expect(250U, Frame::kAccepted);
+  const auto *registered = armed.Accepted<link::RegisterIoWatchAccepted>(link::L1Accepted::io_register_io_watch);
+  ASSERT_NE(registered, nullptr);
+  EXPECT_TRUE(registered->matched_when_armed());
+  host.watch_matched_when_armed = false;
+  Route(251U, Row::io_register_io_watch, Io(), RegisterWatch(link::WatchTrigger::level));
+  const auto later = Expect(251U, Frame::kAccepted);
+  const auto *pending = later.Accepted<link::RegisterIoWatchAccepted>(link::L1Accepted::io_register_io_watch);
+  ASSERT_NE(pending, nullptr);
+  EXPECT_FALSE(pending->matched_when_armed());
 }
 
 TEST_F(Bench, AReleaseKeepingTheScriptHandsItToTheSameAttemptsNextWatch) {

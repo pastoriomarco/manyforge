@@ -318,15 +318,41 @@ def test_split_site_scope_reaches_runtime_without_synthesizing_a_manual_override
     assert "ROS_STATIC_PEERS" not in environment
 
 
+@pytest.mark.parametrize(("ros", "expected"), [
+    (None, "SUBNET"),
+    ({"discovery": "this_host"}, "SYSTEM_DEFAULT"),
+    ({"discovery": "ros_default"}, "SUBNET"),
+    ({"discovery": "listed_hosts", "hosts": ["isaac-host"], "interface": "eth0"}, "SYSTEM_DEFAULT"),
+])
+def test_split_site_topology_reports_the_effective_discovery_range(tmp_path, monkeypatch, ros, expected):
+    launcher = IsaacLauncher(replace(_container_config(tmp_path), site_settings="/site/manyforge.json",
+                                     static_peers=()))
+    site = {"schema": "manyforge.site.v4", **({"ros": ros} if ros else {})}
+    commands = []
+    monkeypatch.setattr(launcher, "_remote_shell",
+                        lambda body, timeout=None: commands.append(body) or json.dumps(site))
+    assert launcher._site_discovery_range("/site/manyforge.json") == expected
+    assert commands == ["cat -- /site/manyforge.json"]
+
+
+def test_split_site_topology_refuses_an_invalid_ros_setting_typed(tmp_path, monkeypatch):
+    launcher = IsaacLauncher(_container_config(tmp_path))
+    monkeypatch.setattr(launcher, "_remote_shell", lambda body, timeout=None: json.dumps(
+        {"schema": "manyforge.site.v4", "ros": {"discovery": "everywhere"}}))
+    with pytest.raises(LauncherError, match="ros.discovery") as error:
+        launcher._site_discovery_range("/site/manyforge.json")
+    assert error.value.code == "site_settings_ros_discovery_invalid"
+
+
 def test_split_start_preserves_typed_discovery_refusal(tmp_path, monkeypatch):
     launcher = IsaacLauncher(_container_config(tmp_path))
     monkeypatch.setattr("manyforge_operator.isaac.subprocess.run", lambda *args, **kwargs: SimpleNamespace(
         returncode=69, stdout=b"", stderr=(
             b'2026-12-10T12:01:00Z {"code":"site_settings_ros_discovery_invalid","details":'
-            b'{"problem":{"path":"ros_discovery.allowed_peers","problem":"invalid_value"}},"producer":"manager"}\n'
+            b'{"problem":{"path":"ros.hosts","problem":"invalid_value"}},"producer":"manager"}\n'
         ),
     ))
-    with pytest.raises(LauncherError, match="ros_discovery.allowed_peers") as error:
+    with pytest.raises(LauncherError, match="ros.hosts") as error:
         launcher._ssh("start")
     assert error.value.code == "site_settings_ros_discovery_invalid"
 
@@ -516,11 +542,11 @@ def test_split_start_preserves_the_pre_manager_discovery_refusal_as_the_workbenc
 
     launcher = IsaacLauncher(_container_config(tmp_path))
     line = RosDiscoverySettingsError(
-        "split-launch Isaac host 'isaac-host' is missing from allowed_peers",
-        path="ros_discovery.allowed_peers").refusal_json().encode()
+        "split-launch Isaac host 'isaac-host' is missing from hosts",
+        path="ros.hosts").refusal_json().encode()
     monkeypatch.setattr("manyforge_operator.isaac.subprocess.run", lambda *args, **kwargs: SimpleNamespace(
         returncode=64, stdout=b"", stderr=b"2026-12-10T12:01:00Z " + line + b"\n"))
-    with pytest.raises(LauncherError, match="ros_discovery.allowed_peers") as error:
+    with pytest.raises(LauncherError, match="ros.hosts") as error:
         launcher._ssh("start")
     assert error.value.code == "site_settings_ros_discovery_invalid"
     assert error.value.exit_code == 64

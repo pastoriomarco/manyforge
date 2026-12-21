@@ -19,6 +19,28 @@ helps an integrator meet.
 | Events | runs, commands and their results, Stops with their cause, alarms, interlocks, refusals, faults, link losses, controller codes | three fixed byte budgets (routine, important, node attempts) |
 | Signal recordings | the recent joint, command, I/O and speed signals around a Stop, an e-stop or protective stop, a controller fault, a failed operation or an operator mark | a fixed byte budget; at most 64 recordings of at most 4 MiB |
 
+Program node attempts: every attempt that took time (a wait that waited, a
+motion), acted (an I/O write or read, any request to a device or owner, a
+value write that changed the stored value), was held by a Halt or a Stop, or
+ended by a Stop, an interruption or an operator action is one record. An
+attempt that waited for nothing (a check, a value write that left the value as
+it was, a wait already satisfied: a value wait whose condition held, or an
+input wait whose input already held when the execution host armed its watch),
+and a Timer that ran its whole duration, success or failure, is one record
+when its outcome (result, error, the values it read, a Timer's duration)
+differs from the same node's previous recorded attempt in the run; an
+identical repeat is
+counted on its node instead (`program_node_counts`: number, first and last
+time). A record History could not take (its queue full) is no previous
+record: the node's next attempt is recorded again. The
+last 200 attempts of a run, counted ones included, are kept in memory and
+saved whole when the run fails, pauses on a failure, is stopped or halted, or
+the cell latches.
+
+When records arrive faster than History can write them (its queue overflows:
+the disk stalled, or the cell records faster than History writes), ManyForge
+halts and says so; the alarm clears once the queue is written.
+
 A class prunes only its own records, so events never push out the change log.
 There is no retention period: how long History reaches back depends on the
 disk the integrator gives it. When the disk falls to the configured floor,

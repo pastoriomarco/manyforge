@@ -62,14 +62,15 @@ it('shows the resolved ROS discovery scope as a read-only badge', () => {
     status: 'ready', mode: 'headless_client', components: {},
     runtimeAvailability: null, headless: null, timestamp: 0,
     rosDiscovery: {
-      mode: 'site-setting', rmw: 'rmw_fastrtps_cpp', scope: 'peers',
+      discovery: 'listed_hosts', rmw: 'rmw_zenoh_cpp', domainId: 7, hosts: ['isaac-laptop'],
       interface: 'eth0', peers: ['192.168.10.7', '2001:db8::7'],
-      shm: 'off', duplicatesCollapsed: false,
+      shm: 'off', duplicatesCollapsed: false, peerKits: ['isaac-laptop'],
     },
   };
   const markup = renderToStaticMarkup(<App />);
   expect(markup).toContain('class="ros-discovery-badge"');
-  expect(markup).toContain('Peers: 192.168.10.7, 2001:db8::7 on eth0');
+  expect(markup).toContain('Zenoh · domain 7 · isaac-laptop on eth0');
+  expect(markup).toContain('(192.168.10.7, 2001:db8::7)');
 });
 
 it('shows only the Applied Deployment lane in the header', () => {

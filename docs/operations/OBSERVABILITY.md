@@ -219,7 +219,10 @@ dropped and counted, logged once per loss episode, and motion is not
 affected. While records are being lost, the History health reports
 `available: false` and the alarm "History is missing records" is active;
 both clear by themselves once History has written its
-queue empty again. If the alarm stays, check the disk.
+queue empty again. A full queue means records arrived faster than History
+could write them: the disk may have stalled, or the cell is recording faster
+than History can write. The disk check then halts operation, and its alarm's
+message says History fell behind; it clears once the queue is written.
 
 ### Collision-check timing
 
@@ -396,12 +399,20 @@ terminal, with the typed error code and message (each payload's
   revision its verified readback left (`scene_revision_id`,
   `scene_content_hash`). The line reads
   like `Program reset succeeded · reloaded initial scene (scene revision 10)`.
-- `program_node_attempt_finished` — one per finished attempt of an effect
-  node (motion, gripper, output write, Set TCP, scene), a wait, or any attempt
-  that did not succeed, sent by the Program engine (component
-  `manyforge.program_runner`). Successful instant nodes (Timer, Check
-  condition, Set value, Check value), and failed checks of those kinds, are not
-  recorded one by one: they appear in `program_node_counts`. The
+- `program_node_attempt_finished` — one per finished node attempt that took
+  time (a wait that waited, a motion), acted (sent a request: a motion,
+  gripper, I/O write or read, Set TCP, scene; or wrote a value that changed
+  the stored value), was held by a Halt or a Stop, or ended by a Stop, an
+  interruption or not started, sent by the Program engine (component
+  `manyforge.program_runner`). An attempt that waited for nothing (a check,
+  a value write that left the value as it was, a wait already satisfied: a
+  value wait whose condition held, or an input wait whose input already held
+  when the execution host armed its watch), and a Timer that ran its whole
+  duration, success or failure, are recorded when their outcome (outcome,
+  error, the values read, a Timer's duration) differs from the same node's previous
+  recorded attempt in the run; an identical repeat is counted in
+  `program_node_counts` instead. An attempt record lost at admission (the
+  queue full) is no previous record: the next attempt is recorded. The
   event's time is the attempt's end on the runner's clocks (`clock_owner`
   `program_runner:<start>`), not the time History received it. The
   payload has `subject` (the node type, for example `motion.move_to_pose`),
@@ -426,15 +437,16 @@ terminal, with the typed error code and message (each payload's
   `node_attempt_id`). The line reads like
   `Node pick_1 (motion.move_to_pose) failed: <code>: <message> · run 3 attempt 12 · 1.24 s`,
   with `· add object box_1` for a scene node.
-- `program_node_counts` — per run, how many times each instant node ran
-  (`succeeded`, `failed`) with its first and last time, written every 5
+- `program_node_counts` — per run, how many identical repeats of each node's
+  previous recorded attempt were counted instead of recorded (`succeeded`,
+  `failed`) with their first and last time, written every 5
   seconds while it runs, at the run's end, and with each flight-recorder save
   (`reason`: `period`, `run_end`, `flight_recorder`). A large Program's counts
   are split over several rows (`part`, `parts`). The History list shows the
   nodes as a table. The line reads like
   `Program run 7 · instant nodes · 4 nodes, 1,980 runs · 10:02:01.120 to 10:02:06.120`.
-- `program_flight_recorder` — the last 200 node attempts of a run, instant
-  nodes included, saved when the run fails, pauses on a failure, is touched by
+- `program_flight_recorder` — the last 200 node attempts of a run, counted
+  repeats included, saved when the run fails, pauses on a failure, is touched by
   a Stop or Halt, or when the cell latches. It opens a failure capture, so it
   and the rows around it are kept like any failure capture. Its `counts` holds
   the window and totals; the per-node counts are in the `program_node_counts`

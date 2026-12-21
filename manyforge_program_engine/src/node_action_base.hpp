@@ -277,6 +277,7 @@ class ActionBase : public LeafAction {
 
   LeafStep Enter(LeafContext &context) final;
   [[nodiscard]] AttemptInputs *FinishedInputs() noexcept final { return resolved_ ? &inputs_ : nullptr; }
+  [[nodiscard]] LeafHistoryFacts HistoryFacts() const noexcept final { return history_facts_; }
   /// A shared event (judged by several leaves): never kept by copy.
   bool Judge(LeafContext &context, const RunEvent &event) final;
   /// An event this leaf alone receives: a view latched, an owned event
@@ -457,6 +458,9 @@ class ActionBase : public LeafAction {
   NodeAttempt attempt_;
   AttemptInputs inputs_;
   bool resolved_{false};
+  /// OD-673: set by the commit (changed_values) and by a kind that knows
+  /// its wait was met when armed (matched_when_armed).
+  LeafHistoryFacts history_facts_;
 
  private:
   /// What an event was judged as (one kept per slot). Accepted and results

@@ -39,7 +39,7 @@ class Clock final : public engine::MonotonicClock {
 // The engine hands each standalone record over as its encoded P4 frame.
 class Records final : public engine::RecordSubmitter {
  public:
-  void SubmitAttempt(const engine::AttemptRecordFacts &) noexcept override {}
+  bool SubmitAttempt(const engine::AttemptRecordFacts &) noexcept override { return true; }
   void SubmitRunEvent(engine::RunEventFacts &&) noexcept override {}
   void SubmitTriggerAnswer(const engine::TriggerAnswerFacts &) noexcept override {}
   void SubmitRecord(std::span<const std::uint8_t> frame) noexcept override {
@@ -58,7 +58,7 @@ class Log final : public engine::LogSink {
 
 void Attempt(engine::HistoryRecorder &history, Clock &clock, const std::string &node,
              const std::string &kind, const std::uint64_t attempt,
-             const manyforge::link::P4AttemptOutcome outcome, const bool counted,
+             const manyforge::link::P4AttemptOutcome outcome, const bool instant,
              std::optional<engine::TypedError> error = std::nullopt) {
   const engine::NodeAttempt identity{7U, node, attempt};
   history.AttemptStarted(identity);
@@ -68,7 +68,7 @@ void Attempt(engine::HistoryRecorder &history, Clock &clock, const std::string &
   facts.node_id = kind;
   facts.outcome = outcome;
   facts.error = std::move(error);
-  history.AttemptFinished(std::move(facts), counted);
+  history.AttemptFinished(std::move(facts), instant);
 }
 
 void Emit(const std::string_view name, const std::vector<std::uint8_t> &frame) {
@@ -97,8 +97,10 @@ int main() {
   Log log;
   engine::HistoryRecorder history(records, clock, [&clock] { return kUtcAtZero + clock.now; }, log, kStart);
   history.OpenRun(7U, {{"check_ready", "logic.check_condition"}, {"count_up", "logic.set_value"}});
-  // A paced loop of instant nodes, a failed check (counted, OD-455 Q1 B),
-  // then a motion that is stopped.
+  // A paced loop of instant nodes (OD-673: each node's first attempt is its
+  // row, the identical repeats are counted), a failed check repeated
+  // identically (its first a row, the second counted), then a motion that is
+  // stopped.
   std::uint64_t attempt = 0U;
   using manyforge::link::P4AttemptOutcome;
   for (int i = 0; i < 3; ++i) {
@@ -106,8 +108,9 @@ int main() {
     Attempt(history, clock, "check_ready", "logic.check_condition", ++attempt, P4AttemptOutcome::succeeded,
             true);
   }
-  Attempt(history, clock, "check_ready", "logic.check_condition", ++attempt, P4AttemptOutcome::failed, true,
-          engine::TypedError::Make("program_node_failed", manyforge::core::ErrorReason::condition_false));
+  for (int i = 0; i < 2; ++i)
+    Attempt(history, clock, "check_ready", "logic.check_condition", ++attempt, P4AttemptOutcome::failed, true,
+            engine::TypedError::Make("program_node_failed", manyforge::core::ErrorReason::condition_false));
   clock.now += 5 * kSecond;
   history.FlushDueCounts();  // the count period ended: one count row
   Attempt(history, clock, "count_up", "logic.set_value", ++attempt, P4AttemptOutcome::succeeded, true);

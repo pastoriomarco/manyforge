@@ -329,8 +329,8 @@ container:
   not part of the image and the workbench does not start it, open a stage or
   load a world. Start Isaac Sim, open the scene with its ROS 2 bridge and the
   ROS 2 Simulation Interfaces services (`simulation_interfaces`), then Load
-  the Scenario. ManyForge reaches it over DDS (see
-  [ROS and DDS](#ros-and-dds)).
+  the Scenario. ManyForge reaches it over ROS (see
+  [ROS middleware and discovery](#ros-and-dds)).
 - **Real**: a UFACTORY xArm-family robot on the LAN, addressed through the
   site settings ([Real robot setup](REAL_ROBOT_SETUP.md)). Lite 6 is the model
   measured on hardware; physical execution is not qualified and needs
@@ -360,19 +360,19 @@ container name and the data folder.
 | `MANYFORGE_DEV_CONTAINER_NAME` | `manyforge-development-workbench` | Container name; use it for diagnosis too. |
 | `MANYFORGE_DEV_BUILD_JOBS` | CPU count, at most 8 | Parallel C++ build jobs in the native build step at start; lower it if compilation runs out of memory. |
 | `MANYFORGE_DEV_START_TIMEOUT_SECONDS` | `900` | How long `start` waits for readiness after the native build step; build time does not count. |
-| `ROS_DOMAIN_ID`, `RMW_IMPLEMENTATION` | Domain 0, Fast DDS | ROS domain and middleware. See [ROS and DDS](#ros-and-dds) for discovery scope and manual overrides. |
+| `ROS_DOMAIN_ID`, `RMW_IMPLEMENTATION` | the site settings' `ros` | Manual override of the ROS domain and middleware; normally set them in the site settings. See [ROS middleware and discovery](#ros-and-dds). |
 | `MANYFORGE_AI_*` | unset | Tokens for `ai_model` components, forwarded by name ([assistant cookbook](ASSISTANT_E2E_COOKBOOK.md)). |
 
 ### Site settings
 
-Machine facts live in one JSON file, `manyforge.site.v3`, never in a
+Machine facts live in one JSON file, `manyforge.site.v4`, never in a
 Scenario: robot addresses (`device_addresses`), the host project folders
-shown in Composer (`project_folders`), the [disk limits](#disk-limits) and
-whether processes may write core dumps (`core_dumps`) and ROS discovery scope.
-For example:
+shown in Composer (`project_folders`), the [disk limits](#disk-limits),
+whether processes may write core dumps (`core_dumps`) and the ROS
+middleware, domain and discovery (`ros`). For example:
 
 ```json
-{"schema":"manyforge.site.v3","device_addresses":{"lite6_main":"192.168.1.31"},"project_folders":["/home/USER/Projects"],"ros_discovery":{"allowed_peers":["192.168.1.50"],"interface":"eth0"}}
+{"schema":"manyforge.site.v4","device_addresses":{"lite6_main":"192.168.1.31"},"project_folders":["/home/USER/Projects"],"ros":{"middleware":"fast_dds","domain_id":0,"discovery":"listed_hosts","hosts":["192.168.1.50"],"interface":"eth0"}}
 ```
 
 `schema` is required; every other member is optional, and no other field is
@@ -381,8 +381,8 @@ accepted:
 | Member | Default | Meaning |
 | --- | --- | --- |
 | `device_addresses` | none | Robot addresses by key. |
-| `client_origins` | none | Additional browser origins, such as `"http://hmi.example:8080"` (`http` or `https`, host, optional port; a list of at most 32), that are trusted to call Composer's REST API, open its `/ws/control` session and use its optional MCP transport, beside its own page. Each entry is exactly an origin (lowercase host, no trailing slash, no default port); IP addresses are checked as addresses. Schema v3 only. Not an access control: ManyForge does not authenticate callers; use the network perimeter. |
-| `ros_discovery` | this host only | `allowed_peers` lists remote ROS hosts by IPv4 address, IPv6 address or hostname. Nonempty lists require a local `interface`. |
+| `client_origins` | none | Additional browser origins, such as `"http://hmi.example:8080"` (`http` or `https`, host, optional port; a list of at most 32), that are trusted to call Composer's REST API, open its `/ws/control` session and use its optional MCP transport, beside its own page. Each entry is exactly an origin (lowercase host, no trailing slash, no default port); IP addresses are checked as addresses. Schema v3 and v4. Not an access control: ManyForge does not authenticate callers; use the network perimeter. |
+| `ros` | Fast DDS, domain 0, plain ROS discovery (whole subnet; [restrict it for production](#taking-a-cell-to-production-ros-network)) | `middleware` (`fast_dds`, `cyclone_dds` or `zenoh`), `domain_id` (0 to 232) and `discovery` (`this_host`, `listed_hosts` or `ros_default`); with `listed_hosts`, also `hosts` (IPv4 addresses, IPv6 addresses or host names) and the local `interface`. Each member is optional. Schema v4 only. See [ROS middleware and discovery](#ros-and-dds). |
 | `project_folders` | none | Host folders shown in Composer. |
 | `disk_always_free_bytes` | `10000000000` (10 GB) | The space that always stays free, in bytes; an integer from 0 to 9007199254740991. |
 | `disk_machine_minimum_bytes` | `0` | The space the machine itself needs besides ManyForge, in bytes, added to the free space a start needs; not determined yet. Same range. |
@@ -391,7 +391,7 @@ accepted:
 A missing member takes its default, so a file only needs the members it
 changes; without a file every default applies. A `manyforge.site.v1` file is
 still accepted and uses the default disk limits with core dumps off; a file
-with a disk member or `core_dumps` can use v2 or v3. Only v3 accepts `ros_discovery` and `client_origins`.
+with a disk member or `core_dumps` can use v2, v3 or v4. Only v3 and v4 accept `client_origins`, only v4 accepts `ros`.
 A Scenario names a `device_addresses` key (for
 example `lite6_main`), never the address. Set `MANYFORGE_DEV_SITE_SETTINGS`
 to the file's absolute host path before `start` (`MANYFORGE_SITE_SETTINGS`
@@ -401,40 +401,208 @@ a relative path, a missing file and an invalid file (see
 [Site file errors](TROUBLESHOOTING.md#site-file-errors)). Example:
 [`../examples/site/manyforge.site.example.json`](../examples/site/manyforge.site.example.json).
 
-### ROS and DDS
+<a id="ros-and-dds"></a>
 
-The container uses the host network. When `ros_discovery` is omitted or
-`allowed_peers` is empty, ROS discovery uses loopback. For remote ROS
-participants such as Isaac Sim, list their hosts and select the cell
-interface. The launcher resolves hostnames at startup and reports the
-resolved peers. Vendor TCP devices use their own address settings.
+### ROS middleware and discovery
 
-The site setting selects where ManyForge sends discovery traffic. A remote
-host that lists this host can still initiate discovery. The integrator controls
-network access using network segmentation (zones and conduits).
+The site settings' `ros` section chooses the ROS middleware, the domain and
+how far ROS discovery reaches. The workbench generates the configuration once
+at start-up and gives the same one to all its ROS processes, to every
+component container (perception, camera driver, hand-eye calibration), to
+the optional medkit sidecar and, with Zenoh, to the cell's router. It is fixed
+for the session: to change it, `stop`, edit the file and `start` again.
 
-The launcher generates a unicast profile for the selected middleware.
-Fast DDS uses UDP with shared memory disabled. Cyclone DDS uses one address
-family per cell. When peers are set, it uses the selected interface for
-both local and remote discovery. Startup, status and Composer show the
-effective scope. Use the same ROS domain on all participating hosts.
+Without a `ros` section (or without its `discovery` member) the cell uses
+plain ROS. With Fast DDS or Cyclone DDS, every ROS machine on the subnet with
+the same middleware and domain finds the cell, with nothing to set, as long
+as the network passes multicast between them; Isaac Sim started with its
+defaults works too. With Zenoh, other machines reach the cell only once
+their router is connected to the cell's (standard rmw_zenoh behaviour, see
+below). Restrict it before production
+([Taking a cell to production: ROS network](#taking-a-cell-to-production-ros-network)).
 
-Manual discovery and profile settings override the generated profile and
-are passed through unchanged. This includes `ROS_AUTOMATIC_DISCOVERY_RANGE`,
-`ROS_STATIC_PEERS`, `FASTRTPS_DEFAULT_PROFILES_FILE`,
-`FASTDDS_DEFAULT_PROFILES_FILE`, `ROS_DISCOVERY_SERVER`, `ROS_SUPER_CLIENT`,
-`CYCLONEDDS_URI`, `ZENOH_ROUTER_CONFIG_URI`, `ZENOH_SESSION_CONFIG_URI` and
-`ZENOH_CONFIG_OVERRIDE`. Selecting `RMW_IMPLEMENTATION` alone keeps
-the generated profile.
+| `discovery` | What ROS reaches | Use it for |
+| --- | --- | --- |
+| `ros_default` (default) | Plain ROS: no generated discovery profile, `ROS_AUTOMATIC_DISCOVERY_RANGE=SUBNET` | Development and trials: with DDS, any machine on the subnet with the same domain and middleware whose network passes multicast, as ROS does out of the box; with Zenoh, machines whose router connects to the cell's |
+| `this_host` | Only this host, over loopback (generated profile) | Production: a cell whose ROS participants all run on this host |
+| `listed_hosts` | This host and the `hosts` over `interface` (generated unicast profile; no multicast) | Production: Isaac Sim, perception PCs or other ROS machines; each listed host gets a peer kit |
+| manual | The ROS variables set in the launching shell | Discovery servers, own profiles, other ranges (below) |
 
-- `ROS_DOMAIN_ID`: ROS uses 0 when it is unset. Isaac Sim, any other ROS
-  machine and the workbench must use the same domain.
-- `ROS_AUTOMATIC_DISCOVERY_RANGE` and `ROS_STATIC_PEERS` are manual ROS
-  discovery settings. `SUBNET` enables subnet discovery. With Fast DDS,
-  `LOCALHOST` enables shared memory even when
-  `FASTDDS_BUILTIN_TRANSPORTS=UDPv4`. For manual loopback UDP isolation,
-  use a Fast DDS profile that binds UDP to loopback and disables built-in
-  transports.
+`middleware` is `fast_dds` (default), `cyclone_dds` or `zenoh`; `domain_id`
+is 0 to 232 (default 0). Every ROS machine of the cell must use the same
+middleware and domain. Zenoh always runs the cell's router, whatever
+discovery is chosen. Startup, `status` and the badge in Composer's header
+show the effective middleware, domain and discovery.
+
+Which choice?
+
+- Development, trials, Isaac Sim with its defaults: nothing to set (the
+  default `ros_default`) with Fast DDS or Cyclone DDS on a network that
+  passes multicast. With Zenoh, the default works across machines only after
+  the routers are connected: rmw_zenoh's default router (Lyrical: listens on
+  `tcp/[::]:7447`, multicast scouting off) does not search the network.
+  `listed_hosts` and its peer kit connect them.
+- Production, everything on one computer: `this_host`.
+- Production, other ROS computers (Isaac Sim, a perception PC):
+  `listed_hosts` with those computers in `hosts`, and the peer kit sourced
+  on each of them that restricts its own discovery
+  ([peer kit](#two-machines-the-peer-kit)).
+- A discovery server or your own profiles: manual variables
+  ([manual override](#manual-override)).
+
+For example, a production cell with Isaac Sim on a laptop at `192.168.1.50`:
+
+```json
+{"schema":"manyforge.site.v4","ros":{"middleware":"fast_dds","domain_id":0,"discovery":"listed_hosts","hosts":["192.168.1.50"],"interface":"eth0"}}
+```
+
+What the generated profiles do: Fast DDS uses UDP only, with shared memory
+off for ManyForge's own processes (component containers that share the
+host's IPC namespace keep shared memory among themselves). With
+`listed_hosts`, Cyclone DDS uses the selected interface for local and remote
+discovery. Zenoh: the workbench runs one `rmw_zenohd` router in its own
+container, listening on `127.0.0.1` (and on the interface's address with
+`listed_hosts`, where it also connects to each listed host's router); its processes are clients of that router. The workbench waits
+for the router on port 7447 before it starts the Manager and stops it
+with the cell. The router uses host networking, so one Zenoh workbench can
+use a host network at a time. With `ros_default` the router uses rmw_zenoh's
+own default configuration (listening on all interfaces, no multicast
+scouting), and the processes use rmw_zenoh's default session configuration.
+For Fast DDS the workbench also adds its service reply wait (a profile with
+only that setting) with `ros_default` and with manual discovery.
+
+`listed_hosts` selects where ManyForge sends discovery traffic. A remote
+host that lists this host can still initiate discovery. The integrator
+controls network access using network segmentation (zones and conduits).
+`hosts` are IPv4 or global IPv6 addresses, or names, of one family: IPv6
+link-local addresses and a list mixing IPv4 and IPv6 are refused. The
+launcher resolves host names at start-up (IPv4 when every host has an IPv4
+address, otherwise global IPv6) and reports the resolved addresses. Vendor TCP devices use their own address settings.
+
+#### Host UDP buffers
+
+With Fast DDS or Cyclone DDS, a ROS process that starts sends and receives
+every other process's endpoint announcements at once. Linux's default socket
+buffer limit (`net.core.rmem_max`, 212992 bytes) can overflow under that burst;
+the lost announcements arrive only with the next discovery heartbeat, about a
+second later, so a component's start (an Apply) can wait a second, for example
+`controller_manager` logging "Waiting for data on robot_description". The
+generated Fast DDS and Cyclone profiles (the plain ROS default included, where only the socket sizes
+change) ask for 4 MiB buffers, but the kernel
+grants no more than the limit, so raise it on the host (once, for every
+container: the limit is global to the host, not per container):
+
+```bash
+sudo sysctl -w net.core.rmem_max=4194304 net.core.wmem_max=4194304
+# persistent:
+printf 'net.core.rmem_max=4194304\nnet.core.wmem_max=4194304\n' | sudo tee /etc/sysctl.d/60-manyforge-ros.conf
+```
+
+Start-up never refuses: with smaller limits the `ROS:` line adds "Host UDP
+buffers are small" (not with Zenoh). Check for loss with
+`nstat -az UdpRcvbufErrors`; a count that grows while components start means
+the buffers still overflow
+([Troubleshooting](TROUBLESHOOTING.md#slow-apply-waiting-for-robot_description)).
+See also the [DDS tuning guide](https://docs.ros.org/en/rolling/How-To-Guides/DDS-tuning.html).
+
+#### Taking a cell to production: ROS network
+
+What the default does: with plain ROS discovery (`ros_default`, used when the
+site file names no `discovery`) and Fast DDS or Cyclone DDS, every machine on
+the subnet whose ROS uses the same middleware and domain, and whose network
+passes multicast, sees the cell's topics, services and actions, and the cell
+sees theirs. With Zenoh, the cell's router listens on all interfaces, so any
+machine whose router connects to it is part of the graph. It is the default
+because it works out of the box, also with several DDS machines: Isaac Sim,
+a perception PC or a laptop running `ros2` tools find the cell with nothing
+to set. The start-up `ROS:` line says so:
+`(default: unrestricted; restrict for production, ...)`.
+
+Why not to leave it in production:
+
+- Cells and laptops on the same network and domain mix: one cell's
+  topics, services and actions are visible to, and callable from, another.
+- A Mock or test cell, or a developer's laptop, can listen to a production
+  cell or command it, and a production cell can receive their messages.
+- The cell's discovery and data traffic reach other machines on the
+  network, and theirs reach the cell.
+
+Checklist:
+
+1. Give each cell its own `domain_id` (0 to 232), different from every other
+   cell and test setup on the same network.
+2. Set `discovery`: `this_host` if all the cell's ROS runs on the cell's
+   machine; otherwise `listed_hosts` with every other ROS machine of the
+   cell in `hosts` and the cell's network `interface` toward them.
+3. On each listed machine that restricts its own discovery, source the
+   peer kit the cell writes for it ([peer kit](#two-machines-the-peer-kit));
+   use the same middleware and domain on every listed machine.
+4. `stop` and `start`; check the start-up `ROS:` line (or `status`, or the
+   badge in Composer's header) shows the chosen discovery and domain, and no
+   "default" note.
+5. On each host, raise the UDP buffer limits ([Host UDP buffers](#host-udp-buffers));
+   the start-up `ROS:` line has no "Host UDP buffers" note afterwards.
+6. On each intended host, in a fresh shell with the cell's middleware and
+   domain (and its peer kit, with `listed_hosts`), check the cell is
+   visible: `ros2 node list --no-daemon` shows the cell's nodes and
+   `ros2 topic echo --once <a cell topic>` receives a message.
+7. From a machine that is not part of the cell, in a fresh shell with the
+   same middleware and domain, check the cell is not visible:
+   `ros2 node list --no-daemon` shows none of the cell's nodes.
+
+Discovery scoping is not network security: it decides where ManyForge
+looks for ROS partners, not who can reach the machine. Segmenting the
+network (zones and conduits) and access control are the integrator's, as
+emergency stops are.
+
+#### Two machines: the peer kit
+
+With `listed_hosts`, the start-up names one folder per listed host, for
+example
+`ROS peer kit for 192.168.1.50: <runtime root>/current/ros-discovery/peer-kits/192.168.1.50`.
+It holds `ros.env.sh` (middleware, domain and discovery variables) and the
+middleware's file naming this host as its peer (`fastdds.xml`,
+`cyclonedds.xml`, or Zenoh's `router.json` and `client.json`).
+
+1. On the cell host, list the other machine in `ros.hosts`, set
+   `ros.interface`, and `stop` and `start` the cell: the kits are written at
+   start-up.
+2. Copy the newly printed folder to the other machine, replacing any older
+   copy, for example `scp -r <folder> laptop:~/manyforge-peer`.
+3. On the other machine, in every ROS shell (after its ROS setup):
+   `source ~/manyforge-peer/ros.env.sh`. With Zenoh, also run that
+   machine's router once: `ros2 run rmw_zenoh_cpp rmw_zenohd`.
+4. Then start that machine's ROS participants (Isaac Sim, perception) from
+   those shells.
+5. Check from such a shell: `ros2 topic list --no-daemon` shows the cell's
+   topics.
+
+The kit is written at every start; copy it again after a restart that
+changed the middleware, the domain or the host list. It assumes the other
+machine's addresses are the ones its name resolves to on the cell host.
+
+#### Manual override
+
+ROS variables set in the shell that runs `start` (or `./manyforge run`)
+take precedence: `RMW_IMPLEMENTATION` over `middleware`, `ROS_DOMAIN_ID` over
+`domain_id`, and any of `ROS_AUTOMATIC_DISCOVERY_RANGE`, `ROS_STATIC_PEERS`,
+`FASTRTPS_DEFAULT_PROFILES_FILE`, `FASTDDS_DEFAULT_PROFILES_FILE`,
+`ROS_DISCOVERY_SERVER`, `ROS_SUPER_CLIENT`, `CYCLONEDDS_URI`,
+`ZENOH_ROUTER_CONFIG_URI`, `ZENOH_SESSION_CONFIG_URI` or
+`ZENOH_CONFIG_OVERRIDE` replaces the generated discovery (shown as manual).
+`RMW_IMPLEMENTATION` must be one of the three shipped middlewares
+(`rmw_fastrtps_cpp`, `rmw_cyclonedds_cpp`, `rmw_zenoh_cpp`) and
+`ROS_DOMAIN_ID` an integer from 0 to 232; otherwise the start is refused.
+Only a value you set counts: the default that ROS's own setup scripts put
+in `ROS_AUTOMATIC_DISCOVERY_RANGE` does not. Component containers get the
+manual values of `ROS_AUTOMATIC_DISCOVERY_RANGE`, `ROS_STATIC_PEERS`,
+`ROS_DISCOVERY_SERVER` and `ROS_SUPER_CLIENT`, not profile files of this
+host. With manual Zenoh settings, provide your own router.
+
+- With Fast DDS, `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` enables shared
+  memory even when `FASTDDS_BUILTIN_TRANSPORTS=UDPv4`. For manual loopback
+  UDP isolation, use a Fast DDS profile that binds UDP to loopback and
+  disables built-in transports.
 - `FASTDDS_BUILTIN_TRANSPORTS`: the launcher sets `UDPv4` unless it is set,
   so Fast DDS uses UDP instead of shared memory. A shared-memory port
   of a killed process (a hung `ros2_control_node` stopped by SIGKILL) stays
@@ -443,56 +611,17 @@ the generated profile.
 - A DDS profile file must exist at the same path inside the container; a
   host-only path does not become visible by exporting it.
 
-Configure the topology before `start`; a running container keeps the values it
-was started with.
-
 <a id="choosing-the-ros-middleware"></a>
 
-#### Choosing the ROS middleware
-
-`RMW_IMPLEMENTATION` in the shell that runs `start` (or `./manyforge run`)
-selects the ROS middleware for every ROS process of the workbench. Unset, it is
-`rmw_fastrtps_cpp` (Fast DDS). Every ROS participant of the cell (Isaac Sim,
-perception machines, the workbench) must use the same middleware and domain.
+#### Middleware availability
 
 The source-built Lyrical image provides Fast DDS, Cyclone DDS and Zenoh
 on x86_64 and arm64. Cyclone DDS is built without iceoryx shared memory.
 The apt-base build installs its middleware packages from the apt base and
-adds the pinned Fast DDS overlay.
-
-To use Cyclone DDS with the source-built image, set the middleware before
-starting the cell.
-
-```bash
-export RMW_IMPLEMENTATION=rmw_cyclonedds_cpp
-./scripts/compose-dev.sh start
-```
-
-For a manual Cyclone DDS profile, select the interface with
-`CYCLONEDDS_URI`, for example
-`<CycloneDDS><Domain><General><Interfaces><NetworkInterface name="enp3s0"/></Interfaces></General></Domain></CycloneDDS>`.
-For Isaac Sim, see [Isaac Sim](STACK_SETUP.md#isaac-sim-ros-environment).
-
-To use Zenoh with the source-built image, select it before starting the cell.
-
-```bash
-export RMW_IMPLEMENTATION=rmw_zenoh_cpp
-./scripts/compose-dev.sh start
-```
-
-For generated discovery, the launcher starts one `rmw_zenohd` router in a
-separate container for the workbench. The workbench waits for that router
-on `127.0.0.1:7447` before it starts Manager, and shuts the router down
-with the cell. The router uses host networking, so one generated Zenoh
-workbench can use a host network at a time. If you supply manual discovery
-settings, provide your own router and configure the ROS participants to
-reach it.
-
-Isaac Sim 5.1's ROS 2 bridge supports Fast DDS and Cyclone DDS. Use one of
-those middleware choices for a cell with that bridge.
-
-To return to Fast DDS, stop the workbench, clear the middleware and profile
-overrides and start it again.
+adds the pinned Fast DDS overlay. Isaac Sim 5.1's ROS 2 bridge supports
+Fast DDS and Cyclone DDS. Use one of those middleware choices for a cell
+with that bridge; for Isaac Sim, see
+[Isaac Sim](STACK_SETUP.md#isaac-sim-ros-environment).
 
 The launcher builds current C++ owners, the activation preparer and a small
 canonical-empty bootstrap from this checkout. It does not import a maintained

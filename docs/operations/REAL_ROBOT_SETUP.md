@@ -11,6 +11,9 @@ reference is the [xArm vendor page](../../manyforge_xarm_control/vendor/README.m
   reachable from the host that runs ManyForge (the workbench container uses
   the host network). Check from that host: `ping 192.168.1.31` (your robot's
   address).
+- **Host UDP buffers raised.** `net.core.rmem_max` and `net.core.wmem_max` at
+  4 MiB, so ROS discovery does not stall while components start
+  ([Host UDP buffers](DEVELOPMENT_WORKBENCH.md#host-udp-buffers)).
 - **Safety is the integrator's.** The e-stop and the safety chain are wired to
   the control box by the integrator. ManyForge is not safety-rated: its Stops
   are operational, not emergency stops.
@@ -27,16 +30,16 @@ Scenario. It lives in the site settings file, a JSON document:
 
 ```json
 {
-  "schema": "manyforge.site.v2",
+  "schema": "manyforge.site.v4",
   "device_addresses": { "lite6_main": "192.168.1.31" },
   "project_folders": ["/home/USER/Projects"]
 }
 ```
 
-- `schema` must be `manyforge.site.v2` (a `manyforge.site.v1` file is still
-  accepted and uses the default disk limits). Besides the members below, only
-  the optional [disk limits](DEVELOPMENT_WORKBENCH.md#site-settings) and
-  `core_dumps` are accepted.
+- `schema` is `manyforge.site.v4` (older `v3`, `v2` and `v1` files are still
+  accepted without the members they lack). Besides the members below, only
+  the optional [disk limits](DEVELOPMENT_WORKBENCH.md#site-settings),
+  `core_dumps`, `client_origins` and `ros` are accepted.
 - `device_addresses` maps a key to a host name or IP address. Use lower-case
   keys (letters, digits, `.`, `_`, `-`, starting with a letter): the machine
   card accepts only those. Scenarios name the key, never the address.
@@ -169,6 +172,11 @@ the error comes back, the e-stop is still active.
    Program starts held. Stay at the e-stop.
 8. Disable the arm when done; Power off the robot
    controller if the cell is closed.
+
+Before the cell goes into production, restrict its ROS network: by default
+any machine on the subnet with the same ROS middleware and domain can see
+and call the cell
+([Taking a cell to production: ROS network](DEVELOPMENT_WORKBENCH.md#taking-a-cell-to-production-ros-network)).
 
 Then the pneumatic examples (configure the wiring and polarity to your cell
 first; the values in the files are illustrative):

@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from scripts.lib import collect_bundle
 from scripts.lib import export_retention
+from scripts.lib import ros_discovery
 from scripts.lib import startup_progress
 from scripts.lib import workbench_session
 from scripts.lib.export_retention import run_session
@@ -184,6 +185,8 @@ def _cmd_start_prep(args: argparse.Namespace) -> int:
             disk_limits=run_session.read_site_disk_limits(args.site_settings),
             docker_state=docker_state,
         )
+        # The session's ROS folder exists before the container starter mounts it (the workbench fills it).
+        (Path(args.runtime_root) / "current" / ros_discovery.FOLDER).mkdir()
     except (run_session.DiskBelowFloor, workbench_session.SessionMarkerOutdated) as error:
         print(f"{error.code}: {str(error)[:1024]}", file=sys.stderr)
         return 69

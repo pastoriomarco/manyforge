@@ -892,7 +892,7 @@ function HistoryReferences({ payload, onUse }: {
   );
 }
 
-/** OD-455: a count row of instant nodes shows its nodes as a table. */
+/** OD-455, OD-673: a count row shows its counted nodes as a table (number, first and last time). */
 function HistoryNodeCounts({ event }: { event: HistorianEvent }) {
   if (event.eventType !== 'program_node_counts') return null;
   let counts: ProgramNodeCounts;

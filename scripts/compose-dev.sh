@@ -161,19 +161,30 @@ frontend_ready() {
     >/dev/null 2>&1
 }
 
-# The workbench has written the generated profile and is waiting for its
-# own router. Join only that container's PID namespace: its init owns the
-# lifetime even on abrupt shutdown. The daemon keeps the exec'ing shell's PID.
+# The workbench has written the session's ROS configuration and is waiting
+# for its own Zenoh router (it asks only when Zenoh is the effective
+# middleware). The router gets that session's settings (router.env: generated
+# or rmw_zenoh's default configuration). Join only that container's PID
+# namespace: its init owns the lifetime even on abrupt shutdown. The daemon
+# keeps the exec'ing shell's PID.
 start_zenoh_router() {
   local discovery="$runtime_root/current/ros-discovery"
   docker run -d --rm --name "$container_name-zenoh-$session_id" \
     --network host --pid=container:"$container_ref" --user "$(id -u):$(id -g)" \
     --log-opt max-size=50m --log-opt max-file=3 \
-    --env HOME=/tmp --env RMW_IMPLEMENTATION=rmw_zenoh_cpp --env ROS_DOMAIN_ID \
-    --env ZENOH_ROUTER_CONFIG_URI=/tmp/router.json \
-    -v "$discovery/router.json:/tmp/router.json:ro" \
+    --env HOME=/tmp --env-file "$discovery/router.env" \
+    -v "$discovery:/tmp/manyforge-discovery:ro" \
     -v "$discovery/router.pid:/tmp/router.pid" \
     "$image_id" bash -ec 'echo "$$" > /tmp/router.pid; exec /opt/ros/lyrical/lib/rmw_zenoh_cpp/rmw_zenohd' >/dev/null
+}
+
+# With discovery listed_hosts, one ready-to-use folder per listed host.
+print_peer_kits() {
+  local kit
+  for kit in "$runtime_root/current/ros-discovery/peer-kits"/*/; do
+    [[ -d "$kit" ]] || continue
+    echo "ROS peer kit for $(basename "$kit"): ${kit%/} (copy it to that machine; source ros.env.sh there)"
+  done
 }
 
 # Follows the container's standard output until serve prints its ready
@@ -194,7 +205,7 @@ wait_for_ready_line() {
     fi
     case "$line" in
       manyforge-zenoh-router-required)
-        if [[ ${RMW_IMPLEMENTATION:-} == rmw_zenoh_cpp ]] && ! start_zenoh_router; then
+        if ! start_zenoh_router; then
           echo "Could not start the cell's Zenoh router" >&2
           result=2
           break
@@ -354,8 +365,8 @@ ensure_handeye_image() {
 # socket only in this network-isolated sidecar. The host sees just its Unix socket.
 start_container_starter() {
   local docker_socket=${MANYFORGE_DEV_DOCKER_SOCKET:-/var/run/docker.sock}
-  local docker_group starter_root engine_root workbench_root mesh_store root variable
-  local -a mounts=() arguments=() environment=() model_roots=()
+  local docker_group starter_root engine_root workbench_root mesh_store root
+  local -a mounts=() arguments=() model_roots=()
   docker_group=$(stat -Lc %g "$docker_socket") || {
     echo "Docker socket unavailable: $docker_socket" >&2
     return 69
@@ -385,15 +396,16 @@ start_container_starter() {
       arguments+=(--model-root "$root")
     done
   fi
-  for variable in ROS_DOMAIN_ID RMW_IMPLEMENTATION ROS_AUTOMATIC_DISCOVERY_RANGE ROS_STATIC_PEERS; do
-    [[ ! -v "$variable" ]] || environment+=(--env "$variable")
-  done
+  # The session's ROS folder (start preparation created it; the workbench
+  # writes it after this start), read at each container creation.
+  mounts+=(-v "$workbench_root/current/ros-discovery:$workbench_root/current/ros-discovery:ro")
+  arguments+=(--ros-discovery "$workbench_root/current/ros-discovery")
   starter_id=$(docker run --detach --rm --name "$starter_name" --network none --init \
     --user "$(id -u):$(id -g)" --group-add "$docker_group" \
     --label "manyforge.container-starter-of=$container_name" \
     --security-opt no-new-privileges:true --log-opt max-size=10m --log-opt max-file=2 \
     --entrypoint python3 -e PYTHONDONTWRITEBYTECODE=1 \
-    -v "$docker_socket:/var/run/docker.sock" "${mounts[@]}" "${environment[@]}" -w /workspace \
+    -v "$docker_socket:/var/run/docker.sock" "${mounts[@]}" -w /workspace \
     "$image_id" -m manyforge_container_starter "${arguments[@]}") || {
     echo "The container starter did not start." >&2
     return 69
@@ -972,13 +984,6 @@ case "$command" in
     rt_args=(--ulimit "rtprio=${rtprio_limit}:${rtprio_limit}")
     start_seconds=$SECONDS
     [[ "$product" != true ]] || echo "ManyForge $(<"$repo_root/VERSION"): starting ($image)"
-    if [[ ${ROS_AUTOMATIC_DISCOVERY_RANGE:-} == LOCALHOST ]]; then
-      case ${RMW_IMPLEMENTATION:-rmw_fastrtps_cpp} in
-        rmw_fastrtps_cpp|rmw_fastrtps_dynamic_cpp)
-          echo "ROS discovery: ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST enables Fast DDS shared memory even with FASTDDS_BUILTIN_TRANSPORTS=UDPv4." >&2
-          ;;
-      esac
-    fi
     # PYTHONPYCACHEPREFIX for `docker exec` too, which skips the entrypoint
     # that sets it: the status reads use the image's bytecode.
     # Start after overlap validation so the sidecar's source bind does not
@@ -1027,6 +1032,7 @@ case "$command" in
     ready=0
     wait_for_ready_line "$deadline" || ready=$?
     if ((ready == 0)); then
+      print_peer_kits >&2
       if [[ "$operator_mode" == true || "$product" == true ]]; then
         if current=$(operator_status true 2>/dev/null); then
           if [[ "$product" == true ]]; then

@@ -14,6 +14,19 @@ formats; such changes are listed explicitly.
 - Export any History you need from the previous release before switching.
   0.5.0 opens a new History database. Keep the operation and Apply journals
   in place for their one-time upgrades.
+- ROS middleware, domain and discovery are set in the site settings' `ros`
+  section (`manyforge.site.v4`). The default stays plain ROS (Fast DDS,
+  domain 0, whole subnet), so existing setups, Isaac Sim included, keep
+  working with nothing to set. Before production, restrict it:
+  `"discovery": "this_host"`, or `"listed_hosts"` with `hosts` and
+  `interface` (each listed host gets a peer kit to source), and give the cell
+  its own `domain_id` (see "Taking a cell to production: ROS network" in the
+  workbench guide). `middleware` and `domain_id` replace exporting
+  `RMW_IMPLEMENTATION` and `ROS_DOMAIN_ID` (exported values still take
+  precedence).
+  `config/ros/isaac_static_peers.env.sh` is removed (the peer kit replaces
+  it); `config/ros/isaac_lite6_trocar_foundationpose.env.sh` is now only for
+  the Isaac ROS container, not for the shell that starts ManyForge.
 - Remove `disk_max_percent` from site settings. Archive old Workbench
   `motion-traces/` files outside the state root before starting 0.5.0.
 - Update the PLC program and bridge mapping before using an I/O bank.
@@ -48,6 +61,12 @@ formats; such changes are listed explicitly.
 
 ### Behaviour changes
 
+- ROS discovery no longer stalls for a second when a component starts on a
+  host with default UDP buffer limits. The generated Fast DDS and Cyclone DDS
+  profiles ask for 4 MiB socket buffers; raise `net.core.rmem_max` and
+  `net.core.wmem_max` on the host to 4 MiB to let them take effect (see "Host
+  UDP buffers" in the workbench guide). Start-up adds a note to the `ROS:`
+  line when the limits are smaller, and never refuses.
 - **Program and Deployment compatibility labels removed.** The hand-written
   Program `compatibility` (`assistant`, `requires`, `tags`) and Deployment
   `compatibility` (`provides`, `tags`) are gone, with their Program settings
@@ -56,11 +75,54 @@ formats; such changes are listed explicitly.
   with an assistant; otherwise Apply refuses it with
   `program_assistant_unavailable`.
 
+- **ROS network settings.** One `ros` section in the site settings
+  (`manyforge.site.v4`) chooses the ROS middleware (`middleware`:
+  `fast_dds`, `cyclone_dds` or `zenoh`), the domain (`domain_id`, 0 to 232)
+  and how far discovery reaches (`discovery`):
+  - `ros_default` (the default) is plain ROS: no generated discovery
+    profile, subnet-wide discovery as before. Existing setups, Isaac Sim
+    included, work with nothing to set. With Zenoh, other machines reach the
+    cell only once their router is connected to the cell's.
+  - `this_host` keeps ROS on this host (loopback).
+  - `listed_hosts` limits ROS to this host and the `hosts` over `interface`;
+    ManyForge writes a peer kit for each listed host (`ros.env.sh` and the
+    middleware's file) to copy there and source.
+
+  The configuration is generated once at start-up and is the same for the
+  cell's ROS processes, its component containers and the optional medkit
+  sidecar. With Zenoh, the cell runs its own router. The start-up `ROS:`
+  line, `status` and a badge in Composer's header show the effective
+  middleware, domain and discovery; with the default, the start-up line adds
+  a note to restrict it for production. ROS variables set in the launching
+  shell (`RMW_IMPLEMENTATION`, `ROS_DOMAIN_ID`, `ROS_AUTOMATIC_DISCOVERY_RANGE`,
+  `ROS_STATIC_PEERS`, profile files, ...) still take precedence and are shown
+  as manual. Before production, give the cell its own domain and restrict
+  discovery ([Taking a cell to production: ROS network](docs/operations/DEVELOPMENT_WORKBENCH.md#taking-a-cell-to-production-ros-network)).
+- **History records changes and counts repeats.** An attempt that waited
+  for nothing is recorded only when its outcome differs from the same
+  node's previous recorded attempt in the run (result, error, the values it
+  read, a Timer's duration); an identical repeat is counted on the node
+  (`program_node_counts`) instead. This covers a check, a value write that
+  left the value as it was, a wait already met (a value wait whose
+  condition held, an input wait whose input already held when the execution
+  host armed the watch) and a Timer that ran its whole duration, success or
+  failure. Always a full record: an attempt that took time (a wait that
+  waited, a motion) or acted (an I/O write or read, a request to a device,
+  a value write that changed the stored value), and every attempt held by a
+  Halt or a Stop, or ended by a Stop, an interruption or an operator
+  action. Before, every successful instant node and its failed checks were
+  counted whatever the outcome. See
+  [History coverage](docs/operations/HISTORY_COVERAGE.md).
+- **"History fell behind" alarm.** When History's queue fills, the disk
+  alarm now says that records arrived faster than they were written and
+  names both causes: the disk may have stalled, or the cell is recording
+  faster than History can write. It clears once the queue is written.
 - **Starting a cell.** The launcher prints each startup phase as it happens.
   The source-built Lyrical image provides Fast DDS (default), Cyclone DDS
-  and Zenoh. Set `RMW_IMPLEMENTATION` before startup and use the same
-  middleware and ROS domain across the cell. See
-  [Choosing the ROS middleware](docs/operations/DEVELOPMENT_WORKBENCH.md#choosing-the-ros-middleware).
+  and Zenoh. Choose the middleware in the site settings' `ros` section (or
+  set `RMW_IMPLEMENTATION` before startup) and use the same middleware and
+  ROS domain across the cell. See
+  [ROS middleware and discovery](docs/operations/DEVELOPMENT_WORKBENCH.md#ros-and-dds).
 - **Changing Scenarios.** Load applies the differences in one operation.
   It disables enabled components first. Unchanged live components can stay
   installed, including faulted ones. A retained Mock robot keeps its joint
@@ -108,9 +170,57 @@ formats; such changes are listed explicitly.
   operation journal to identify unfinished work. History records the report.
   There is no separate
   Program cycle journal.
+- **Blends.** A blend corner is a smooth curve inside the zone, using at
+  most half of each move; a reversal turns inside the zone (use zone 0 for
+  the exact point). Move until signal and moves with a contact collision rule
+  can blend. A blend is no longer refused because of the speed override.
+  See "Changed" and "Fixed".
+- **I/O.** Besides the timing above: the command and state layouts of an I/O
+  bank changed (update the PLC), a write proven not applied fails
+  instead of ending unknown, an unanswered xArm output write ends unknown and
+  is never resent, and every I/O device counts and reacts to output
+  anomalies (`output_overwritten`, `wrong_io_seq_number`,
+  `output_externally_set`). See "Added" and "Changed".
+- **History and disk.** History starts empty (`history.v11.sqlite3`) with
+  five retention classes, each with its own byte budget, and a hash chain
+  you can verify with `history verify`. The disk percentage cap
+  (`disk_max_percent`) is gone. Signal recordings around a Stop or fault
+  replace the motion-trace files (`motion-traces/`, removed).
+- **Errors and alarms.** New refusals: `program_value_capacity_exceeded`,
+  `selection_context_unavailable`, `program_assistant_unavailable`,
+  `scenario_document_dropped_fields` (an old-format Scenario until **Upgrade
+  and load**) and the "History fell behind" alarm (above). Retired:
+  `execution_event_subscription_overflow`, `historian_query_budget_exceeded`
+  and the motion-trace file codes. A Deployment with the I/O setting
+  `output_source_ack_timeout_s` is refused at Load (use
+  `output_service_lost_after_s`).
+- **Stop.** A Stop that arrives just before a planning call cancels it, and
+  a cancelled plan no longer restarts the planner process, so a Stop's planning starts
+  without rebuilding the planner scene. A replacement goal that is rejected leaves Stop
+  addressing the previous live goal (see "Stop and Reset").
+- **Removed.** The Program and Deployment `compatibility` labels, the
+  Program `text_bytes` setting, `recoverable_substitution_mode`,
+  `disk_max_percent`, the motion-trace files, `config/ros/isaac_static_peers.env.sh`,
+  `POST /api/execution/history/apply-outcomes` and the separate MCP read
+  groups (see "Breaking changes").
 
 ### Added
 
+- **ROS network settings.** The site settings' `ros` section (schema
+  `manyforge.site.v4`: `middleware`, `domain_id`, `discovery`, `hosts`,
+  `interface`), the per-cell Zenoh router, the peer kits for listed hosts,
+  the start-up `ROS:` line and note, and the badge in Composer's header; see
+  "Behaviour changes". `GET /api/site-settings` (and its MCP read tool)
+  returns the site settings, with the section as `ros`. A guide checklist,
+  [Taking a cell to production: ROS network](docs/operations/DEVELOPMENT_WORKBENCH.md#taking-a-cell-to-production-ros-network),
+  covers restricting a cell. To run `ros2` tools against the cell, load the
+  cell's own settings from `current/ros-discovery/cell.env.sh` in the state
+  folder ([Troubleshooting](docs/operations/TROUBLESHOOTING.md)).
+- [Troubleshooting](docs/operations/TROUBLESHOOTING.md#everything-goes-stale-for-seconds-at-a-time-jetson-nvme-stalls)
+  explains the Jetson NVMe stall (every component and the Manager go stale
+  for up to about 30 s, with `nvme ... timeout` in the kernel log): its
+  cause, what ManyForge keeps doing meanwhile, and the fix
+  (`nvme_core.default_ps_max_latency_us=0`).
 - The 3D view's point cloud has a rate setting (Viewer settings, Display;
   default 5 Hz, never above the robot update rate). A point-cloud source
   reading a RealSense camera component's cloud turns the driver's point cloud
@@ -502,8 +612,15 @@ formats; such changes are listed explicitly.
 ### Known issues
 
 - During Enable, a robot or gripper can report `component_owner_stalled`
-  if an internal task exceeds four seconds. The fault clears when the
-  task finishes. If it persists, restart ManyForge.
+  if an internal task exceeds four seconds (seen once on a Jetson Thor after
+  about 25 minutes of running, in 0.4.1 and 0.4.2, while preparing the
+  component's measured joint state). The fault clears when the task
+  finishes. If it persists, restart ManyForge.
+- A controller-manager reply can still be missed under load. The execution
+  host now loads each component's controllers itself and the Fast DDS reply
+  wait is longer, but an unanswered request is never repeated automatically:
+  Load can then stop at `preparing_components` with the result unknown.
+  Recover the component or Apply again to restart the failed launch.
 
 ## 0.4.2 – 2026-12-05
 
@@ -537,12 +654,15 @@ A patch of 0.4.1 for the published ManyForge image.
   gripper (seen once on a Jetson Thor after the application had run for about
   25 minutes; also in 0.4.1): preparing the component's measured joint state
   took longer than its 4 s bound. If the fault does not clear, restart
-  with `./manyforge stop` and `./manyforge run`.
+  with `./manyforge stop` and `./manyforge run`. Still open in 0.5.0.
 - Under load, a missed controller-manager reply could fail Load at
-  `preparing_components`. Version 0.5.0 changes controller startup and
-  the Fast DDS service reply settings.
-- Version 0.5.0 restores reference checks on Program writes and fixes
-  the `frame_missing` refusal for valid persistent target-frame poses.
+  `preparing_components`. Reduced in 0.5.0: the execution host loads the
+  controllers itself and Fast DDS waits up to two seconds for the reply
+  reader. A missed reply can still leave the result unknown (see the 0.5.0
+  known issues).
+- Program writes did not check references. Fixed in 0.5.0: a write checks
+  the key's allowed frames and referenced Scene resources, and a persistent
+  pose with a valid target frame is no longer refused as `frame_missing`.
 
 ## 0.4.1 – 2026-12-05
 
@@ -601,14 +721,17 @@ every release (OD-467).
 
 ### Known issues
 
-- Values written by Program nodes are checked only for their type: a frame outside a
-  key's allowed frames, or a scene resource or target frame that does not exist, is
-  not refused when written (0.3 refused it). The error appears when the value is used.
+- Values written by Program nodes were checked only for their type: a frame outside a
+  key's allowed frames, or a scene resource or target frame that does not exist, was
+  not refused when written (0.3 refused it). Fixed in 0.5.0: the write is refused
+  at once.
 - Setting a persistent stored pose that refers to a target frame by hand (Composer or
-  API) is refused as `frame_missing`. Version 0.5.0 fixes both value issues.
+  API) was refused as `frame_missing`. Fixed in 0.5.0.
 - Concurrent component startup could leave Load at `preparing_components`
-  after a missed service reply. Version 0.5.0 moves controller loading
-  into the execution host and changes Fast DDS reply handling.
+  after a missed service reply. Reduced in 0.5.0: the execution host loads
+  the controllers itself and Fast DDS waits longer for the reply reader; a
+  missed reply can still leave the result unknown (see the 0.5.0 known
+  issues).
 
 ## 0.4.0 – 2026-12-03
 

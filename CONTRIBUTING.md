@@ -91,6 +91,9 @@ GitHub Actions runs in two tiers. Superseded runs on the same ref are cancelled.
   (`test-all.sh ros` and `ros-e2e`) in that image on the same commit; it never
   builds the image and does not run nightly on `dev`. Between releases, run the
   same suites locally (`local-ci`, below).
+- **Release candidate image:** `manyforge-image` also runs by hand on `dev`
+  (`gh workflow run manyforge-image.yml --ref dev`) and publishes
+  `manyforge:dev-<12-char sha>`; see [Release candidate image](#release-candidate-image).
 - **`local-ci`** runs every lane, including the ROS integration and e2e
   suites, in the development containers on a self-hosted runner labelled
   `manyforge-local`. It starts on release tags and on demand only, never on
@@ -130,13 +133,15 @@ without explicit authorization.
    `manyforge_xarm_control/vendor/driver.yaml`) is on the fork's
    `lyrical-no-gazebo` branch. For `v0.4.2`:
    `3654c9afef9c51c3bd6723d65ccecca166bc38b0`.
-4. Run the applicable gates, squash-merge `dev` into `main` and tag
+4. Build a release candidate and run the gates on it (below), then squash-merge
+   `dev` into `main` and tag
    `vX.Y.Z` (for this release `v0.4.2`; `v0.4.1` is `main` at `15609ff5`,
    `v0.4.0` is `main` at `805df228`,
    `v0.3.1` is `main` at `9e7f528f`,
    `v0.3.0` is `main` at `3fc751bc`,
    `v0.2.1` is `main` at `34bb5f4a`, `v0.2.0` is `main` at `3cc3e5d5`,
    `v0.1.0` is `main` at `8ae05265`).
+   The release tag is set only after the gates pass.
 5. Pushing the tag publishes the images; there is no manual image step. The
    `ros-image` workflow runs on the tag and publishes
    `ghcr.io/pastoriomarco/manyforge-ros:<VERSION>`, the image
@@ -154,6 +159,27 @@ without explicit authorization.
    with `gh workflow run site.yml --ref main`.
 6. Tag the maintainer's private specification repository with the same `vX.Y.Z`
    at the commit that matches the release.
+
+### Release candidate image
+
+Gates that need the complete image (x86 acceptance, the IPC jitter test) run on
+a candidate built from `dev`, before any release tag exists:
+
+1. Push the commit to `dev` and wait for `ros-image` to publish the reference
+   ROS image for it (`manyforge-ros:inputs-<hash>`; a commit that leaves the
+   ROS image inputs unchanged reuses the existing one).
+2. Start the build: `gh workflow run manyforge-image.yml --ref dev`. It builds
+   the dispatched `dev` commit on amd64 and arm64, FROM that commit's ROS image
+   (it fails with a message if that image is not published yet; it never builds
+   ROS). Only `dev` and release tags are accepted; any other branch is refused.
+3. It publishes `ghcr.io/pastoriomarco/manyforge:dev-<12-char commit sha>` and
+   `ghcr.io/pastoriomarco/manyforge-handeye:dev-<12-char commit sha>`, and
+   nothing else: never `<VERSION>` or `latest`. The run summary shows the exact
+   tag and digest.
+4. Pull it on the test machine, on x86 or arm64 (Docker picks the platform):
+   `docker pull ghcr.io/pastoriomarco/manyforge:dev-<12-char sha>`.
+5. Run the gates on that image. When they pass, tag the same commit's release
+   (step 4 above); the tag build publishes `<VERSION>`.
 
 ## Reporting issues
 

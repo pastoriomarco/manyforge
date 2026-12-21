@@ -22,7 +22,7 @@
           "starter_image_reference_invalid", "starter_image_not_allowed", "starter_camera_not_found",
           "starter_camera_ambiguous", "starter_image_absent", "starter_engines_absent",
           "starter_container_name_in_use", "starter_container_remove_failed", "starter_capacity_exceeded",
-          "starter_docker_failed"]},
+          "starter_docker_failed", "starter_ros_environment_unavailable"]},
         "detail": {"type": "string", "maxLength": 400}
       }
     },

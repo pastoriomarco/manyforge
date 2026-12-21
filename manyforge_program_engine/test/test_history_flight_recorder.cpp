@@ -43,23 +43,18 @@ namespace {
   return Records(rig, "manyforge.program_flight_recorder.v1");
 }
 
-// Test 4 and 5 on the owner: a counted leaf's success is counted, not a row
-// (the other leaf keeps its row), and the run's end writes the counts.
-TEST(HistoryFlightRecorder, ACountedLeafIsCountedAndTheRunEndWritesItsCounts) {
-  OwnerRigOptions options;
-  options.counted_nodes = {"arm_move"};
-  OwnerRig rig = HistoryRig(options);
+// OD-673 rule 1 on the owner: a motion acts (its request) and waits for its
+// result: each attempt is one full row, never counted, and a run without
+// counted attempts writes no count record.
+TEST(HistoryFlightRecorder, AMotionIsAlwaysRecordedAndNeverCounted) {
+  OwnerRig rig = HistoryRig();
   rig.Result(rig.Submit("arm_move"), Motion({{"outcome", Text("succeeded")}}));
   rig.Result(rig.Submit("tool_move"), Motion({{"outcome", Text("succeeded")}}));
   ASSERT_EQ(rig.owner->state(), RunState::kSucceeded);
-  ASSERT_EQ(rig.records.attempts.size(), 1U);
-  EXPECT_EQ(Field(rig.records.attempts[0], "node_instance_id"), Text("tool_move"));
-  const auto counts = Records(rig, "manyforge.program_node_counts.v1");
-  ASSERT_EQ(counts.size(), 1U);
-  EXPECT_EQ(Field(counts[0], "reason"), Text("run_end"));
-  const CanonicalValue &node = Field(counts[0], "nodes").as_array().at(0);
-  EXPECT_EQ(Field(node, "node_instance_id"), Text("arm_move"));
-  EXPECT_EQ(Field(node, "succeeded"), CanonicalValue(1.0));
+  ASSERT_EQ(rig.records.attempts.size(), 2U);
+  EXPECT_EQ(Field(rig.records.attempts[0], "node_instance_id"), Text("arm_move"));
+  EXPECT_EQ(Field(rig.records.attempts[1], "node_instance_id"), Text("tool_move"));
+  EXPECT_TRUE(Records(rig, "manyforge.program_node_counts.v1").empty());
   EXPECT_TRUE(Saves(rig).empty());
   EXPECT_EQ(rig.history->refused(), 0U);
 }

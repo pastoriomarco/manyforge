@@ -629,6 +629,39 @@ TEST(WaitForInputNode, AnAuthoredLevelWaitIsRegisteredAndItsPushedMatchEndsTheNo
   EXPECT_EQ(Member(rig.after.requests[0].members, "registration"), Registration());
 }
 
+// OD-673: a wait whose watch the host found met when it armed it
+// (`matched_when_armed` on its accepted) and that completes on that match
+// says so to History; one met later does not, and neither does one a Halt
+// held (it registered again).
+TEST(WaitForInputNode, AWatchMetWhenArmedIsTheAttemptsHistoryFactUnlessAHaltHeldIt) {
+  for (const bool armed : {true, false}) {
+    SCOPED_TRACE(armed);
+    Rig rig;
+    auto action = rig.Make("io.wait_for_input", {{"signal", Signal()}, {"expected_value", Flag(true)}});
+    auto context = rig.Context();
+    ASSERT_TRUE(action->Enter(context).running());
+    const RequestRef watch = context.LastRef();
+    ASSERT_TRUE(JudgeAct(*action, context,
+                         CompleteAcceptedOf(context, watch,
+                                            {{"registration", Registration()}, {"matched_when_armed", Flag(armed)}}))
+                    .running());
+    EXPECT_TRUE(JudgeAct(*action, context, CompleteFactOf(watch, "watch_matched", NoSampleMatch())).succeeded());
+    EXPECT_EQ(action->HistoryFacts().matched_when_armed, armed);
+  }
+  Rig rig;
+  auto action = rig.Make("io.wait_for_input", {{"signal", Signal()}, {"expected_value", Flag(true)}});
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  ASSERT_TRUE(action->ResumeAfterHalt(context).running());  // registered again
+  const RequestRef again = context.LastRef();
+  ASSERT_TRUE(JudgeAct(*action, context,
+                       CompleteAcceptedOf(context, again,
+                                          {{"registration", Registration()}, {"matched_when_armed", Flag(true)}}))
+                  .running());
+  EXPECT_TRUE(JudgeAct(*action, context, CompleteFactOf(again, "watch_matched", NoSampleMatch())).succeeded());
+  EXPECT_FALSE(action->HistoryFacts().matched_when_armed);
+}
+
 // KEEP-AS-REFERENCE (io wait timeout): `timeout_s` from the Start, held time
 // left out; on expiry the watch is released and the node fails io_wait_timeout.
 TEST(WaitForInputNode, TheTimeoutCountsFromTheStartWithoutHeldTimeThenReleases) {
@@ -662,6 +695,25 @@ TEST(SetValueNode, AnEngineOnlyKeyIsWrittenAtTheResultWithoutARequest) {
   EXPECT_TRUE(action->Enter(context).succeeded());
   EXPECT_TRUE(context.sent.empty());
   EXPECT_EQ(std::get<CanonicalValue>(rig.store->Read("count")), Int(7));
+}
+
+// OD-673: whether a write acted is the commit's fact, not its inputs': two
+// nodes alternating on one key each change it although each writes what it
+// wrote before; a write of the value already held changes nothing.
+TEST(SetValueNode, AWriteActedExactlyWhenItChangedTheStoredValue) {
+  Rig rig({Key("count", "int64", KeyAccess::kReadWrite, Int(0))});
+  const auto write = [&rig](const std::string &node, const std::int64_t value) {
+    auto action = rig.Make("logic.set_value", {{"key", Text("count")}, {"value", Int(value)}}, node);
+    auto context = rig.Context(node);
+    EXPECT_TRUE(action->Enter(context).succeeded());
+    EXPECT_TRUE(context.sent.empty());
+    return action->HistoryFacts().changed_values;
+  };
+  EXPECT_TRUE(write("a", 1));   // 0 -> 1
+  EXPECT_TRUE(write("b", 0));   // 1 -> 0
+  EXPECT_TRUE(write("a", 1));   // a's inputs as before; the value changed again
+  EXPECT_FALSE(write("a", 1));  // already 1
+  EXPECT_EQ(std::get<CanonicalValue>(rig.store->Read("count")), Int(1));
 }
 
 // KEEP-AS-REFERENCE wait_for_value_count_mode_counts_held_time /

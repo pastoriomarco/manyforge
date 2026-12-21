@@ -141,7 +141,7 @@ new version and how to fall back.
 ### Real robots
 
 Machine facts (robot addresses, extra project folders) go in a site settings
-file, `{"schema":"manyforge.site.v2","device_addresses":{"lite6_main":"192.168.1.31"}}`;
+file, `{"schema":"manyforge.site.v4","device_addresses":{"lite6_main":"192.168.1.31"}}`;
 export its absolute path as `MANYFORGE_SITE_SETTINGS` before `./manyforge run`
 (`MANYFORGE_DEV_SITE_SETTINGS` before `./scripts/compose-dev.sh start`).
 Scenarios name the address key, never the address. Physical robot use
@@ -149,13 +149,19 @@ requires attended sessions and the integrator's own safety system; a
 simulated run does not qualify a physical robot. See
 [Real robot setup](docs/operations/REAL_ROBOT_SETUP.md).
 
+ROS discovery is plain ROS by default: every machine on the subnet with the
+same middleware and domain finds the cell, with nothing to set. Before
+production, restrict it and give the cell its own domain
+([Taking a cell to production: ROS network](docs/operations/DEVELOPMENT_WORKBENCH.md#taking-a-cell-to-production-ros-network)).
+
 ### Isaac Sim
 
 Open the matching scene with its ROS 2 bridge and Simulation Interfaces in
 Isaac Sim separately, then load the corresponding `sim_` Scenario. The
-workbench does not start Isaac or load the world. Use the same
-`ROS_DOMAIN_ID` and ROS middleware on both machines and leave `ROS_AUTOMATIC_DISCOVERY_RANGE`
-unset (`SUBNET`) so the two hosts discover each other
+workbench does not start Isaac or load the world. Use the same ROS
+middleware and domain on both machines (Fast DDS and domain 0 by default);
+with the default plain ROS discovery Isaac Sim on another machine is found
+with nothing else to set
 ([Isaac Sim ROS environment](docs/operations/STACK_SETUP.md#isaac-sim-ros-environment)). Keep Isaac at about
 real time: the arm controllers follow wall-clock time. A simulation that is
 not playing never blocks Activate or Execute; its robots show **Simulation

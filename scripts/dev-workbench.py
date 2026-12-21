@@ -928,7 +928,8 @@ class Workbench:
         self.disk_limits = run_session.site_disk_limits(site)
         # Soft core-file limit of the Manager (site `core_dumps`; 0 when off).
         self.core_dump_limit_bytes = run_session.site_core_dump_limit(site)
-        self.ros_discovery_setting = run_session.site_ros_discovery(site)
+        # Middleware, domain and discovery: fixed for the session (OD-672).
+        self.ros_setting = run_session.site_ros(site)
         # Additional browser client origins (site `client_origins`).
         self.client_origins = run_session.site_client_origins(site)
         self.runtime_root = STATE_ROOT / "current"
@@ -1407,23 +1408,16 @@ class Workbench:
             return False
 
     def _start_ros_discovery(self) -> None:
-        directory = self.runtime_root / "ros-discovery"
+        """Generate the session's ROS configuration once, before any ROS process starts."""
         discovery = ros_discovery.configure(
-            self.ros_discovery_setting, os.environ, directory,
+            self.ros_setting, os.environ, self.runtime_root / ros_discovery.FOLDER,
             isaac_host=os.environ.get("MANYFORGE_DEV_ISAAC_HOST"),
         )
-        directory.mkdir(exist_ok=True)
-        status = directory / "status.json"
-        status.write_text(_json(discovery.status), encoding="utf-8")
-        # The sidecar mounts only this session's discovery directory.
-        peer_environment = ros_discovery.medkit_environment(
-            discovery, directory, os.environ.get("ROS_DOMAIN_ID")
-        )
-        environment_path = directory / "environment.json"
-        environment_path.write_text(_json(peer_environment), encoding="utf-8")
-        environment_path.chmod(0o400)
+        # The Manager and every process it starts: these win over whatever a
+        # ROS setup script sourced later (the overlay import) put in os.environ.
         self.ros_discovery_environment = {
-            **discovery.environment, "MANYFORGE_ROS_DISCOVERY_STATUS": str(status),
+            **discovery.environment,
+            "MANYFORGE_ROS_DISCOVERY_STATUS": str(discovery.directory / "status.json"),
         }
         print(discovery.summary(), flush=True)
         if not discovery.starts_router:
@@ -1431,7 +1425,7 @@ class Workbench:
         # compose-dev starts the router container only after this session's
         # generated configuration exists. The startup PID crosses a dedicated
         # bind mount, never the Docker socket or the workbench state tree.
-        pid_path = directory / "router.pid"
+        pid_path = discovery.directory / "router.pid"
         pid_path.touch(mode=0o600, exist_ok=False)
         print("manyforge-zenoh-router-required", flush=True)
         pid = None

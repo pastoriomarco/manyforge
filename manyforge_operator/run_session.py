@@ -10,9 +10,10 @@ may hold. The caller holds the root directory's flock for the whole start.
 from __future__ import annotations
 
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import fcntl
+import ipaddress
 import json
 import math
 import os
@@ -1054,13 +1055,13 @@ class DiskLimits:
 
 
 # The site settings file (machine facts). The launchers read only its disk
-# members, `core_dumps` and `ros_discovery`; the Manager and the execution host
-# read the file themselves.
-SITE_SETTINGS_SCHEMA = "manyforge.site.v3"
+# members, `core_dumps`, `ros` and `client_origins`; the Manager and the
+# execution host read the file themselves.
+SITE_SETTINGS_SCHEMA = "manyforge.site.v4"
 SITE_SETTINGS_MAX_BYTES = 1024 * 1024
 _SITE_MEMBERS = frozenset({"schema", "device_addresses", "project_folders",
                            "disk_always_free_bytes", "disk_machine_minimum_bytes",
-                           "core_dumps", "ros_discovery", "client_origins"})
+                           "core_dumps", "ros", "client_origins"})
 # The largest integer a JSON number carries exactly.
 _SITE_MAX_BYTES_VALUE = 2 ** 53 - 1
 
@@ -1075,11 +1076,11 @@ def site_schema_has_disk_limits(schema: object) -> bool:
     True when the schema carries the disk limits and ``core_dumps``. Decided
     exception: version 1 files carry neither and use the defaults.
     """
-    if schema in ("manyforge.site.v2", SITE_SETTINGS_SCHEMA):
+    if schema in ("manyforge.site.v2", "manyforge.site.v3", SITE_SETTINGS_SCHEMA):
         return True
     if schema == "manyforge.site.v1":
         return False
-    raise ValueError("site settings schema must be manyforge.site.v3, v2 or v1")
+    raise ValueError("site settings schema must be manyforge.site.v4, v3, v2 or v1")
 
 
 def site_client_origins(site: Mapping[str, object]) -> tuple[str, ...]:
@@ -1092,8 +1093,8 @@ def site_client_origins(site: Mapping[str, object]) -> tuple[str, ...]:
     if "client_origins" not in site:
         return ()
     origins = site["client_origins"]
-    if site.get("schema") != SITE_SETTINGS_SCHEMA:
-        raise ValueError("site settings client_origins needs schema manyforge.site.v3")
+    if site.get("schema") not in ("manyforge.site.v3", SITE_SETTINGS_SCHEMA):
+        raise ValueError("site settings client_origins needs schema manyforge.site.v3 or later")
     if not isinstance(origins, list) or not all(isinstance(origin, str) for origin in origins):
         raise ValueError("site settings client_origins must be a list of origin strings")
     # The list reaches Composer as one comma-joined value: no entry may be
@@ -1106,12 +1107,12 @@ def site_client_origins(site: Mapping[str, object]) -> tuple[str, ...]:
 
 
 class RosDiscoverySettingsError(ValueError):
-    """A `ros_discovery` refusal, typed as the Manager's: `path` names the member
-    and `problem` the ProblemKind (error_details.fbs); the message is for logs."""
+    """A `ros` refusal, typed as the Manager's: `path` names the member and
+    `problem` the ProblemKind (error_details.fbs); the message is for logs."""
 
     code = "site_settings_ros_discovery_invalid"
 
-    def __init__(self, message: str, *, path: str = "ros_discovery", problem: str = "invalid_value") -> None:
+    def __init__(self, message: str, *, path: str = "ros", problem: str = "invalid_value") -> None:
         super().__init__(message)
         self.path = path
         self.problem = problem
@@ -1126,22 +1127,100 @@ class RosDiscoverySettingsError(ValueError):
             sort_keys=True, separators=(",", ":"))
 
 
-def site_ros_discovery(site: Mapping[str, object]) -> tuple[tuple[str, ...], str | None]:
-    """The `ros_discovery` peers and interface, as written.
+# The site's `middleware` choices and the ROS middleware each one selects.
+ROS_MIDDLEWARES = {"fast_dds": "rmw_fastrtps_cpp", "cyclone_dds": "rmw_cyclonedds_cpp",
+                   "zenoh": "rmw_zenoh_cpp"}
+ROS_DISCOVERY_CHOICES = ("this_host", "listed_hosts", "ros_default")
+ROS_DOMAIN_MAX = 232
+
+
+@dataclass(frozen=True)
+class RosSetting:
+    """The site's `ros` section, defaults filled in: fixed for a session.
+
+    The shipped default is plain ROS (`ros_default`): it works out of the box,
+    also with several machines; production cells restrict it (OD-672).
+    `discovery_written`: the site file names `discovery` (the start-up line
+    reminds otherwise)."""
+
+    middleware: str = "fast_dds"
+    domain_id: int = 0
+    discovery: str = "ros_default"
+    hosts: tuple[str, ...] = ()
+    interface: str | None = None
+    discovery_written: bool = field(default=False, compare=False)
+
+
+def site_ros(site: Mapping[str, object]) -> RosSetting:
+    """The `ros` section, as written, with its defaults.
 
     The C++ Manager is the one owner of the site document and validates it in
-    full (site_settings.cpp); the launchers only read the two values and check
-    what a split launch needs (scripts/lib/ros_discovery.py).
+    full (site_settings.cpp), after the launcher has generated the session's
+    ROS configuration; the launcher checks the shape it reads so that a wrong
+    entry is refused before ROS starts. Host names and the interface are
+    resolved by scripts/lib/ros_discovery.py.
     """
-    discovery = site.get("ros_discovery")
-    if discovery is None:
-        return (), None
-    try:
-        return tuple(discovery["allowed_peers"]), discovery.get("interface")
-    except (KeyError, TypeError, AttributeError) as error:
-        raise RosDiscoverySettingsError(
-            "ros_discovery cannot be read: it needs allowed_peers",
-            path="ros_discovery.allowed_peers", problem="missing") from error
+    ros = site.get("ros")
+    if ros is None:
+        return RosSetting()
+    if site.get("schema") != SITE_SETTINGS_SCHEMA:
+        raise RosDiscoverySettingsError(f"ros needs schema {SITE_SETTINGS_SCHEMA}", problem="not_allowed")
+    if not isinstance(ros, dict):
+        raise RosDiscoverySettingsError("ros must be an object", problem="wrong_type")
+    for name in sorted(ros.keys() - {"middleware", "domain_id", "discovery", "hosts", "interface"}):
+        raise RosDiscoverySettingsError(f"ros has the unknown member {name}", path=f"ros.{name}",
+                                        problem="unknown_member")
+
+    def choice(name: str, allowed, default: str) -> str:
+        value = ros.get(name, default)
+        if not isinstance(value, str):
+            raise RosDiscoverySettingsError(f"ros.{name} must be text", path=f"ros.{name}",
+                                            problem="wrong_type")
+        if value not in allowed:
+            raise RosDiscoverySettingsError(f"ros.{name} must be one of {', '.join(allowed)}",
+                                            path=f"ros.{name}")
+        return value
+
+    middleware = choice("middleware", tuple(ROS_MIDDLEWARES), RosSetting.middleware)
+    discovery = choice("discovery", ROS_DISCOVERY_CHOICES, RosSetting.discovery)
+    domain = ros.get("domain_id", RosSetting.domain_id)
+    if isinstance(domain, bool) or not isinstance(domain, (int, float)):
+        raise RosDiscoverySettingsError("ros.domain_id must be an integer", path="ros.domain_id",
+                                        problem="wrong_type")
+    if not 0 <= domain <= ROS_DOMAIN_MAX or int(domain) != domain:
+        raise RosDiscoverySettingsError(f"ros.domain_id must be an integer from 0 to {ROS_DOMAIN_MAX}",
+                                        path="ros.domain_id", problem="out_of_range")
+    if discovery != "listed_hosts":
+        for name in ("hosts", "interface"):
+            if name in ros:
+                raise RosDiscoverySettingsError(f"ros.{name} is read only with discovery listed_hosts",
+                                                path=f"ros.{name}", problem="not_allowed")
+        return RosSetting(middleware, int(domain), discovery, discovery_written="discovery" in ros)
+    hosts, interface = ros.get("hosts"), ros.get("interface")
+    for name, value in (("hosts", hosts), ("interface", interface)):
+        if value is None:
+            raise RosDiscoverySettingsError(f"discovery listed_hosts needs ros.{name}", path=f"ros.{name}",
+                                            problem="missing")
+    if not isinstance(hosts, list) or not all(isinstance(host, str) for host in hosts):
+        raise RosDiscoverySettingsError("ros.hosts must be a list of host names or addresses",
+                                        path="ros.hosts", problem="wrong_type")
+    if not hosts:
+        raise RosDiscoverySettingsError("discovery listed_hosts needs at least one host", path="ros.hosts")
+    # Written addresses: IPv4 or global IPv6, one family (scripts/lib/ros_discovery.py checks resolved names).
+    addresses = []
+    for host in hosts:
+        try:
+            addresses.append(ipaddress.ip_address(host))
+        except ValueError:
+            continue
+    if (any(address.version == 6 and address.is_link_local for address in addresses)
+            or len({address.version for address in addresses}) > 1):
+        raise RosDiscoverySettingsError("ros.hosts must be IPv4 or global IPv6 addresses of one family",
+                                        path="ros.hosts")
+    if not isinstance(interface, str):
+        raise RosDiscoverySettingsError("ros.interface must be an interface name", path="ros.interface",
+                                        problem="wrong_type")
+    return RosSetting(middleware, int(domain), discovery, tuple(hosts), interface, discovery_written=True)
 
 
 def _site_integer(site: Mapping[str, object], name: str, low: int, high: int, default: int,

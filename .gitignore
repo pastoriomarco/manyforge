@@ -31,3 +31,6 @@ manyforge_assistant_bridge/audit.log*
 
 # Project folder of scripts/smoke-new-scenario-api.py (removed after a passing run)
 examples/.smoke-new-scenario-*/
+
+# History queue load gate Scenarios (scripts/soak/history_load/build_scenarios.py generates them)
+scripts/soak/history_load/history_*.scenario/

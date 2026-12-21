@@ -55,17 +55,57 @@ TEST(SiteSettings, CarriesAbsoluteProjectFoldersInFileOrder) {
   EXPECT_TRUE(both.project_folders().empty());
 }
 
-TEST(SiteSettings, DiscoveryIsVersionThreeOnly) {
+TEST(SiteSettings, RosIsVersionFourOnly) {
   EXPECT_NO_THROW(static_cast<void>(ParseSiteSettings(
-      R"({"schema":"manyforge.site.v3","ros_discovery":{"allowed_peers":["::1","other.example"],"interface":"eth0"}})")));
+      R"({"schema":"manyforge.site.v4","ros":{"middleware":"zenoh","domain_id":232,"discovery":"listed_hosts","hosts":["::1","other.example"],"interface":"eth0"}})")));
+  EXPECT_NO_THROW(static_cast<void>(ParseSiteSettings(R"({"schema":"manyforge.site.v4","ros":{}})")));
   EXPECT_NO_THROW(static_cast<void>(ParseSiteSettings(
-      R"({"schema":"manyforge.site.v3","ros_discovery":{"allowed_peers":[]}})")));
+      R"({"schema":"manyforge.site.v4","ros":{"middleware":"cyclone_dds","discovery":"ros_default"}})")));
+  EXPECT_NO_THROW(static_cast<void>(ParseSiteSettings(
+      R"({"schema":"manyforge.site.v4","ros":{"middleware":"fast_dds","domain_id":0,"discovery":"this_host"}})")));
+  const auto refused = [](const char *document, const char *path, core::ProblemKind kind) {
+    try {
+      static_cast<void>(ParseSiteSettings(document));
+      ADD_FAILURE() << "expected SiteRosDiscoverySettingsError for " << document;
+    } catch (const SiteRosDiscoverySettingsError &error) {
+      EXPECT_EQ(error.problem().path, path) << document;
+      EXPECT_EQ(error.problem().problem, kind) << document;
+    }
+  };
+  refused(R"({"schema":"manyforge.site.v3","ros":{}})", "ros", core::ProblemKind::not_allowed);
+  refused(R"({"schema":"manyforge.site.v4","ros":[]})", "ros", core::ProblemKind::wrong_type);
+  refused(R"({"schema":"manyforge.site.v4","ros":{"peers":[]}})", "ros.peers",
+          core::ProblemKind::unknown_member);
+  refused(R"({"schema":"manyforge.site.v4","ros":{"middleware":"rmw_fastrtps_cpp"}})",
+          "ros.middleware", core::ProblemKind::invalid_value);
+  refused(R"({"schema":"manyforge.site.v4","ros":{"discovery":"subnet"}})", "ros.discovery",
+          core::ProblemKind::invalid_value);
+  refused(R"({"schema":"manyforge.site.v4","ros":{"domain_id":233}})", "ros.domain_id",
+          core::ProblemKind::out_of_range);
+  refused(R"({"schema":"manyforge.site.v4","ros":{"domain_id":"1"}})", "ros.domain_id",
+          core::ProblemKind::wrong_type);
+  refused(R"({"schema":"manyforge.site.v4","ros":{"hosts":["192.168.10.1"],"interface":"eth0"}})",
+          "ros.hosts", core::ProblemKind::not_allowed);
+  refused(R"({"schema":"manyforge.site.v4","ros":{"discovery":"ros_default","interface":"eth0"}})",
+          "ros.interface", core::ProblemKind::not_allowed);
+  refused(R"({"schema":"manyforge.site.v4","ros":{"discovery":"listed_hosts","interface":"eth0"}})",
+          "ros.hosts", core::ProblemKind::missing);
+  refused(R"({"schema":"manyforge.site.v4","ros":{"discovery":"listed_hosts","hosts":[],"interface":"eth0"}})",
+          "ros.hosts", core::ProblemKind::invalid_value);
+  refused(R"({"schema":"manyforge.site.v4","ros":{"discovery":"listed_hosts","hosts":["a","a"],"interface":"eth0"}})",
+          "ros.hosts", core::ProblemKind::duplicate);
+  refused(R"({"schema":"manyforge.site.v4","ros":{"discovery":"listed_hosts","hosts":["fe80::1"],"interface":"eth0"}})",
+          "ros.hosts", core::ProblemKind::invalid_value);
+  refused(R"({"schema":"manyforge.site.v4","ros":{"discovery":"listed_hosts","hosts":["192.168.10.1","name","2001:db8::1"],"interface":"eth0"}})",
+          "ros.hosts", core::ProblemKind::invalid_value);
+  refused(R"({"schema":"manyforge.site.v4","ros":{"discovery":"listed_hosts","hosts":["192.168.10.1"]}})",
+          "ros.interface", core::ProblemKind::missing);
+  refused(R"({"schema":"manyforge.site.v4","ros":{"discovery":"listed_hosts","hosts":["192.168.10.1"],"interface":"a/b"}})",
+          "ros.interface", core::ProblemKind::invalid_value);
+  // The replaced v3 section is not read any more.
   EXPECT_THROW(static_cast<void>(ParseSiteSettings(
-      R"({"schema":"manyforge.site.v2","ros_discovery":{"allowed_peers":[]}})")),
-               SiteRosDiscoverySettingsError);
-  EXPECT_THROW(static_cast<void>(ParseSiteSettings(
-      R"({"schema":"manyforge.site.v3","ros_discovery":{"allowed_peers":["192.168.10.1"]}})")),
-               SiteRosDiscoverySettingsError);
+      R"({"schema":"manyforge.site.v3","ros_discovery":{"allowed_peers":[]}})")),
+               SiteSettingsError);
 }
 
 TEST(SiteSettings, ClientOriginsAreVersionThreeOnlyAndWellFormed) {
@@ -162,7 +202,7 @@ TEST(SiteSettings, ClientOriginsAreVersionThreeOnlyAndWellFormed) {
 TEST(SiteSettings, UnknownSchemaIsReportedBeforeDiscovery) {
   try {
     static_cast<void>(ParseSiteSettings(
-        R"({"schema":"manyforge.site.v4","ros_discovery":{"allowed_peers":[]}})"));
+        R"({"schema":"manyforge.site.v5","ros":{}})"));
     FAIL() << "expected SiteSettingsError";
   } catch (const SiteRosDiscoverySettingsError &) {
     FAIL() << "discovery was validated before the schema";
@@ -177,7 +217,7 @@ TEST(SiteSettings, RejectsMalformedAndNonClosedShapes) {
   const std::vector<std::string> invalid{
       "not: [valid",
       "[]",
-      Replace(sample, "manyforge.site.v2", "manyforge.site.v4"),
+      Replace(sample, "manyforge.site.v2", "manyforge.site.v5"),
       Replace(sample, "}}", R"(},"disk_max_percent":10})"),
       Replace(sample, "}}", R"(},"disk_always_free_bytes":-1})"),
       Replace(sample, "}}", R"(},"disk_always_free_bytes":9007199254740992})"),

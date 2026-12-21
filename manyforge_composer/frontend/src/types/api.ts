@@ -35,14 +35,20 @@ export interface HealthResponse {
   rosDiscovery?: RosDiscoveryStatus;
 }
 
+/** The session's effective ROS middleware, domain and discovery (fixed until a restart). */
 export interface RosDiscoveryStatus {
-  mode: 'site-default' | 'site-setting' | 'manual-env';
+  discovery: 'this_host' | 'listed_hosts' | 'ros_default' | 'manual';
   rmw: string;
-  scope: 'loopback' | 'peers' | 'manual';
+  domainId: number;
+  /** The listed hosts as written (discovery `listed_hosts`). */
+  hosts: string[];
+  /** Their resolved addresses. */
   peers: string[];
   interface: string | null;
   shm: 'off' | 'on' | 'unknown';
   duplicatesCollapsed: boolean;
+  /** One peer kit folder per listed host. */
+  peerKits: string[];
 }
 
 export interface StartupScenarioNotice {

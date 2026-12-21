@@ -51,9 +51,9 @@ to bind the new session's discovery directory.
 The container runs as `medkit` with UID 1000. The workbench runs under
 the launching user’s UID. For this sidecar, launch the workbench as UID 1000
 so the owner-only discovery files are readable through the read-only mount.
-The sidecar joins the cell’s ROS discovery scope with the generated client
-settings in `environment.json`. Start ManyForge with generated discovery
-settings before starting medkit. Manual discovery variables are not passed
+The sidecar joins the cell’s ROS graph with the session's client settings in
+`environment.json` (the site settings' `ros` middleware, domain and
+discovery). Start ManyForge before starting medkit. Manual discovery variables are not passed
 to medkit. With manual discovery, medkit exits with status 78 and reports
 `medkit_manual_discovery_unsupported`. The main session can still use manual discovery.
 

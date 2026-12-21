@@ -24,6 +24,7 @@ def _copy_retention_helper(launcher: Path) -> None:
         "startup_progress.py",
         "collect_bundle.py",
         "launcher_helper.py",
+        "ros_discovery.py",
     ):
         (target.parent / name).write_text(
             (REPOSITORY_ROOT / "scripts/lib" / name).read_text()
@@ -1466,7 +1467,7 @@ def test_start_completes_mounted_stopped_predecessor_capture_and_preserves_durab
     archived_durable = archived[0] / "execution-state/operation-journal.sqlite3"
     assert archived_durable.read_bytes() == before and not partial.exists()
     assert not durable.exists()
-    assert {p.name for p in (root / "current").iterdir()} == {"session.json"}
+    assert {p.name for p in (root / "current").iterdir()} == {"session.json", "ros-discovery"}
     captured = next(p for p in (root/'evidence').iterdir() if not p.name.endswith('.partial'))
     assert (captured/'docker.log').read_bytes() == b'preserved log\n'
     assert {p.name for p in captured.iterdir()} == {'docker-inspect.json', 'docker.log'}
@@ -2249,64 +2250,58 @@ def test_od543_rtprio_constant_covers_every_configured_thread_priority(tmp_path:
     assert "--cpu-rt-runtime" not in serve
 
 
-@pytest.mark.parametrize(
-    ("rmw", "range_value", "warns"),
-    [
-        ("", "LOCALHOST", True),
-        ("rmw_fastrtps_cpp", "LOCALHOST", True),
-        ("rmw_fastrtps_dynamic_cpp", "LOCALHOST", True),
-        ("rmw_cyclonedds_cpp", "LOCALHOST", False),
-        ("rmw_fastrtps_cpp", "SYSTEM_DEFAULT", False),
-    ],
-)
-def test_localhost_shared_memory_warning(
-    tmp_path: Path, rmw: str, range_value: str, warns: bool,
-) -> None:
+@pytest.mark.parametrize("range_value", ["LOCALHOST", "SUBNET", "OFF"])
+def test_operator_ros_variables_reach_the_workbench_and_not_the_starter(tmp_path: Path, range_value: str) -> None:
+    """OD-672: the operator's ROS variables reach the workbench (manual discovery there); the starter gives
+    each container the session's configuration from its ROS folder instead of the launcher's shell."""
     launcher = _copy_writable_launcher(tmp_path)
     (launcher.parents[1] / "VERSION").write_text("0.5.0\n")
+    root = tmp_path / "runtime"
     environment = _fake_docker_environment(
         tmp_path,
         FAKE_WORKSPACE=str(launcher.parents[1]),
         MANYFORGE_DEV_IMAGE="sha256:test",
         FAKE_CONTAINER_PRESENT="false",
-        MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(tmp_path / "runtime"),
-        RMW_IMPLEMENTATION=rmw,
+        MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(root),
+        RMW_IMPLEMENTATION="rmw_cyclonedds_cpp",
+        ROS_DOMAIN_ID="17",
         ROS_AUTOMATIC_DISCOVERY_RANGE=range_value,
         FASTDDS_BUILTIN_TRANSPORTS="UDPv4",
     )
-    if not rmw:
-        del environment["RMW_IMPLEMENTATION"]
     completed = subprocess.run(
         ["bash", str(launcher), "run"],
         cwd=tmp_path, env=environment, capture_output=True, text=True, check=False,
     )
     assert completed.returncode == 0, completed.stderr
-    assert ("enables Fast DDS shared memory" in completed.stderr) is warns
+    # The shared-memory note moved to the workbench's ROS start-up line (it knows the effective middleware).
+    assert "enables Fast DDS shared memory" not in completed.stderr
     calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
     serve = next(call for call in calls if call.startswith("run -d "))
-    assert "--env ROS_AUTOMATIC_DISCOVERY_RANGE" in serve
-    assert "--env FASTDDS_BUILTIN_TRANSPORTS" in serve
+    for name in ("ROS_AUTOMATIC_DISCOVERY_RANGE", "RMW_IMPLEMENTATION", "ROS_DOMAIN_ID", "FASTDDS_BUILTIN_TRANSPORTS"):
+        assert f"--env {name}" in serve
+    starter = next(call for call in calls if "-m manyforge_container_starter " in call)
+    folder = os.path.realpath(root) + "/current/ros-discovery"
+    # Only the session's ROS folder, created by start preparation before the starter mounts it.
+    assert f"-v {folder}:{folder}:ro" in starter and f"--ros-discovery {folder}" in starter
+    assert Path(folder).is_dir(), completed.stderr
+    assert "--env ROS_" not in starter and "--env RMW_" not in starter
 
 
-@pytest.mark.parametrize(("rmw", "manual", "starts"), [
-    ("rmw_fastrtps_cpp", False, False),
-    ("rmw_cyclonedds_cpp", False, False),
-    ("rmw_zenoh_cpp", True, False),
-    ("rmw_zenoh_cpp", False, True),
-])
-def test_router_belongs_only_to_the_generated_zenoh_session(tmp_path, rmw, manual, starts):
+@pytest.mark.parametrize("asks", [False, True])
+def test_the_router_starts_when_the_workbench_asks_with_the_sessions_settings(tmp_path, asks):
+    """The workbench asks only when Zenoh is effective (site or operator); the launcher no longer reads its own
+    RMW_IMPLEMENTATION for it."""
     launcher = _copy_writable_launcher(tmp_path)
     (launcher.parents[1] / "VERSION").write_text("0.5.0\n")
     root = tmp_path / "runtime"
     environment = _fake_docker_environment(
         tmp_path, FAKE_WORKSPACE=str(launcher.parents[1]),
         MANYFORGE_DEV_IMAGE="sha256:test", FAKE_CONTAINER_PRESENT="false",
-        MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(root), RMW_IMPLEMENTATION=rmw,
-        FAKE_FOLLOW_OUTPUT=('manyforge-zenoh-router-required\n' if starts else '') +
+        MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(root),
+        FAKE_FOLLOW_OUTPUT=('manyforge-zenoh-router-required\n' if asks else '') +
                            '{\n  "ready": true,\n  "timing": {}\n}',
     )
-    if manual:
-        environment["ZENOH_SESSION_CONFIG_URI"] = "/custom/client.json"
+    environment.pop("RMW_IMPLEMENTATION", None)
     completed = subprocess.run(
         ["bash", str(launcher), "run"], cwd=tmp_path, env=environment,
         capture_output=True, text=True, check=False,
@@ -2314,20 +2309,37 @@ def test_router_belongs_only_to_the_generated_zenoh_session(tmp_path, rmw, manua
     assert completed.returncode == 0, completed.stderr
     calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
     serve = next(call for call in calls if call.startswith("run -d "))
-    assert "--env RMW_IMPLEMENTATION" in serve
-    if manual:
-        assert "--env ZENOH_SESSION_CONFIG_URI" in serve
     routers = [call for call in calls if "rmw_zenohd" in call]
-    assert len(routers) == int(starts)
-    if starts:
+    assert len(routers) == int(asks)
+    if asks:
         router = routers[0]
+        discovery = root / "current/ros-discovery"
         assert "--network host" in router and "--rm" in router
         assert "--pid=container:" + "d" * 64 in router
-        assert str(root / "current/ros-discovery/router.json") + ":/tmp/router.json:ro" in router
-        assert "ZENOH_ROUTER_CONFIG_URI=/tmp/router.json" in router
+        assert f"--env-file {discovery}/router.env" in router
+        assert f"-v {discovery}:/tmp/manyforge-discovery:ro" in router
+        assert f"-v {discovery}/router.pid:/tmp/router.pid" in router
+        assert "RMW_IMPLEMENTATION" not in router and "ZENOH_ROUTER_CONFIG_URI" not in router
         assert "sha256:test" in router
         assert "docker.sock" not in router
         assert calls.index(serve) < calls.index(router)
+
+
+def test_a_start_names_the_peer_kits_of_the_session(tmp_path):
+    text = LAUNCHER.read_text()
+    function = text[text.index("print_peer_kits() {"):]
+    function = function[:function.index("\n}\n") + 3]
+    kits = tmp_path / "current/ros-discovery/peer-kits"
+    for name in ("laptop", "192.168.1.50"):
+        (kits / name).mkdir(parents=True)
+    completed = subprocess.run(["bash", "-c", function + 'runtime_root="$1"; print_peer_kits', "bash",
+                                str(tmp_path)], capture_output=True, text=True, check=True)
+    assert completed.stdout.splitlines() == [
+        f"ROS peer kit for {name}: {kits / name} (copy it to that machine; source ros.env.sh there)"
+        for name in ("192.168.1.50", "laptop")]
+    empty = subprocess.run(["bash", "-c", function + 'runtime_root="$1"; print_peer_kits', "bash",
+                            str(tmp_path / "none")], capture_output=True, text=True, check=True)
+    assert empty.stdout == ""
 
 
 def test_od542_operator_wrapper_local_and_remote_docker_host(tmp_path: Path) -> None:

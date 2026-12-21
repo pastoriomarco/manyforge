@@ -4,6 +4,7 @@
 #include <sys/eventfd.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -1813,6 +1814,195 @@ TEST(EventHistorian, WriterCommitsWhatArrivesWithinTheGapTogether) {
   EXPECT_TRUE(health.available);
 }
 
+// OD-673 (5): the writer moves its batch out of the queue instead of copying
+// it under the lock. A record in flight still counts against the capacity and
+// is still recognized by content as a repeat; a conflicting repeat is refused.
+TEST(EventHistorian, ARecordInFlightCountsAgainstTheCapacityAndIsRecognizedAsARepeat) {
+  auto store = std::make_shared<ControllableStore>();
+  store->SetBlocked(true);
+  AsyncEventHistorian historian(store, 2U, 0ms);
+  struct UnblockOnExit {
+    ControllableStore &store;
+    ~UnblockOnExit() { store.SetBlocked(false); }
+  } unblock{*store};
+  ASSERT_TRUE(historian.TryEnqueue(Event(1U)));
+  ASSERT_TRUE(store->WaitForAppendCalls(1U, 2s));  // event 1 is in flight
+  ASSERT_TRUE(historian.TryEnqueue(Event(1U)));     // the same content: a repeat
+  auto conflicting = Event(1U);
+  conflicting.payload = CanonicalValue(CanonicalValue::Object{{"index", CanonicalValue("other")}});
+  conflicting.payload_json = content_identity::canonical_json(conflicting.payload);
+  EXPECT_THROW(static_cast<void>(historian.TryEnqueue(conflicting)), EventHistorianError);
+  ASSERT_TRUE(historian.TryEnqueue(Event(2U)));
+  EXPECT_EQ(historian.Health().queue_depth, 2U);
+  EXPECT_FALSE(historian.TryEnqueue(Event(3U)));  // full: 1 in flight, 2 queued
+  EXPECT_EQ(historian.Health().overflow_count, 1U);
+  store->SetBlocked(false);
+  ASSERT_TRUE(historian.WaitUntilIdle(2s));
+  EXPECT_TRUE(store->Stored(Event(1U).event_id));
+  EXPECT_TRUE(store->Stored(Event(2U).event_id));
+  EXPECT_EQ(historian.Health().duplicate_count, 1U);
+  EXPECT_EQ(historian.Health().queue_depth, 0U);
+}
+
+/// A store that commits at most `bound` records per write (a store's
+/// transaction bound), in the order it was given them; a held record's write
+/// waits until it is released.
+class PrefixStore final : public IEventHistoryStore {
+public:
+  explicit PrefixStore(const std::size_t bound) : bound_(bound) {}
+  AppendStatus Append(const HistorianEvent &event) override {
+    std::unique_lock lock(mutex_);
+    ++append_calls_;
+    condition_.notify_all();
+    condition_.wait(lock, [&]() { return !held_.contains(event.event_id); });
+    order_.push_back(event.event_id);
+    return AppendStatus::kStored;
+  }
+  void Hold(std::string event_id) {
+    std::lock_guard lock(mutex_);
+    held_.insert(std::move(event_id));
+  }
+  void Release(const std::string &event_id) {
+    std::lock_guard lock(mutex_);
+    held_.erase(event_id);
+    condition_.notify_all();
+  }
+  bool WaitForAppendCalls(const std::size_t expected, const std::chrono::milliseconds timeout) {
+    std::unique_lock lock(mutex_);
+    return condition_.wait_for(lock, timeout, [&]() { return append_calls_ >= expected; });
+  }
+  AppendBatchResult AppendBatch(std::span<const HistorianEvent> events) override {
+    return IEventHistoryStore::AppendBatch(events.first(std::min(events.size(), bound_)));
+  }
+  HistorianPage Query(const HistorianQuery &) override { return {{}, false, std::nullopt}; }
+  std::optional<HistorianStoredEvent> Read(std::uint64_t) override { return std::nullopt; }
+  [[nodiscard]] std::vector<std::string> Order() const {
+    std::lock_guard lock(mutex_);
+    return order_;
+  }
+
+private:
+  const std::size_t bound_;
+  mutable std::mutex mutex_;
+  std::condition_variable condition_;
+  std::set<std::string> held_;
+  std::size_t append_calls_{};
+  std::vector<std::string> order_;
+};
+
+// OD-673 (5): what a write did not confirm goes back to the queue's front and
+// is written next, in order, before anything that arrived meanwhile.
+TEST(EventHistorian, AnUnconfirmedTailIsWrittenNextInOrder) {
+  auto store = std::make_shared<PrefixStore>(2U);
+  AsyncEventHistorian historian(store, 16U, 200ms);
+  std::vector<std::string> expected;
+  for (std::uint64_t index = 1U; index <= 5U; ++index) {
+    ASSERT_TRUE(historian.TryEnqueue(Event(index)));
+    expected.push_back(Event(index).event_id);
+  }
+  ASSERT_TRUE(historian.WaitUntilIdle(5s));
+  EXPECT_EQ(store->Order(), expected);
+  const auto health = historian.Health();
+  EXPECT_EQ(health.delivered_count, 5U);
+  EXPECT_EQ(health.queue_depth, 0U);
+  EXPECT_TRUE(health.available);
+}
+
+// OD-673 (5): a partial batch held in its write, records arriving
+// meanwhile, a Stop record taking the Stop share and a shutdown: the
+// confirmed records are freed outside the lock, the unconfirmed tail is
+// written next in order before what arrived, and nothing is lost but what
+// the full queue refused.
+TEST(EventHistorian, AHeldPartialBatchWithArrivalsAndAStopRecordDrainsInOrderAtShutdown) {
+  auto store = std::make_shared<PrefixStore>(2U);
+  const auto stop = [](const std::uint64_t index) {
+    return Event(index, "manyforge.runtime", "stop_event_accepted");
+  };
+  store->Hold(Event(1U).event_id);
+  store->Hold(Event(2U).event_id);
+  struct ReleaseOnExit {
+    PrefixStore &store;
+    ~ReleaseOnExit() {
+      store.Release(Event(1U).event_id);
+      store.Release(Event(2U).event_id);
+    }
+  } release{*store};
+  testing::internal::CaptureStderr();  // the loss line
+  AsyncEventHistorian historian(store, 4U, 0ms);
+  ASSERT_TRUE(historian.TryEnqueue(Event(1U)));
+  ASSERT_TRUE(store->WaitForAppendCalls(1U, 2s));  // {1} in flight, held
+  for (std::uint64_t index = 2U; index <= 4U; ++index)
+    ASSERT_TRUE(historian.TryEnqueue(Event(index)));
+  EXPECT_FALSE(historian.TryEnqueue(Event(5U)));  // full
+  ASSERT_TRUE(historian.TryEnqueue(stop(10U)));   // the Stop share
+  store->Release(Event(1U).event_id);
+  ASSERT_TRUE(store->WaitForAppendCalls(2U, 2s));  // {2, 3, 4, stop 10} in flight, held at 2
+  EXPECT_EQ(historian.Health().queue_depth, 4U);
+  EXPECT_FALSE(historian.TryEnqueue(Event(6U)));  // the batch in flight still fills the queue
+  ASSERT_TRUE(historian.TryEnqueue(stop(11U)));
+  EXPECT_EQ(historian.Health().queue_depth, 5U);
+  store->Release(Event(2U).event_id);
+  historian.Shutdown();
+  static_cast<void>(testing::internal::GetCapturedStderr());
+  // Then the loss row of the two refused records.
+  auto order = store->Order();
+  ASSERT_EQ(order.size(), 7U);
+  order.pop_back();
+  EXPECT_EQ(order, (std::vector<std::string>{Event(1U).event_id, Event(2U).event_id, Event(3U).event_id,
+                                             Event(4U).event_id, stop(10U).event_id, stop(11U).event_id}));
+  const auto health = historian.Health();
+  EXPECT_EQ(health.overflow_count, 2U);
+  EXPECT_EQ(health.queue_depth, 0U);
+}
+
+// OD-215 with OD-673 (5): a full queue drains while a producer refills it
+// at each room wake. Each batch's bookkeeping (the queue-full end, the room
+// decision) is done under the lock before its records are freed outside it,
+// so a refill never hides the empty queue: "queue full" ends, and the room
+// wake is delivered.
+TEST(EventHistorian, AFullQueueDrainedWhileAProducerRefillsEndsQueueFullAndWakesForRoom) {
+  using Ingest = AsyncEventHistorian::OperationIngest;
+  auto store = std::make_shared<ControllableStore>();
+  store->SetBlocked(true);
+  struct UnblockOnExit {
+    ControllableStore &store;
+    ~UnblockOnExit() { store.SetBlocked(false); }
+  } unblock{*store};
+  testing::internal::CaptureStderr();  // the loss line
+  AsyncEventHistorian historian(store, 2U, 0ms);
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::size_t wakes = 0U;
+  std::uint64_t refill = 100U;
+  historian.SetOperationRoomWake([&] {
+    {
+      std::lock_guard lock(mutex);
+      ++wakes;
+      changed.notify_one();
+    }
+    if (refill < 103U)
+      static_cast<void>(historian.TryEnqueue(Event(refill++)));  // the producer refills at once
+  });
+  ASSERT_TRUE(historian.TryEnqueue(Event(1U)));
+  ASSERT_TRUE(store->WaitForAppendCalls(1U, 2s));  // {1} in flight
+  ASSERT_TRUE(historian.TryEnqueue(Event(2U)));
+  EXPECT_FALSE(historian.TryEnqueue(Event(3U)));  // full: lost
+  EXPECT_TRUE(historian.DiskSignals().queue_full);
+  EXPECT_EQ(historian.IngestOperation(4U, "4", Event(4U)), Ingest::kAwaitingRoom);
+  store->SetBlocked(false);
+  {
+    std::unique_lock lock(mutex);
+    ASSERT_TRUE(changed.wait_for(lock, 2s, [&] { return wakes > 0U; }));
+  }
+  ASSERT_TRUE(historian.WaitUntilIdle(5s));
+  EXPECT_FALSE(historian.DiskSignals().queue_full);
+  EXPECT_TRUE(store->Stored(Event(2U).event_id));
+  EXPECT_TRUE(store->Stored(Event(100U).event_id));
+  EXPECT_EQ(historian.Health().queue_depth, 0U);
+  historian.Shutdown();
+  static_cast<void>(testing::internal::GetCapturedStderr());
+}
+
 TEST(EventHistorian, ProjectionFailureIsCountedAsALossThatTheNextWriteEnds) {
   auto store = std::make_shared<ControllableStore>();
   AsyncEventHistorian historian(store, 2U);
@@ -2448,9 +2638,13 @@ TEST(EventHistorian, AFailureCaptureProtectsNodeAttemptRowsAsBefore) {
 // manual clock), made into History events by Headless's real P4 reader.
 class ProgramHistory {
  public:
-  ProgramHistory() { history_.OpenRun(7U, {{"set_1", "logic.set_value"}}); }
+  ProgramHistory() {
+    history_.OpenRun(7U, {{"set_1", "logic.set_value"}});
+    // OD-673: the node's first attempt is its row; its repeats are counted.
+    Attempt("set_1", "logic.set_value", "succeeded", true);
+  }
 
-  /// One count row: a counted attempt, then the end of its period.
+  /// One count row: a counted (repeated) attempt, then the end of its period.
   HistorianEvent CountsEvent() {
     Attempt("set_1", "logic.set_value", "succeeded", true);
     clock_.now += program_engine::kNodeCountsPeriod;
@@ -2474,7 +2668,7 @@ class ProgramHistory {
   };
   class Sink final : public program_engine::RecordSubmitter {
    public:
-    void SubmitAttempt(const program_engine::AttemptRecordFacts &) noexcept override {}
+    bool SubmitAttempt(const program_engine::AttemptRecordFacts &) noexcept override { return true; }
     void SubmitRunEvent(program_engine::RunEventFacts &&) noexcept override {}
     void SubmitTriggerAnswer(const program_engine::TriggerAnswerFacts &) noexcept override {}
     // The engine hands each standalone record over as its encoded P4 frame.
@@ -2488,7 +2682,7 @@ class ProgramHistory {
     void Line(core::LogSeverity, std::string_view, std::string) noexcept override {}
   };
 
-  void Attempt(const std::string &node, const std::string &kind, const std::string &outcome, const bool counted) {
+  void Attempt(const std::string &node, const std::string &kind, const std::string &outcome, const bool instant) {
     const program_engine::NodeAttempt attempt{7U, node, ++attempts_};
     history_.AttemptStarted(attempt);
     clock_.now += 1'000'000;
@@ -2498,7 +2692,7 @@ class ProgramHistory {
     facts.outcome = outcome == "failed" ? link::P4AttemptOutcome::failed : link::P4AttemptOutcome::succeeded;
     if (outcome == "failed")
       facts.error = program_engine::TypedError::Make("program_node_failed", program_engine::ErrorReason::condition_false);
-    history_.AttemptFinished(std::move(facts), counted);
+    history_.AttemptFinished(std::move(facts), instant);
   }
   static HistorianEvent EventOf(const std::vector<std::uint8_t> &frame) {
     auto events = ProgramRecordEvents(test::P4RecordOf(frame), kStart, 1, Utc("2026-11-30T00:00:00Z"),
@@ -3743,6 +3937,64 @@ TEST(EventHistorian, AFailedEventOfABatchLeavesNoLinkForTheNext) {
   ASSERT_EQ(page.events.size(), 2U);
   EXPECT_EQ(page.events[0].sequence, 2U);
   EXPECT_EQ(page.events[0].chain_previous, first);
+}
+
+TEST(EventHistorian, BatchFailurePreservesIndexesAndClockEvidenceOfCommittedRows) {
+  TemporaryDirectory directory;
+  const auto path = SqliteEventHistoryStore::DatabasePath(directory.path());
+  const auto make = [](const char *kind, std::int64_t monotonic, std::int64_t utc,
+                       CanonicalValue::Object payload) {
+    payload.emplace_back("clock_owner", CanonicalValue("owner.batch"));
+    return MakeHistorianEvent("manyforge.test", kind, "INFO", monotonic, utc,
+                              JsonObject(std::move(payload)));
+  };
+  const auto inputs = JsonObject({{"rule_id", CanonicalValue("not_indexed_input")}});
+  const std::vector<HistorianEvent> batch{
+      make("clock_test", 20, kNoon,
+           {{"operation_id", CanonicalValue(123.0)},
+            {"details", JsonObject({{"reason", CanonicalValue("searchable_reason")}})},
+            {"attempt", JsonObject({{"resolved_inputs", inputs}})}}),
+      // The event payload fits, but its typed reason exceeds the summary
+      // limit. On the old write path this fails after indexing the event,
+      // including marking its successor as a wall-clock regression.
+      make("engine_request_refused", 10, kNoon + 20,
+           {{"operation_id", CanonicalValue(456.0)},
+            {"error", JsonObject({{"code", CanonicalValue("batch_failure_needle")},
+                                  {"reason", CanonicalValue(std::string(66U * 1024U, 'x'))}})}}),
+      make("clock_test", 30, kNoon - 10, {{"operation_id", CanonicalValue(789.0)}}),
+  };
+  {
+    SqliteEventHistoryStore store(directory.path(), kStart);
+    const auto result = store.AppendBatch(batch);
+    ASSERT_TRUE(result.failure);
+    EXPECT_EQ(result.statuses, (std::vector{IEventHistoryStore::AppendStatus::kStored}));
+    ExpectHistorianError([&] { std::rethrow_exception(result.failure); }, "historian_value_invalid");
+    EXPECT_EQ(store.LastCommittedSequence(), 1U);
+    ASSERT_TRUE(store.Read(1U));
+    EXPECT_FALSE(store.Read(1U)->wall_clock_regressed);
+    EXPECT_FALSE(store.Read(2U));
+    // The writer resumes at the unattempted suffix of the batch.
+    ASSERT_EQ(store.Append(batch.back()), IEventHistoryStore::AppendStatus::kStored);
+  }
+  SqliteEventHistoryStore reopened(directory.path(), kStart);
+  const auto page = reopened.QueryExport(HistorianQuery{});
+  ASSERT_EQ(page.events.size(), 2U);
+  EXPECT_EQ(page.events[0].sequence, 2U);
+  EXPECT_EQ(page.events[0].chain_previous, page.events[1].chain_digest);
+  EXPECT_TRUE(page.events[0].wall_clock_regressed);
+  EXPECT_FALSE(page.events[1].wall_clock_regressed);
+  EXPECT_EQ(SqlText(path, "SELECT group_concat(sequence||':'||kind||'='||value,',') FROM "
+                         "(SELECT sequence,kind,value FROM historian_event_keys ORDER BY sequence,kind,value)"),
+            "1:operation_id=123,1:reason=searchable_reason,2:operation_id=789");
+  HistorianQuery search;
+  search.search = "SEARCHABLE_REASON";
+  const auto matched = reopened.Query(search);
+  ASSERT_EQ(matched.events.size(), 1U);
+  EXPECT_EQ(matched.events.front().sequence, 1U);
+  for (const auto *absent : {"not_indexed_input", "batch_failure_needle"}) {
+    search.search = absent;
+    EXPECT_TRUE(reopened.Query(search).events.empty()) << absent;
+  }
 }
 
 TEST(EventHistorian, PruningLeavesRowsSelfConsistentAndTheirLinksToThePrunedRowIntact) {

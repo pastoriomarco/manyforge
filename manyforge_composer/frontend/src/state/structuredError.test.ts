@@ -164,7 +164,7 @@ describe('History row text', () => {
 
   it('renders an error code with its reason', () => {
     expect(historianEventText({ ...row, code: 'historian_queue_overflow', reason: 'member_over_capacity' }))
-      .toBe('Event history queue full: Member too large');
+      .toBe('History fell behind: Member too large');
   });
 
   it('falls back to the humanized event type without a code', () => {

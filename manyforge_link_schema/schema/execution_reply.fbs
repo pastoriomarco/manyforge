@@ -1041,9 +1041,15 @@ table SetCarriedObjectLostReply {
 }
 
 /// register_io_watch: IoWatchResponse (execution_host_surface.cpp:1079-1098).
+/// `matched_when_armed` (OD-673): the I/O signal service evaluated the
+/// condition on the input's current sample when it armed the watch, under
+/// the lock later samples are matched under, and it held (a level watch
+/// only; an edge needs a change after arming). A match by a later sample is
+/// `false`, with `result.state` matched.
 table RegisterIoWatchReply {
   registration:IoWatchRegistration (required);
   result:IoWatchResult (required);
+  matched_when_armed:bool;
 }
 
 /// read_io_watch: IoWatchResponse (execution_host_surface.cpp:1099-1110).

@@ -265,7 +265,6 @@ class Starter final : public RunStarter {
     OwnedLeaf leaf;
     leaf.node_id = "motion.move_to_pose";  // a node that keeps operation rows (OD-513 (14))
     leaf.recovery_policy = policy;
-    leaf.counted_in_history = counted;
     described.owner.leaves = {{"a", leaf}};
     if (two_leaves || parallel_leaves) {  // S2.8: a second hold (`b`)
       described.owner.node_ids = {"a", "b"};
@@ -397,8 +396,6 @@ class Starter final : public RunStarter {
   std::vector<PreviewCall> preview_calls;
   /// S2.8: the leaf's recovery policy and the run's lane.
   RecoveryPolicy policy{RecoveryPolicy::kFail};
-  /// OD-455: the leaves are an instant kind's (History counts them).
-  bool counted{false};
   bool mock_lane{false};
   /// Members of the run's capture over the rig's (Capture(); e.g.
   /// `node_policies` for a Retry's policy).

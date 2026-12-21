@@ -2499,6 +2499,9 @@ void EngineElements::RegisterIoWatch(const RoutedRequest &request, Reply reply) 
   Offset<link::StartMockIoNodeSimulationReply> mock_simulation;
   bool mock = false;
   if (const auto *script = members->mock_simulation()) {
+    // The script starts before the watch is armed: an input it already set
+    // to the expected value is met when armed (`matched_when_armed`, OD-673),
+    // exactly as a real input that already holds (lanes alike).
     auto started = StartMock(request_id, program_run_id, *script, fbb);
     if (const auto *refused = std::get_if<core::ErrorDTO>(&started)) {
       Refuse(reply, *refused);
@@ -2528,8 +2531,9 @@ void EngineElements::RegisterIoWatch(const RoutedRequest &request, Reply reply) 
     if (mock) EndMock(request_id);
     return;
   }
-  const auto *registration =
-      Read<link::RegisterIoWatchReply>(fbb, std::get<ReplyValue>(outcome).value)->registration();
+  const auto *registered = Read<link::RegisterIoWatchReply>(fbb, std::get<ReplyValue>(outcome).value);
+  const auto *registration = registered->registration();
+  const bool matched_when_armed = registered->matched_when_armed();
   auto kept = std::make_shared<Registration>();
   kept->catalog_generation = registration->catalog_generation()->str();
   kept->registration_id = registration->registration_id()->str();
@@ -2548,7 +2552,8 @@ void EngineElements::RegisterIoWatch(const RoutedRequest &request, Reply reply) 
   // owner's request, which names no node.
   opened.node = node;
   auto reader = host_.IoWatchReader(*registration);
-  const auto value = link::CreateRegisterIoWatchAccepted(fbb, OffsetOf(fbb, registration), mock_simulation);
+  const auto value =
+      link::CreateRegisterIoWatchAccepted(fbb, OffsetOf(fbb, registration), mock_simulation, matched_when_armed);
   if (!Accept(reply, encoder, link::L1Accepted::io_register_io_watch, value.Union())) {
     if (mock) EndMock(request_id);
     return;

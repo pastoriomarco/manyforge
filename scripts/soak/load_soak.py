@@ -196,12 +196,24 @@ def snapshot() -> dict[str, Any]:
     return out
 
 
-def apply_command(path: str, body: dict[str, Any], timeout: float) -> tuple[int, Any]:
+def apply_command(path: str, body: dict[str, Any], timeout: float, step: str | None = None) -> tuple[int, Any]:
     """Apply, Revert, Load or New (OD-214): answered at acceptance, the row
-    followed in the Deployment workspace's ``apply_commands`` to its end."""
+    followed in the Deployment workspace's ``apply_commands`` to its end.
+    The row's own times are kept in ``APPLY_ROWS`` (the attempt's
+    ``apply_rows``): the Apply time is end.finished_at_ns - accepted_at_ns."""
     st, js, _ = command(path, {**body, "request_key": uuid.uuid4().hex},
                         "/api/deployment/workspace", "apply_commands", timeout)
+    row = js if isinstance(js, dict) else {}
+    end = row.get("end") if isinstance(row.get("end"), dict) else {}
+    APPLY_ROWS.append({"step": step or path, "http": st, "kind": row.get("kind"),
+                       "request_key": row.get("request_key"), "accepted_at_ns": row.get("accepted_at_ns"),
+                       "finished_at_ns": end.get("finished_at_ns"), "outcome": end.get("outcome"),
+                       "code": (end.get("error") or {}).get("code") if end else err(js)})
     return st, js
+
+
+# The Apply-level rows of the current attempt (reset per attempt).
+APPLY_ROWS: list[dict[str, Any]] = []
 
 
 def load_outcome(step: str, st: int, js: Any) -> None:
@@ -219,7 +231,7 @@ def load_outcome(step: str, st: int, js: Any) -> None:
 
 def do_new(step: str = "new") -> None:
     with teardown():
-        st, js = apply_command("/api/scenario/new", {"discard_unsaved": True}, timeout=300)
+        st, js = apply_command("/api/scenario/new", {"discard_unsaved": True}, timeout=300, step=step)
     LAST["new"] = time.time()
     load_outcome(step, st, js)
     # New empties the Scene: the clear succeeded, no objects remain, and the
@@ -240,7 +252,7 @@ def do_new(step: str = "new") -> None:
 def do_load(scenario: str, step: str = "load") -> None:
     with teardown():
         st, js = apply_command("/api/scenario/load", {
-            "path": f"/workspace/examples/{scenario}.scenario", "discard_unsaved": True}, timeout=400)
+            "path": f"/workspace/examples/{scenario}.scenario", "discard_unsaved": True}, timeout=400, step=step)
     LAST["load"] = time.time()
     load_outcome(step, st, js)
 
@@ -1054,6 +1066,7 @@ class Soak:
         t: dict[str, float] = {"_t0": time.time()}
         start = time.time()
         n = len(self.rows.read_text().splitlines()) if self.rows.exists() else 0
+        APPLY_ROWS.clear()
         if WATCH:
             WATCH.begin(f"{n:05d}-{case}-{s}")
         try:
@@ -1067,6 +1080,7 @@ class Soak:
         row["duration_s"] = round(time.time() - start, 2)
         row["setup"] = setup
         row["timings"] = {k: v for k, v in t.items() if not k.startswith("_")}
+        row["apply_rows"] = list(APPLY_ROWS)
         row["end"] = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
         row["crashes"] = self.crashes(start)
         if self.args.container:

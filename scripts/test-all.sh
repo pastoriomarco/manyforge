@@ -1113,7 +1113,7 @@ from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from scripts.lib import ros_discovery
 found = ros_discovery.configure(
-    ((), None), {"ROS_AUTOMATIC_DISCOVERY_RANGE": "LOCALHOST"}, Path(sys.argv[2]))
+    ros_discovery.run_session.RosSetting(), {"ROS_AUTOMATIC_DISCOVERY_RANGE": "LOCALHOST"}, Path(sys.argv[2]))
 print(found.environment["FASTDDS_DEFAULT_PROFILES_FILE"])
 PY_DDS
 )" || exit 1

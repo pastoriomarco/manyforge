@@ -1837,6 +1837,7 @@ HTTP_STATUS: Final[Mapping[str, int]] = MappingProxyType({
     "starter_image_not_allowed": 400,
     "starter_image_reference_invalid": 400,
     "starter_request_invalid": 400,
+    "starter_ros_environment_unavailable": 503,
     "starter_template_unknown": 400,
     "starter_unreachable": 503,
     "starter_value_invalid": 400,

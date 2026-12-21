@@ -647,7 +647,17 @@ private:
   void NotifyWorkLocked();
   std::size_t awaiting_queue_limit_{};
   std::deque<HistorianEvent> queue_;
-  /// Identities of the queued events: the duplicate check is one lookup.
+  /// The batch being written, moved out of `queue_` under the lock and read
+  /// by the writer outside it (producers only read it, in the rare duplicate
+  /// check); written only by the writer under the lock. Its records count
+  /// against the queue's capacity until confirmed.
+  std::vector<HistorianEvent> in_flight_;
+  /// The writer's spare batch buffer, swapped with `in_flight_` once a batch
+  /// is confirmed: the confirmed records are freed after the lock is
+  /// released. Writer only.
+  std::vector<HistorianEvent> spent_;
+  /// Identities of the queued events (in flight included): the duplicate
+  /// check is one lookup.
   std::unordered_set<std::string> queued_ids_;
   std::optional<std::chrono::steady_clock::time_point> last_commit_;
   bool accepting_{true};

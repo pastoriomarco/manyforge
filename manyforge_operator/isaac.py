@@ -63,6 +63,7 @@ from .orchestrator import (
     _status,
     _source_identity,
 )
+from . import run_session
 
 
 DEFAULT_RUNTIME_NAMESPACE = "/manyforge/isaac_ur10e_light_robot"
@@ -630,6 +631,20 @@ class IsaacLauncher:
             raise LauncherError("runtime_identity_unavailable", "remote boot identity is invalid", exit_code=75)
         return value
 
+    def _site_discovery_range(self, path: str) -> str:
+        """The runtime's effective ROS_AUTOMATIC_DISCOVERY_RANGE under the remote site file's `ros` setting
+        (scripts/lib/ros_discovery.py): SUBNET for ros_default, SYSTEM_DEFAULT with a generated profile."""
+        try:
+            site = json.loads(self._remote_shell(f"cat -- {shlex.quote(path)}", timeout=10))
+            if not isinstance(site, dict):
+                raise ValueError("site settings must be a JSON object")
+            discovery = run_session.site_ros(site).discovery
+        except run_session.RosDiscoverySettingsError as error:
+            raise LauncherError(error.code, f"{error.path}: {error.problem}", exit_code=64) from error
+        except ValueError as error:
+            raise LauncherError("manager_startup_failed", f"site settings: {error}", exit_code=64) from error
+        return "SUBNET" if discovery == "ros_default" else "SYSTEM_DEFAULT"
+
     def _configuration(self, runtime_boot_id: str) -> LaunchConfiguration:
         config = self._require_config()
         source = _source_identity(Path(config.source_root))
@@ -675,7 +690,8 @@ class IsaacLauncher:
         topology = RosTopology(
             domain=config.ros_domain, rmw=config.rmw,
             automatic_discovery_range=(
-                "SYSTEM_DEFAULT" if config.site_settings is not None and not config.static_peers
+                self._site_discovery_range(config.site_settings)
+                if config.site_settings is not None and not config.static_peers
                 else config.discovery_range
             ),
             static_peers=list(config.static_peers),

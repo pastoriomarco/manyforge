@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <initializer_list>
 #include <net/if.h>
 #include <regex>
 #include <set>
@@ -67,37 +68,42 @@ constexpr std::size_t kMaxClientOrigins = 32U;
 /// true when the schema carries the disk limits and `core_dumps`. Decided
 /// exception: version 1 files carry neither and use the defaults.
 bool AcceptedSchemaHasDiskLimits(const std::string &schema) {
-  if (schema == "manyforge.site.v3" || schema == "manyforge.site.v2")
+  if (schema == "manyforge.site.v4" || schema == "manyforge.site.v3" ||
+      schema == "manyforge.site.v2")
     return true;
   if (schema == "manyforge.site.v1")
     return false;
   throw SiteSettingsError("schema", core::ProblemKind::version_unsupported);
 }
 
-bool IsRosPeer(const std::string &name) {
-  if (name.find('\0') != std::string::npos) return false;
+/// One `ros.hosts` entry: a host name (0), an IPv4 address (4) or a global
+/// IPv6 address (6); -1 for anything else (an IPv6 link-local address too).
+int RosPeerFamily(const std::string &name) {
+  if (name.find('\0') != std::string::npos) return -1;
   in_addr ipv4{};
   if (::inet_pton(AF_INET, name.c_str(), &ipv4) == 1)
-    return ipv4.s_addr != 0;
+    return ipv4.s_addr != 0 ? 4 : -1;
   in6_addr ipv6{};
   if (::inet_pton(AF_INET6, name.c_str(), &ipv6) == 1)
-    return !IN6_IS_ADDR_UNSPECIFIED(&ipv6);
+    return IN6_IS_ADDR_UNSPECIFIED(&ipv6) || IN6_IS_ADDR_LINKLOCAL(&ipv6) ? -1 : 6;
   static const std::regex host(
       R"([a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.?)");
   return name.size() <= 253U && name.find_first_not_of("0123456789.") != std::string::npos &&
-         std::regex_match(name, host);
+                 std::regex_match(name, host)
+             ? 0
+             : -1;
 }
 
 [[nodiscard]] bool IsClientOrigin(std::string_view value) noexcept;
 
-/// `client_origins` (schema v3 only): the additional browser origins that
+/// `client_origins` (schema v3 and later): the additional browser origins that
 /// may call Composer and open `/ws/control`; absent or empty adds none. The
 /// launcher hands them to Composer, which accepts nothing else beyond its own
 /// origin and its default.
 void ValidateClientOrigins(const CanonicalValue &root, const std::string &schema) {
   const auto *origins = root.find_object_member("client_origins");
   if (origins == nullptr) return;
-  if (schema != "manyforge.site.v3")
+  if (schema != "manyforge.site.v4" && schema != "manyforge.site.v3")
     throw SiteSettingsError("client_origins", core::ProblemKind::not_allowed);
   if (!origins->is_array())
     throw SiteSettingsError("client_origins", core::ProblemKind::wrong_type);
@@ -114,40 +120,79 @@ void ValidateClientOrigins(const CanonicalValue &root, const std::string &schema
   }
 }
 
-/// `ros_discovery` (schema v3 only): `allowed_peers` (unique IP addresses or
-/// host names) and, with any peer, the local `interface`. Launch-time facts
-/// (a peer resolves, the interface has an address) are the launcher's.
-void ValidateRosDiscovery(const CanonicalValue &root, const std::string &schema) {
-  const auto *discovery = root.find_object_member("ros_discovery");
-  if (discovery == nullptr) return;
-  if (schema != "manyforge.site.v3")
-    throw SiteRosDiscoverySettingsError("ros_discovery", core::ProblemKind::not_allowed);
-  if (!discovery->is_object())
-    throw SiteRosDiscoverySettingsError("ros_discovery", core::ProblemKind::wrong_type);
-  const auto *peers = discovery->find_object_member("allowed_peers");
-  const auto *interface = discovery->find_object_member("interface");
-  if (peers == nullptr)
-    throw SiteRosDiscoverySettingsError("ros_discovery.allowed_peers", core::ProblemKind::missing);
-  if (discovery->as_object().size() != (interface == nullptr ? 1U : 2U))
-    throw SiteRosDiscoverySettingsError("ros_discovery", core::ProblemKind::unknown_member);
-  if (!peers->is_array())
-    throw SiteRosDiscoverySettingsError("ros_discovery.allowed_peers", core::ProblemKind::wrong_type);
-  std::set<std::string_view> names;
-  for (const auto &peer : peers->as_array()) {
-    if (!peer.is_string() || !IsRosPeer(peer.as_string()))
-      throw SiteRosDiscoverySettingsError("ros_discovery.allowed_peers", core::ProblemKind::invalid_value);
-    if (!names.insert(peer.as_string()).second)
-      throw SiteRosDiscoverySettingsError("ros_discovery.allowed_peers", core::ProblemKind::duplicate);
+/// `ros` (schema v4 only): `middleware` (`fast_dds`, `cyclone_dds`, `zenoh`),
+/// `domain_id` (integer 0 to 232), `discovery` (`this_host`, `listed_hosts`,
+/// `ros_default`; absent: `ros_default`, plain ROS) and, with `listed_hosts` only and then both required,
+/// `hosts` (unique IP addresses or host names) and the local `interface`.
+/// Every member is optional otherwise. Launch-time facts (a host resolves,
+/// the interface has an address) are the launcher's.
+void ValidateRos(const CanonicalValue &root, const std::string &schema) {
+  const auto *ros = root.find_object_member("ros");
+  if (ros == nullptr) return;
+  if (schema != "manyforge.site.v4")
+    throw SiteRosDiscoverySettingsError("ros", core::ProblemKind::not_allowed);
+  if (!ros->is_object())
+    throw SiteRosDiscoverySettingsError("ros", core::ProblemKind::wrong_type);
+  for (const auto &[name, ignored] : ros->as_object()) {
+    static_cast<void>(ignored);
+    if (name != "middleware" && name != "domain_id" && name != "discovery" &&
+        name != "hosts" && name != "interface")
+      throw SiteRosDiscoverySettingsError("ros." + name, core::ProblemKind::unknown_member);
   }
-  if (interface == nullptr && names.empty()) return;
+  const auto choice = [&](const char *member, std::initializer_list<std::string_view> allowed) {
+    const auto *value = ros->find_object_member(member);
+    const std::string path = std::string("ros.") + member;
+    if (value == nullptr) return std::string_view{};
+    if (!value->is_string())
+      throw SiteRosDiscoverySettingsError(path, core::ProblemKind::wrong_type);
+    const std::string_view text = value->as_string();
+    if (std::find(allowed.begin(), allowed.end(), text) == allowed.end())
+      throw SiteRosDiscoverySettingsError(path, core::ProblemKind::invalid_value);
+    return text;
+  };
+  choice("middleware", {"fast_dds", "cyclone_dds", "zenoh"});
+  const bool listed = choice("discovery", {"this_host", "listed_hosts", "ros_default"}) == "listed_hosts";
+  if (const auto *domain = ros->find_object_member("domain_id"); domain != nullptr) {
+    if (!domain->is_number())
+      throw SiteRosDiscoverySettingsError("ros.domain_id", core::ProblemKind::wrong_type);
+    if (domain->as_number() < 0.0 || domain->as_number() > 232.0 ||
+        std::trunc(domain->as_number()) != domain->as_number())
+      throw SiteRosDiscoverySettingsError("ros.domain_id", core::ProblemKind::out_of_range);
+  }
+  const auto *hosts = ros->find_object_member("hosts");
+  const auto *interface = ros->find_object_member("interface");
+  if (!listed) {
+    if (hosts != nullptr)
+      throw SiteRosDiscoverySettingsError("ros.hosts", core::ProblemKind::not_allowed);
+    if (interface != nullptr)
+      throw SiteRosDiscoverySettingsError("ros.interface", core::ProblemKind::not_allowed);
+    return;
+  }
+  if (hosts == nullptr)
+    throw SiteRosDiscoverySettingsError("ros.hosts", core::ProblemKind::missing);
+  if (!hosts->is_array())
+    throw SiteRosDiscoverySettingsError("ros.hosts", core::ProblemKind::wrong_type);
+  if (hosts->as_array().empty())
+    throw SiteRosDiscoverySettingsError("ros.hosts", core::ProblemKind::invalid_value);
+  // IPv4 or global IPv6 addresses, one family (host names are checked when resolved).
+  std::set<std::string_view> names;
+  int family = 0;
+  for (const auto &host : hosts->as_array()) {
+    const int peer = host.is_string() ? RosPeerFamily(host.as_string()) : -1;
+    if (peer < 0 || (peer != 0 && family != 0 && peer != family))
+      throw SiteRosDiscoverySettingsError("ros.hosts", core::ProblemKind::invalid_value);
+    if (peer != 0) family = peer;
+    if (!names.insert(host.as_string()).second)
+      throw SiteRosDiscoverySettingsError("ros.hosts", core::ProblemKind::duplicate);
+  }
   if (interface == nullptr)
-    throw SiteRosDiscoverySettingsError("ros_discovery.interface", core::ProblemKind::missing);
+    throw SiteRosDiscoverySettingsError("ros.interface", core::ProblemKind::missing);
   if (!interface->is_string())
-    throw SiteRosDiscoverySettingsError("ros_discovery.interface", core::ProblemKind::wrong_type);
+    throw SiteRosDiscoverySettingsError("ros.interface", core::ProblemKind::wrong_type);
   const auto &name = interface->as_string();
   if (name.empty() || name.size() >= IF_NAMESIZE || name == "." || name == ".." ||
       name.find_first_of(" /:\t\r\n\v\f") != std::string::npos || name.find('\0') != std::string::npos)
-    throw SiteRosDiscoverySettingsError("ros_discovery.interface", core::ProblemKind::invalid_value);
+    throw SiteRosDiscoverySettingsError("ros.interface", core::ProblemKind::invalid_value);
 }
 
 /// One browser origin: `http://` or `https://`, a lowercase host name, IPv4
@@ -319,7 +364,7 @@ SiteSettings ParseSiteSettings(std::string_view bytes) {
     if (name != "schema" && name != "device_addresses" &&
         name != "project_folders" && name != "disk_always_free_bytes" &&
         name != "disk_machine_minimum_bytes" && name != "core_dumps" &&
-        name != "ros_discovery" && name != "client_origins")
+        name != "ros" && name != "client_origins")
       throw SiteSettingsError("site_settings." + name,
                               core::ProblemKind::unknown_member);
   }
@@ -330,7 +375,7 @@ SiteSettings ParseSiteSettings(std::string_view bytes) {
     throw SiteSettingsError("schema", core::ProblemKind::missing);
   const auto schema_name = Text(*schema, "site settings schema");
   const bool has_disk_limits = AcceptedSchemaHasDiskLimits(schema_name);
-  ValidateRosDiscovery(root, schema_name);
+  ValidateRos(root, schema_name);
   ValidateClientOrigins(root, schema_name);
   if (!has_disk_limits) {
     for (const char *name : kVersionTwoMembers)

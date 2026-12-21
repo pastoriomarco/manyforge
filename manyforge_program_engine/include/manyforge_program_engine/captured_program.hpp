@@ -120,8 +120,6 @@ struct CapturedNode {
   std::vector<std::string> writes;
   std::vector<std::string> expression_paths;
   bool leaf{false};
-  /// OD-455: an instant kind (CountedInHistory of its catalog execution).
-  bool counted_in_history{false};
   StopPolicy stop_policy{StopPolicy::kHold};
   std::string hold_scope;
   RecoveryPolicy recovery_policy{RecoveryPolicy::kFail};

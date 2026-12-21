@@ -1,14 +1,20 @@
 # shellcheck shell=bash
 #
-# Source this file in every shell that launches a ROS 2 participant for the
-# Isaac Lite6 trocar FoundationPose workflow:
+# For the Isaac ROS 4.4 perception container of the Isaac Lite6 trocar
+# FoundationPose workflow, on the ManyForge host (a ROS process ManyForge does
+# not start), when the cell is restricted with ros.discovery listed_hosts.
+# With the default plain ROS discovery it is not needed. Source it in every
+# shell of that container:
 #
 #   source "${MANYFORGE_ROOT}/config/ros/isaac_lite6_trocar_foundationpose.env.sh"
 #
-# Contexts:
-# - Isaac Sim laptop shell before ./isaac-sim.sh
-# - Isaac ROS 4.4 perception container on Thor/Jetson
-# - ManyForge shell before ./scripts/compose-dev.sh start
+# Not for the other machines: the ManyForge cell takes its ROS settings from
+# the site file (ros.discovery listed_hosts with the Isaac Sim host), and the
+# Isaac Sim machine sources the peer kit the cell writes for it
+# (docs/operations/DEVELOPMENT_WORKBENCH.md, "ROS middleware and discovery").
+# Never source it in the shell that starts ManyForge: its variables would
+# switch the cell to manual discovery (the start-up line and the GUI badge
+# then show "manual").
 #
 # Override the host IPs before sourcing when the topology changes:
 #
@@ -16,7 +22,8 @@
 #   export MANYFORGE_ISAAC_SIM_IP=192.168.1.132
 #   source .../isaac_lite6_trocar_foundationpose.env.sh
 #
-# Override the ROS domain only when intentionally isolating another cell:
+# The domain and middleware must be the cell's (site file ros.domain_id and
+# ros.middleware, Fast DDS here):
 #
 #   export MANYFORGE_ROS_DOMAIN_ID=7
 

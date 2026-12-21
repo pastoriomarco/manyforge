@@ -798,10 +798,10 @@ std::string SummaryDigest(std::int64_t sequence, const std::string& event_digest
                                          summary);
 }
 
-std::string SummaryJson(const HistorianEvent& event) {
+std::string SummaryJson(const HistorianEvent& event, const std::optional<std::string>& clock) {
   // Clock regression is a later derived index flag, not immutable event data.
   return content_identity::canonical_json(HistorianSummaryEventValue(
-      event, event.occurred_at_utc_ns, RecordedClockOwner(event), false));
+      event, event.occurred_at_utc_ns, clock, false));
 }
 
 CanonicalValue ReadStoredSummary(const Statement& row) {
@@ -1545,7 +1545,8 @@ private:
     const auto &payload_json = event.payload_json;
     const auto payload_digest = content_identity::sha256_digest(payload_json);
     const auto event_digest = content_identity::sha256_digest(event_json);
-    const auto summary_json = SummaryJson(event);
+    const auto clock = RecordedClockOwner(event);
+    const auto summary_json = SummaryJson(event, clock);
     // Check before allocating a sequence. Duplicate delivery must neither
     // prune nor consume a lifetime sequence allowance.
     Statement existing(statements_, "SELECT event_digest FROM historian_events WHERE event_id=?");
@@ -1583,12 +1584,18 @@ private:
             core::ProblemKind::too_large);
     const auto row_start = RowStart(event, application_start_id_);
     const auto chain_digest = ChainDigest(chain_head, sequence, row_start, event_digest);
+    const auto regressed = IndexClock(event, clock, usage);
+    Require(summary_json.size() <= kMaximumSummaryBytes, "historian_value_invalid",
+            "historian_events.summary_json", core::ProblemKind::too_large);
+    const auto partition = RetentionPartition(event);
+    const auto record_bytes = encoded_bytes;
     Statement insert(
         statements_, "INSERT INTO historian_events("
                      "sequence,event_id,component,event_type,severity,occurred_at_ns,"
                      "occurred_at_utc_ns,payload_json,payload_digest,event_digest,application_start_id,"
-                     "chain_previous,chain_digest) "
-                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)");
+                     "chain_previous,chain_digest,clock_owner,wall_clock_regressed,condition_severity,"
+                     "retention_class,record_bytes,summary_json,summary_digest) "
+                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
     insert.Bind(1, sequence);
     insert.Bind(2, event.event_id);
     insert.Bind(3, event.component);
@@ -1602,15 +1609,25 @@ private:
     insert.Bind(11, row_start);
     insert.Bind(12, chain_head);
     insert.Bind(13, chain_digest);
+    if (clock) insert.Bind(14, *clock); else insert.BindNull(14);
+    insert.Bind(15, static_cast<std::int64_t>(regressed));
+    insert.Bind(16, HistorianConditionSeverity(event));
+    insert.Bind(17, partition);
+    insert.Bind(18, record_bytes);
+    insert.Bind(19, summary_json);
+    insert.Bind(20, SummaryDigest(sequence, event_digest, summary_json));
     Require(!insert.Step(), "historian_storage_corrupt", "historian_events",
             core::ProblemKind::mismatch);
     Require(sqlite3_last_insert_rowid(database_) == sequence, "historian_storage_corrupt",
             "historian_events.sequence", core::ProblemKind::mismatch);
     chain_head = chain_digest;
-    const auto record_bytes = static_cast<std::int64_t>(event_json.size());
     appended_sequence_ = sequence;
-    IndexEvent(sequence, event, payload_json, row_start, record_bytes, usage);
-    StoreSummary(sequence, event_digest, summary_json);
+    IndexEvent(sequence, event, row_start);
+    auto &part = usage.at(static_cast<std::size_t>(partition));
+    ++part.count;
+    part.bytes += record_bytes;
+    part.unknown_time += !event.occurred_at_utc_ns;
+    part.regressed_time += regressed;
     const auto epoch_first = epoch_first_sequence.value_or(sequence);
     CaptureAppend(sequence, event, record_bytes, epoch_first, usage);
     EnforceCaptureBudget(usage);
@@ -1648,24 +1665,11 @@ private:
             "sqlite.checkpoint", core::ProblemKind::unavailable);
   }
 
- void StoreSummary(std::int64_t sequence, const std::string& event_digest,
-                   const std::string& summary_json) {
-   Require(summary_json.size() <= kMaximumSummaryBytes, "historian_value_invalid",
-           "historian_events.summary_json", core::ProblemKind::too_large);
-   Statement update(statements_,
-                    "UPDATE historian_events SET "
-                    "summary_json=?,summary_digest=? WHERE sequence=?");
-   update.Bind(1, summary_json);
-   update.Bind(2, SummaryDigest(sequence, event_digest, summary_json));
-   update.Bind(3, sequence);
-   Require(!update.Step(), "historian_storage_corrupt",
-           "historian_events.summary_json", core::ProblemKind::mismatch);
- }
-
-  void IndexEvent(std::int64_t sequence, const HistorianEvent &event, const std::string &payload_json,
-                  const std::string &row_start, std::int64_t record_bytes, RetainedUsage &usage) {
+  // The strict time comparisons exclude the new row. Both neighbors can
+  // be read before insertion, under the same per-event savepoint.
+  bool IndexClock(const HistorianEvent &event, const std::optional<std::string> &clock,
+                  RetainedUsage &usage) {
     const auto &utc = event.occurred_at_utc_ns;
-    const auto clock = RecordedClockOwner(event);
     bool regressed = false;
     if (clock && utc) {
       Statement previous(statements_, "SELECT occurred_at_ns,occurred_at_utc_ns FROM historian_events "
@@ -1690,25 +1694,23 @@ private:
         ++usage.at(UsageBucket(next.Integer(2), next.Integer(4))).regressed_time;
       }
     }
-    const auto condition_severity = HistorianConditionSeverity(event);
-    const auto partition = RetentionPartition(event);
-    Statement time_index(statements_, "UPDATE historian_events SET clock_owner=?,wall_clock_regressed=?,"
-        "condition_severity=?,retention_class=?,record_bytes=? WHERE sequence=?");
-    if (clock) time_index.Bind(1, *clock); else time_index.BindNull(1);
-    time_index.Bind(2, static_cast<std::int64_t>(regressed));
-    time_index.Bind(3, condition_severity);
-    time_index.Bind(4, partition);
-    time_index.Bind(5, record_bytes);
-    time_index.Bind(6, sequence);
-    Require(!time_index.Step(), "historian_storage_corrupt", "historian_event_times",
-            core::ProblemKind::mismatch);
-    Statement keys(statements_,
-                   "INSERT OR IGNORE INTO historian_event_keys(sequence,kind,value,application_start_id) "
-                   "SELECT ?1,key,CAST(value AS TEXT),?3 FROM json_tree(?2) WHERE " +
-                       IndexedKeyCondition("") +
-                       "AND "
-                       "(COALESCE(json_extract(?2,'$.schema_version'),'') NOT IN (" +
-                       kProgramRecordTopLevelIdentitySchemaList + ") OR path='$')");
+    return regressed;
+  }
+
+  void IndexEvent(std::int64_t sequence, const HistorianEvent &event, const std::string &row_start) {
+    // OD-455: counts and flight recorders index only producer identities.
+    // Select the walk from the same canonical payload used for the summary.
+    const auto &payload_json = event.payload_json;
+    const auto *schema = event.payload.is_object() ? event.payload.find_object_member("schema_version") : nullptr;
+    const bool top_level = schema && std::holds_alternative<std::string>(schema->storage()) &&
+        std::ranges::find(kProgramRecordTopLevelIdentitySchemaVersions, schema->as_string()) !=
+            kProgramRecordTopLevelIdentitySchemaVersions.end();
+    static const std::string insert_keys =
+        "INSERT OR IGNORE INTO historian_event_keys(sequence,kind,value,application_start_id) "
+        "SELECT ?1,key,CAST(value AS TEXT),?3 FROM ";
+    static const auto root_keys = insert_keys + "json_each(?2) WHERE " + IndexedKeyCondition("");
+    static const auto all_keys = insert_keys + "json_tree(?2) WHERE " + IndexedKeyCondition("");
+    Statement keys(statements_, top_level ? root_keys : all_keys);
     keys.Bind(1, sequence);
     keys.Bind(2, payload_json);
     keys.Bind(3, row_start);
@@ -1729,11 +1731,6 @@ private:
     search.Bind(1, sequence);
     Require(!search.Step(), "historian_storage_corrupt", "historian_search",
             core::ProblemKind::mismatch);
-    auto &part = usage.at(static_cast<std::size_t>(partition));
-    ++part.count;
-    part.bytes += record_bytes;
-    part.unknown_time += !utc;
-    part.regressed_time += regressed;
   }
 
   /// Delete the row `oldest` is on (its search entry, the row, and the
@@ -2046,7 +2043,7 @@ private:
       return;
     }
     // The new row enters every open capture's tail; it was charged to its
-    // class by IndexEvent and now moves to the capture bucket once.
+    // class by AppendInTransaction and now moves to the capture bucket once.
     MoveRangeUsage(usage, sequence, sequence, 0, true);
     Statement protect(statements_, "UPDATE historian_events SET capture_refs=? WHERE sequence=?");
     protect.Bind(1, static_cast<std::int64_t>(open.size()));
@@ -2527,7 +2524,7 @@ private:
       // OD-497 (19): the watermark starts at the newest retained record.
       last_committed_sequence_.store(stored.sequence, std::memory_order_relaxed);
       AccumulateUsage(usage_, stored, retained.Integer(14), retained.Integer(17));
-      const auto summary = SummaryJson(stored.event);
+      const auto summary = SummaryJson(stored.event, RecordedClockOwner(stored.event));
       Require(summary == retained.Text(15) && SummaryDigest(retained.Integer(0), retained.Text(9),
                                                             summary) == retained.Text(16),
               "historian_storage_corrupt", "historian_events.summary_json",

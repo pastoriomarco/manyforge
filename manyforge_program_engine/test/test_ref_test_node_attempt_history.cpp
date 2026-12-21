@@ -6,6 +6,8 @@
 #include "real_producer_fixtures.hpp"
 #include "typed_values_support.hpp"
 
+#include <manyforge_deployment/program_value_path.hpp>
+
 #include <functional>
 #include <set>
 #include <string>
@@ -413,9 +415,12 @@ TEST(NodeAttemptHistoryReference, AStartAHaltHeldIsNotStartedWhenExecuteEntersIt
 }
 
 // OD-448: a run with one leaf `n` of the given kind (in group `g`), the run
-// owner and History, the leaf's real node action.
+// owner and History, the leaf's real node action; `loop`: the leaf repeated
+// that many times (Repeat `r`), else the leaf alone; `sources`: its
+// parameters' value sources.
 struct KindRig {
-  KindRig(const std::string &kind, CanonicalValue::Object parameters, std::vector<KeyDeclaration> keys)
+  KindRig(const std::string &kind, CanonicalValue::Object parameters, std::vector<KeyDeclaration> keys,
+          const std::int64_t loop = 0, std::vector<SourcedParameter> sources = {})
       : rig(std::move(keys)), requests(engine.loop) {
     RunOwnerSetup setup;
     setup.program_run_id = 7U;
@@ -439,14 +444,14 @@ struct KindRig {
     rig.services.questions = owner.get();
     rig.services.waits = owner.get();
     rig.services.evidence = owner.get();
-    rig.Register(kind, std::move(parameters), "n");
+    rig.Register(kind, std::move(parameters), "n", std::move(sources));
     NodeSpec root;
     root.node_instance_id = "n";
     root.node_id = kind;
     root.kind = NodeKind::kLeaf;
     RunSetup run_setup;
     run_setup.program_run_id = 7U;
-    run_setup.root = std::move(root);
+    run_setup.root = loop > 0 ? Repeat("r", loop, std::move(root)) : std::move(root);
     run_setup.leaves = rig.factory.get();
     run_setup.observer = owner.get();
     run_setup.holds = owner.get();
@@ -577,6 +582,172 @@ TEST(NodeAttemptHistory, AnAttemptAProgramStopEndsIsInterruptedWithItsErrorForEv
       EXPECT_TRUE(Field(attempt, "error").is_null());
     else
       EXPECT_EQ(Field(Field(attempt, "error"), "code"), Text(row.error));
+  }
+}
+
+// OD-673 with the host's "matched when armed": a wait loop on an input that
+// holds is recorded once, then counted; an attempt that had to wait for the
+// input (it did not hold when armed) is recorded, and the next one that
+// finds it held is compared with it.
+TEST(NodeAttemptHistory, AWaitLoopOnAHeldInputIsCountedAfterItsFirstRecordAndAWaitThatWaitedIsRecorded) {
+  const CanonicalValue signal = Obj({{"component_id", Text("plc")}, {"signal_name", Text("di1")}});
+  const std::vector<bool> held_when_armed{true, true, true, false, true, true};
+  KindRig rig("io.wait_for_input", {{"signal", signal}, {"expected_value", CanonicalValue(true)}}, {},
+              static_cast<std::int64_t>(held_when_armed.size()));
+  std::size_t answered = 0U;
+  for (const bool held : held_when_armed) {
+    SCOPED_TRACE(answered);
+    std::vector<const SentRequest *> watches;
+    for (const auto &request : rig.engine.host.sent)
+      if (request.command == "register_io_watch")
+        watches.push_back(&request);
+    ASSERT_EQ(watches.size(), answered + 1U);  // this iteration's watch
+    const std::uint64_t id = watches.back()->request_id;
+    const CanonicalValue registration =
+        Obj({{"catalog_generation", Text("1")},
+             {"registration_id", Text(std::to_string(id))},
+             {"scope", Obj({{"program_run_id", IntegerValue(7)},
+                            {"node", Obj({{"node_instance_id", Text("n")},
+                                          {"node_attempt_id", IntegerValue(static_cast<std::int64_t>(answered + 1U))}})}})}});
+    Deliver(rig.engine.loop, AcceptedOf(RequestRef{LinkId::kExecutionHost, id}, "io_register_io_watch",
+                                        {{"registration", registration}, {"matched_when_armed", Flag(held)}}));
+    rig.engine.Settle();
+    PostFact(rig.engine, "watch_matched", {{"request_id", IntegerValue(static_cast<std::int64_t>(id))}},
+             NoSampleMatch());
+    ++answered;
+    // The release after the result, and the watch's own end.
+    ASSERT_NE(rig.Last("release_io_watch"), nullptr);
+    rig.Result(rig.Last("release_io_watch")->request_id, {});
+    rig.Result(id, {{"released_by", Text("release_io_watch")}, {"outcome", Text("matched")}});
+    rig.engine.AdvanceAndSettle(kSecond / 100);  // the loop's pacing, if any
+  }
+  ASSERT_EQ(rig.owner->state(), RunState::kSucceeded);
+  std::vector<CanonicalValue> recorded;
+  for (const auto &attempt : rig.records.attempts)
+    recorded.push_back(Field(attempt, "node_attempt_id"));
+  // 1 (the first), 4 (it waited); 2, 3, 5 and 6 counted.
+  EXPECT_EQ(recorded, (std::vector<CanonicalValue>{CanonicalValue(1.0), CanonicalValue(4.0)}));
+  double counted = 0.0;
+  for (const auto &record : rig.records.records)
+    if (Field(record, "schema_version") == Text("manyforge.program_node_counts.v1"))
+      for (const auto &node : Field(record, "nodes").as_array())
+        counted += Field(node, "succeeded").as_number();
+  EXPECT_EQ(counted, 4.0);
+}
+
+/// The Timer's `duration_s` from the float64 key `key`.
+[[nodiscard]] SourcedParameter DurationFromKey(std::string key) {
+  const auto kind = *params::KindOf("timer");
+  const deployment::ValuePath segments = deployment::parse_value_path("duration_s");
+  SourcedParameter source;
+  source.path = "duration_s";
+  source.target = CompileValuePath(kind, segments).value();
+  source.parameter = ParameterIndex(kind, "duration_s").value();
+  source.kind = SourceKind::kBlackboardKey;
+  source.reference = std::move(key);
+  source.value_type = link::ProgramValueType::float64;
+  return source;
+}
+
+/// The run's counted successes of its node counts records.
+[[nodiscard]] double CountedSucceeded(const HistorySink &records) {
+  double counted = 0.0;
+  for (const auto &record : records.records)
+    if (Field(record, "schema_version") == Text("manyforge.program_node_counts.v1"))
+      for (const auto &node : Field(record, "nodes").as_array())
+        counted += Field(node, "succeeded").as_number();
+  return counted;
+}
+
+[[nodiscard]] std::vector<CanonicalValue> RecordedAttempts(const HistorySink &records) {
+  std::vector<CanonicalValue> recorded;
+  for (const auto &attempt : records.attempts)
+    recorded.push_back(Field(attempt, "node_attempt_id"));
+  return recorded;
+}
+
+// OD-673 (maintainer, round 4): a Timer that ran its whole duration is
+// compared like an outcome: a loop of the same duration is recorded once,
+// then counted.
+TEST(NodeAttemptHistory, ATimerLoopOfOneDurationIsRecordedOnceThenCounted) {
+  KindRig rig("timer", {{"duration_s", Num(0.5)}}, {}, 4);
+  rig.engine.AdvanceAndSettle(kSecond / 10, 25);
+  ASSERT_EQ(rig.owner->state(), RunState::kSucceeded);
+  EXPECT_EQ(RecordedAttempts(rig.records), std::vector<CanonicalValue>{CanonicalValue(1.0)});
+  EXPECT_EQ(CountedSucceeded(rig.records), 3.0);
+}
+
+// A Timer whose duration comes from a value is recorded each time the
+// duration it resolved changed, and counted while it stays.
+TEST(NodeAttemptHistory, ATimerIsRecordedWhenItsResolvedDurationChanges) {
+  KindRig rig("timer", {{"duration_s", Num(0.0)}}, {Key("wait_s", "float64", KeyAccess::kReadWrite, Num(0.5))}, 4,
+              {DurationFromKey("wait_s")});
+  rig.engine.AdvanceAndSettle(kSecond / 10, 6);  // attempt 1 (0.5 s) done, attempt 2 running
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(rig.rig.store->WriteInput("wait_s", Num(0.3), OperatorOrigin())));
+  rig.engine.AdvanceAndSettle(kSecond / 10, 30);  // 2 (0.5 s, read at its entry), 3 and 4 (0.3 s)
+  ASSERT_EQ(rig.owner->state(), RunState::kSucceeded);
+  // 1 (the first), 3 (0.3 s); 2 and 4 counted.
+  EXPECT_EQ(RecordedAttempts(rig.records), (std::vector<CanonicalValue>{CanonicalValue(1.0), CanonicalValue(3.0)}));
+  EXPECT_EQ(CountedSucceeded(rig.records), 2.0);
+}
+
+// A Timer a Halt held, or a Stop ended, is recorded in full, also when it
+// is identical to its last record.
+TEST(NodeAttemptHistory, ATimerAHaltHeldOrAStopEndedIsRecordedInFull) {
+  KindRig rig("timer", {{"duration_s", Num(0.5)}}, {}, 3);
+  rig.engine.AdvanceAndSettle(kSecond / 10, 6);  // attempt 1 recorded, 2 running
+  PostFact(rig.engine, "run_scope", {{"program_run_id", IntegerValue(7)}},
+           {{"scope", Obj({{"hold_revision", IntegerValue(2)},
+                           {"held_node_indices", Arr({})},
+                           {"stopping_node_indices", Arr({})},
+                           {"faulted_node_indices", Arr({})},
+                           {"ready_node_indices", Arr({})},
+                           {"program_held_nodes", Arr({})}})},
+            {"program_run_hold", Obj({{"frozen", Text("halt")}})}});
+  rig.engine.Settle();
+  rig.engine.AdvanceAndSettle(kSecond / 10, 3);
+  PostFact(rig.engine, "run_scope", {{"program_run_id", IntegerValue(7)}},
+           {{"scope", Obj({{"hold_revision", IntegerValue(3)},
+                           {"held_node_indices", Arr({})},
+                           {"stopping_node_indices", Arr({})},
+                           {"faulted_node_indices", Arr({})},
+                           {"ready_node_indices", Arr({})},
+                           {"program_held_nodes", Arr({})}})},
+            {"program_run_hold", Obj({{"frozen", Text("none")}})}});
+  rig.engine.Settle();
+  rig.engine.AdvanceAndSettle(kSecond / 10, 6);  // attempt 2 ends after the Halt; 3 running
+  ASSERT_EQ(RecordedAttempts(rig.records), (std::vector<CanonicalValue>{CanonicalValue(1.0), CanonicalValue(2.0)}));
+  rig.ProgramEnd();  // attempt 3: ended by the Program Stop
+  ASSERT_EQ(rig.owner->state(), RunState::kStopped);
+  ASSERT_EQ(rig.records.attempts.size(), 3U);
+  EXPECT_EQ(Field(rig.records.attempts[2], "outcome"), Text("interrupted"));
+}
+
+// OD-673 (round 5): a Stop's hold of the Timer's scope during its attempt
+// is a fact set when the hold begins, however short: the Timer is recorded
+// in full after it resumes, whether its duration paused or counted.
+TEST(NodeAttemptHistory, ATimerAStopHeldAndReleasedIsRecordedInFullForPauseAndCount) {
+  for (const char *mode : {"pause", "count"}) {
+    SCOPED_TRACE(mode);
+    KindRig rig("timer", {{"duration_s", Num(0.5)}, {"duration_while_held", Text(mode)}}, {}, 2);
+    rig.engine.AdvanceAndSettle(kSecond / 10, 6);  // attempt 1 recorded, 2 running
+    const auto scope = [&rig](const bool held, const std::int64_t revision) {
+      PostFact(rig.engine, "run_scope", {{"program_run_id", IntegerValue(7)}},
+               {{"scope", Obj({{"hold_revision", IntegerValue(revision)},
+                               {"held_node_indices", held ? Arr({IntegerValue(0)}) : Arr({})},
+                               {"stopping_node_indices", Arr({})},
+                               {"faulted_node_indices", Arr({})},
+                               {"ready_node_indices", Arr({})},
+                               {"program_held_nodes", Arr({})}})},
+                {"program_run_hold", Obj({{"frozen", Text("none")}})}});
+      rig.engine.Settle();
+    };
+    scope(true, 2);   // a Stop holds the Timer's scope ...
+    scope(false, 3);  // ... and releases it at the same Program time
+    rig.engine.AdvanceAndSettle(kSecond / 10, 10);
+    ASSERT_EQ(rig.owner->state(), RunState::kSucceeded);
+    EXPECT_EQ(RecordedAttempts(rig.records), (std::vector<CanonicalValue>{CanonicalValue(1.0), CanonicalValue(2.0)}));
+    EXPECT_EQ(CountedSucceeded(rig.records), 0.0);
   }
 }
 

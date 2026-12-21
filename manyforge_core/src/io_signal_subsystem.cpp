@@ -115,6 +115,8 @@ struct IoSignalSubsystem::State final {
     IoWatchTrigger trigger{IoWatchTrigger::kLevel};
     /// Edge: the last fresh value seen since registration (D8).
     std::optional<bool> last_fresh_value{};
+    /// OD-673: met by the sample it was armed on (RegisterLevelWatch).
+    bool matched_when_armed{false};
 
     /// One fresh sample, in arrival order; true when it meets the watch now.
     /// Memory only; a met watch is kept (never evaluated again).
@@ -1817,10 +1819,14 @@ Result<IoWatchRegistrationDTO> IoSignalSubsystem::RegisterLevelWatch(
                      request.trigger};
   // The current fresh sample: meets a level watch at once (ordering R7); is
   // the "before" value of an edge watch.
+  // Decided here, under the lock every later sample's match takes: a sample
+  // arriving after it is a later match, never this one.
   if (observation.availability == IoSignalAvailability::kFresh &&
       observation.latest_sample->publication.value &&
-      watch.Offer(*observation.latest_sample->publication.value))
+      watch.Offer(*observation.latest_sample->publication.value)) {
     watch.matched = observation.latest_sample;
+    watch.matched_when_armed = true;
+  }
   state_->watches.emplace(registration.registration_id, std::move(watch));
   return Reply::Ok(std::move(registration));
 }
@@ -1839,7 +1845,7 @@ Result<IoWatchResultDTO> IoSignalSubsystem::ReadWatch(
   const auto& watch = *stored;
   return Reply::Ok({watch.matched ? IoWatchState::kMatched : IoWatchState::kPending,
                     state_->Observation(state_->signals.at(watch.signal_id), state_->clock.now()),
-                    watch.matched});
+                    watch.matched, watch.matched_when_armed});
 }
 
 Result<void> IoSignalSubsystem::ReleaseWatch(const IoWatchRegistrationDTO& registration) {

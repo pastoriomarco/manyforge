@@ -335,6 +335,10 @@ struct IoWatchResultDTO final {
   IoWatchState state;
   std::optional<IoSignalObservationDTO> observation;
   std::optional<IoSignalSampleDTO> matched_sample;
+  /// OD-673: the condition already held when the watch was armed (decided
+  /// at its registration, from the sample it was armed on); false for a
+  /// watch met later, or not met.
+  bool matched_when_armed{false};
 };
 
 }  // namespace manyforge::core

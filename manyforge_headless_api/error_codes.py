@@ -1830,6 +1830,7 @@ STARTER_IMAGE_ABSENT: Final = "starter_image_absent"
 STARTER_IMAGE_NOT_ALLOWED: Final = "starter_image_not_allowed"
 STARTER_IMAGE_REFERENCE_INVALID: Final = "starter_image_reference_invalid"
 STARTER_REQUEST_INVALID: Final = "starter_request_invalid"
+STARTER_ROS_ENVIRONMENT_UNAVAILABLE: Final = "starter_ros_environment_unavailable"
 STARTER_TEMPLATE_UNKNOWN: Final = "starter_template_unknown"
 STARTER_UNREACHABLE: Final = "starter_unreachable"
 STARTER_VALUE_INVALID: Final = "starter_value_invalid"
@@ -3328,7 +3329,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "historian_projection_failure": ("Event history delivery failed", "An internal check failed: an event could not be prepared for the event history. Collect the logs and report it."),
     "historian_query_budget_exceeded": ("Event history query too long", "The event history query took longer than allowed and was stopped. Narrow the filters and try again."),
     "historian_query_invalid": ("Event history query invalid", "The event history query was refused before anything was read: a filter value is invalid, or the filters name different application starts. The message names the filter; correct it and query again."),
-    "historian_queue_overflow": ("Event history queue full", "The event history queue was full, so events were lost. Check the disk and the system load if it repeats."),
+    "historian_queue_overflow": ("History fell behind", "Records arrived faster than the event history could write them, so its queue was full and records were lost. The disk may have stalled, or the cell is recording faster than History can write."),
     "historian_request_invalid": ("Event history request invalid", "An internal check failed: the Manager's event history received a request it cannot read. Collect the logs and report it."),
     "historian_response_invalid": ("Event history page invalid", "An internal check failed: the event history returned an invalid page. Collect the logs and report it."),
     "historian_sequence_rollover_required": ("Event history numbering exhausted", "The event history database has used up its event numbers and must be replaced. Collect the logs and report it."),
@@ -3850,6 +3851,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "logical_startup_product_missing": ("Applied configuration not loadable", "The saved configuration of the last Apply could not be loaded while starting, so the start was refused. Apply the configuration again."),
     "logical_startup_request_mismatch": ("Applied configuration changed during start", "The configuration being started no longer matches the one installed by the last Apply, so the start was refused. Review the current state, then Apply again."),
     "logical_startup_request_missing": ("No installed Apply to start from", "No installed Apply is available to start the configuration from, so the start was refused. Apply the configuration again."),
+    "look_ahead_stopped": ("No motion to blend into", "The look-ahead stopped before the next motion, or is off, so there was no motion to blend into: the current motion stops exactly at its target and the next one starts from there."),
     "lookahead_clear_permit_revoked": ("Lookahead motion permit revoked", "The running collision lookahead check was cancelled because its clearance to permit motion was revoked."),
     "lookahead_cursor_precedes_trajectory_anchor": ("Lookahead cursor before trajectory", "An internal check failed: the collision lookahead position lies before the start of the trajectory. Collect the logs and report it."),
     "lookahead_disarmed": ("Lookahead stopped", "The running collision lookahead check was cancelled because the lookahead was stopped for this motion."),
@@ -6649,7 +6651,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "single_shot_ik_unsupported": ("Single-shot IK unsupported", "This planner backend does not support single-shot inverse kinematics. Use a backend that provides it."),
     "site_device_address_ref_unknown": ("Robot address key not in the site settings", "The address key on the robot controller card has no entry in the site settings' device_addresses. Fix the key, or add it to the site settings file and restart ManyForge."),
     "site_overlay_ref": ("Site overlay reference invalid", "An internal check failed: the site overlay reference of the configuration is invalid. Collect the logs and report it."),
-    "site_settings_ros_discovery_invalid": ("ROS discovery setting invalid", "The site settings' ros_discovery entry cannot be used: the entry is malformed (wrong type, repeated peer, or a v1 or v2 file), a peer does not resolve, the cell interface has no address for a peer's address family, Cyclone DDS is given both IPv4 and IPv6 peers, or the split-launch Isaac host is not among allowed_peers. Correct ros_discovery in the site settings file and restart ManyForge."),
+    "site_settings_ros_discovery_invalid": ("ROS setting invalid", "The site settings' ros entry cannot be used: the entry is malformed (wrong type, unknown member, middleware or discovery choice, a domain outside 0 to 232, hosts or interface without discovery listed_hosts, a repeated host, or a file older than manyforge.site.v4), the listed hosts are not IPv4 or global IPv6 addresses of one family or do not resolve to them, the cell interface has no address of that family, or the split-launch Isaac host is not among the listed hosts; or RMW_IMPLEMENTATION or ROS_DOMAIN_ID set at start-up is not one of the three shipped middlewares or a domain from 0 to 232. Correct ros in the site settings file (or the variable) and restart ManyForge."),
     "site_settings_unavailable": ("No site settings file", "A real robot's address comes from the site settings file, and none is configured. Set MANYFORGE_SITE_SETTINGS (./manyforge run) or MANYFORGE_DEV_SITE_SETTINGS (development workbench) to the file's absolute path and restart ManyForge."),
     "skill_environment_stale": ("Skill list out of date", "The skill was expanded against an older installed skill set. Reload the skills and try again."),
     "skill_environment_unavailable": ("Installed skills do not match", "The installed skills do not match the active configuration, so skills are unavailable."),
@@ -6782,6 +6784,7 @@ ERROR_TEXT: Final[Mapping[str, tuple[str, str]]] = MappingProxyType({
     "starter_image_not_allowed": ("Container image not allowed", "The image repository is not on the starter's list of allowed images. Use an allowed image."),
     "starter_image_reference_invalid": ("Container image reference invalid", "An image reference needs a repository with a version tag other than latest, or a sha256 digest. Correct the reference."),
     "starter_request_invalid": ("Starter request invalid", "The request to the container starter is malformed, too long or has unknown members. The message gives the cause."),
+    "starter_ros_environment_unavailable": ("ROS settings of the session unavailable", "The container starter could not read the ROS settings ManyForge wrote for this session at start-up, so the container was not started. Check the starter's log; restart ManyForge."),
     "starter_template_unknown": ("Starter component type unknown", "The container starter does not know this component type. The message names it."),
     "starter_unreachable": ("Container starter unreachable", "The container starter's socket could not be opened. Check that the starter is running and its socket is reachable from the execution host."),
     "starter_value_invalid": ("Starter value invalid", "A value of the request is outside what the starter accepts. The message names it. Correct it."),

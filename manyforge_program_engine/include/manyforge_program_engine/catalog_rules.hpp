@@ -98,14 +98,6 @@ struct NodeKindRules {
   std::vector<CapabilityRequirement> capabilities;
 };
 
-/// OD-455: whether a node kind is instant, so that History counts its
-/// successful attempts (and, Q1 B, its failed ones) instead of giving each
-/// attempt a row. Instant: the attempt is engine-local and never waits on
-/// anything outside the engine's own Program state, i.e. its catalog
-/// `execution.owner_api` is `orchestration.clock`, or
-/// `orchestration.blackboard` with `execution.awaits_result: false`.
-[[nodiscard]] bool CountedInHistory(std::string_view owner_api, bool awaits_result) noexcept;
-
 class CatalogParameterRules final {
  public:
   struct Problem {

@@ -288,14 +288,19 @@ export function parseHealthResponse(value: unknown): HealthResponse {
       ? null
       : parseStartupScenarioNotice(record.startup_scenario_notice),
     ...(discovery === undefined ? {} : { rosDiscovery: {
-      mode: oneOf(['site-default', 'site-setting', 'manual-env'], discovery.mode, `${discoveryPath}.mode`),
+      discovery: oneOf(['this_host', 'listed_hosts', 'ros_default', 'manual'], discovery.discovery,
+        `${discoveryPath}.discovery`),
       rmw: stringAt(discovery.rmw, `${discoveryPath}.rmw`),
-      scope: oneOf(['loopback', 'peers', 'manual'], discovery.scope, `${discoveryPath}.scope`),
+      domainId: numberAt(discovery.domain_id, `${discoveryPath}.domain_id`),
+      hosts: arrayAt(discovery.hosts, `${discoveryPath}.hosts`)
+        .map((host, index) => stringAt(host, `${discoveryPath}.hosts[${index}]`)),
       peers: arrayAt(discovery.peers, `${discoveryPath}.peers`)
         .map((peer, index) => stringAt(peer, `${discoveryPath}.peers[${index}]`)),
       interface: nullableStringAt(discovery.interface, `${discoveryPath}.interface`),
       shm: oneOf(['off', 'on', 'unknown'], discovery.shm, `${discoveryPath}.shm`),
       duplicatesCollapsed: booleanAt(discovery.duplicates_collapsed, `${discoveryPath}.duplicates_collapsed`),
+      peerKits: arrayAt(discovery.peer_kits, `${discoveryPath}.peer_kits`)
+        .map((kit, index) => stringAt(kit, `${discoveryPath}.peer_kits[${index}]`)),
     } }),
   };
 }

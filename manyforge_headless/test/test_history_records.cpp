@@ -739,7 +739,7 @@ class EngineClock final : public engine::MonotonicClock {
 // The engine hands each standalone record over as its encoded P4 frame.
 class EngineRecords final : public engine::RecordSubmitter {
  public:
-  void SubmitAttempt(const engine::AttemptRecordFacts &) noexcept override {}
+  bool SubmitAttempt(const engine::AttemptRecordFacts &) noexcept override { return true; }
   void SubmitRunEvent(engine::RunEventFacts &&) noexcept override {}
   void SubmitTriggerAnswer(const engine::TriggerAnswerFacts &) noexcept override {}
   void SubmitRecord(std::span<const std::uint8_t> frame) noexcept override {
@@ -814,7 +814,7 @@ TEST(HistoryRecords, HistoryAcceptsCountsAndFlightRecorder) {
   history.OpenRun(7U, {{"check_1", "logic.check_condition"}, {"set_1", "logic.set_value"}});
   std::uint64_t attempt = 0U;
   const auto run = [&](const std::string &node, const std::string &kind, const std::string &outcome,
-                       const bool counted) {
+                       const bool instant) {
     const engine::NodeAttempt identity{7U, node, ++attempt};
     history.AttemptStarted(identity);
     clock.now += 100'000'000;
@@ -826,7 +826,7 @@ TEST(HistoryRecords, HistoryAcceptsCountsAndFlightRecorder) {
       facts.error = engine::TypedError::Make("program_node_failed", link::ErrorReason::condition_false);
     if (kind == "io.set_output")
       facts.detail = link::P4AttemptDetail::effect_not_observed;
-    history.AttemptFinished(std::move(facts), counted);
+    history.AttemptFinished(std::move(facts), instant);
   };
   for (int i = 0; i < 1230; ++i) run("set_1", "logic.set_value", "succeeded", true);
   run("check_1", "logic.check_condition", "failed", true);

@@ -91,8 +91,11 @@ inline CanonicalValue StoredTriggerAnswer(const TriggerAnswerFacts &facts) {
 /// What History receives (P4's records), in the stored forms.
 class HistoryCapture final : public RecordSubmitter {
  public:
-  void SubmitAttempt(const AttemptRecordFacts &attempt) noexcept override {
+  bool SubmitAttempt(const AttemptRecordFacts &attempt) noexcept override {
+    if (full)
+      return false;  // lost at admission, as the writer's full queue
     attempts.push_back(StoredAttempt(attempt));
+    return true;
   }
   void SubmitRunEvent(RunEventFacts &&event) noexcept override { events.push_back(StoredRunEvent(event)); }
   void SubmitTriggerAnswer(const TriggerAnswerFacts &answer) noexcept override {
@@ -105,6 +108,8 @@ class HistoryCapture final : public RecordSubmitter {
       resets.push_back(record);
     records.push_back(std::move(record));
   }
+  /// While set, every attempt is lost at admission.
+  bool full{false};
   std::vector<CanonicalValue> attempts;
   std::vector<CanonicalValue> events;
   /// The late trigger answers (D35), in submission order.

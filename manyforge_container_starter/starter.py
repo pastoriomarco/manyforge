@@ -18,6 +18,7 @@ Lifecycle only, never on a timing path (OD-469 P2-4). Stdlib only.
 """
 from __future__ import annotations
 
+import json
 import os
 import posixpath
 import re
@@ -52,6 +53,7 @@ ERROR_CODES = frozenset({
     "starter_container_remove_failed",  # an exited container (or the camera probe) could not be removed
     "starter_capacity_exceeded",        # max_containers running or building
     "starter_docker_failed",            # Docker answered an error not mapped above
+    "starter_ros_environment_unavailable",  # the session's ROS settings (component-environment.json) unreadable
 })
 
 
@@ -97,10 +99,18 @@ VALUES = {
 OPTIONAL_VALUES = {
     ("realsense_driver", "start"): ("camera_serial",),
 }
-# The ROS settings a started container gets from the starter's own environment (set by its launcher, the same as the
-# execution host's); names fixed here. FASTDDS_BUILTIN_TRANSPORTS is not passed: the camera driver and the perception
-# graph keep Fast DDS shared memory between them (OD-345).
-ROS_ENVIRONMENT = ("ROS_DOMAIN_ID", "RMW_IMPLEMENTATION", "ROS_AUTOMATIC_DISCOVERY_RANGE", "ROS_STATIC_PEERS")
+# The ROS settings a started container gets: the session's own (OD-672), which the workbench writes once at start-up
+# to <ros_discovery>/component-environment.json (scripts/lib/ros_discovery.py, CONTAINER_VARIABLES); only these names
+# are applied. A variable of ROS_FILES names a file of that folder: the container mounts just that file read-only, under
+# ROS_DISCOVERY_IN_CONTAINER.
+# FASTDDS_BUILTIN_TRANSPORTS is not passed: the camera driver and the perception graph keep Fast DDS shared memory
+# between them (OD-345; the generated component profile adds the SHM transport).
+ROS_ENVIRONMENT = ("RMW_IMPLEMENTATION", "ROS_DOMAIN_ID", "ROS_AUTOMATIC_DISCOVERY_RANGE", "ROS_STATIC_PEERS",
+                   "ROS_DISCOVERY_SERVER", "ROS_SUPER_CLIENT", "FASTDDS_DEFAULT_PROFILES_FILE", "CYCLONEDDS_URI",
+                   "ZENOH_SESSION_CONFIG_URI")
+ROS_FILES = ("FASTDDS_DEFAULT_PROFILES_FILE", "CYCLONEDDS_URI", "ZENOH_SESSION_CONFIG_URI")
+ROS_ENVIRONMENT_FILE = "component-environment.json"
+ROS_DISCOVERY_IN_CONTAINER = "/tmp/manyforge-discovery"
 
 INTEL_USB_VENDOR = "8086"
 # The RealSense camera product ids of Intel's vendor id: the device rules of librealsense v2.59.2 (the driver image's
@@ -148,8 +158,9 @@ class StarterConfig:
     engine_root: str = "/var/lib/manyforge/engines"
     # <configuration_root>/<component_id>/configuration.json: the provider's configuration, read-only in its container.
     configuration_root: str = "/var/lib/manyforge/container-configuration"
-    # The ROS settings of ROS_ENVIRONMENT (name -> value) the containers get.
-    ros_environment: dict = field(default_factory=dict)
+    # The session's ROS folder (scripts/lib/ros_discovery.py), the same path on the host and in the starter
+    # (read-only); empty: the containers get no ROS settings.
+    ros_discovery: str = ""
     # The user every container runs as ("uid:gid"; empty = the image's), the same as the execution host's so that
     # shared-memory files and engine files stay readable to all of them.
     container_user: str = ""
@@ -322,10 +333,30 @@ def _bind(source: str, target: str, read_only: bool) -> dict:
     return {"Type": "bind", "Source": source, "Target": target, "ReadOnly": read_only}
 
 
+def ros_environment(config: StarterConfig) -> tuple[list[str], list[dict]]:
+    """The session's ROS settings for a container (fixed for the session, written before any component starts) and
+    the read-only mounts of the files they name."""
+    if not config.ros_discovery:
+        return [], []
+    try:
+        with open(posixpath.join(config.ros_discovery, ROS_ENVIRONMENT_FILE), encoding="utf-8") as source:
+            variables = json.load(source)
+    except (OSError, ValueError) as error:
+        raise StarterError("starter_ros_environment_unavailable", str(error)) from error
+    if not isinstance(variables, dict):
+        raise StarterError("starter_ros_environment_unavailable", "not a JSON object")
+    variables = {name: variables[name] for name in ROS_ENVIRONMENT if isinstance(variables.get(name), str)}
+    files = sorted({posixpath.basename(variables[name]) for name in ROS_FILES if name in variables})
+    mounts = [_bind(posixpath.join(config.ros_discovery, file), posixpath.join(ROS_DISCOVERY_IN_CONTAINER, file), True)
+              for file in files]
+    return [f"{name}={value}" for name, value in variables.items()], mounts
+
+
 def _body(config: StarterConfig, template: str, component_id: str, image: str, cmd: list[str],
           host: dict) -> dict:
-    environment = [f"{name}={config.ros_environment[name]}" for name in ROS_ENVIRONMENT
-                   if name in config.ros_environment]
+    environment, mounts = ros_environment(config)
+    if mounts:
+        host.setdefault("Mounts", []).extend(mounts)
     return {
         "Image": image,
         "Cmd": cmd,
@@ -864,6 +895,7 @@ class Starter:
         name = container_name(template, component_id, building=True)
         image, configuration = container["image"], values["configuration"]
         inputs = (image, configuration)
+        body = build_engines_body(self.config, component_id, image)
         with self._lock:
             existing = self._entries.get(name)
             if existing is not None and existing.build is not None and existing.build.inputs == inputs:
@@ -873,7 +905,6 @@ class Starter:
             build = _EngineBuild(inputs, [emit])
             entry = _Entry(build=build)
             self._claim_locked(name, entry)
-        body = build_engines_body(self.config, component_id, image)
 
         def publish(event: dict, *, complete: bool = False) -> None:
             with self._lock:

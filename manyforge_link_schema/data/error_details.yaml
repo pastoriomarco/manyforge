@@ -19954,7 +19954,7 @@ codes:
     - scripts/lib/ros_discovery.py:237
     - scripts/lib/ros_discovery.py:242
     - scripts/lib/ros_discovery.py:258
-    note: fam VAL; typed problem at the ros_discovery member (OD-544)
+    note: fam VAL; typed problem at the ros member (OD-544, OD-672)
   site_settings_unavailable:
     arm: validation_problem
     members:

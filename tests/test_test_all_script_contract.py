@@ -839,52 +839,6 @@ def test_isaac_selected_topic_plugin_cannot_be_shadowed(
         assert "actual prefix=" + prefix in completed.stderr
 
 
-def test_isaac_static_peer_profile_clears_stale_dds_overrides_and_is_role_free() -> None:
-    topology = _REPO_ROOT / "config/ros/isaac_static_peers.env.sh"
-    environment = os.environ.copy()
-    for variable in (
-        "ROS_DOMAIN_ID",
-        "RMW_IMPLEMENTATION",
-        "ROS_AUTOMATIC_DISCOVERY_RANGE",
-        "ROS_STATIC_PEERS",
-        "MANYFORGE_ROS_DOMAIN_ID",
-        "MANYFORGE_RMW_IMPLEMENTATION",
-        "MANYFORGE_ROS_AUTOMATIC_DISCOVERY_RANGE",
-        "MANYFORGE_ROS_STATIC_PEERS",
-    ):
-        environment.pop(variable, None)
-    environment.update(
-        {
-            "FASTRTPS_DEFAULT_PROFILES_FILE": "/stale/fastdds.xml",
-            "CYCLONEDDS_URI": "file:///stale/cyclone.xml",
-        }
-    )
-    command = (
-        f"source {str(topology)!r}; "
-        "printf '%s|%s|%s|%s|%s|%s' "
-        '"$ROS_DOMAIN_ID" "$RMW_IMPLEMENTATION" '
-        '"$ROS_AUTOMATIC_DISCOVERY_RANGE" "$ROS_STATIC_PEERS" '
-        '"${FASTRTPS_DEFAULT_PROFILES_FILE-unset}" '
-        '"${CYCLONEDDS_URI-unset}"'
-    )
-
-    completed = subprocess.run(
-        ["/bin/bash", "--noprofile", "--norc", "-c", command],
-        cwd=_REPO_ROOT,
-        env=environment,
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-
-    assert completed.stdout == (
-        "0|rmw_fastrtps_cpp|LOCALHOST|" "192.168.1.132;192.168.1.68|unset|unset"
-    )
-    source = topology.read_text(encoding="utf-8")
-    for host_role in ("THOR", "ISAAC_SIM_IP", "ORIN_IP", "MANAGER_IP"):
-        assert host_role not in source
-
-
 @pytest.mark.parametrize(
     "suite",
     ("integration",),

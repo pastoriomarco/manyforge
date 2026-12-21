@@ -16,7 +16,7 @@ import threading
 
 from .docker_api import DOCKER_SOCKET, DockerEngine
 from .server import serve
-from .starter import ROS_ENVIRONMENT, Starter, StarterConfig
+from .starter import Starter, StarterConfig
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -28,6 +28,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--model-root", action="append", default=[], help="host model folder (read-only); repeatable")
     parser.add_argument("--mesh-store", required=True,
                         help="host path of the activation's raw artifact store (read-only in perception containers)")
+    parser.add_argument("--ros-discovery", required=True,
+                        help="host path of the session's ROS folder (read-only; the same path in the starter)")
     parser.add_argument("--container-user", default="", help="uid:gid every container runs as")
     parser.add_argument("--usb-access", choices=("device_node", "usb_class"), default="device_node")
     return parser
@@ -36,7 +38,7 @@ def _parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     arguments = _parser().parse_args(argv)
     for path in (arguments.engine_root, arguments.configuration_root, arguments.mesh_store,
-                 *arguments.model_root):
+                 arguments.ros_discovery, *arguments.model_root):
         if not os.path.isabs(path) or os.path.normpath(path) != path:
             print(f"container starter: not a normalised absolute path: {path}", file=sys.stderr)
             return 64
@@ -47,7 +49,7 @@ def main(argv: list[str] | None = None) -> int:
         handeye_scope=hashlib.sha256(os.fsencode(os.path.abspath(arguments.socket))).hexdigest()[:24],
         engine_root=arguments.engine_root,
         configuration_root=arguments.configuration_root,
-        ros_environment={name: os.environ[name] for name in ROS_ENVIRONMENT if name in os.environ},
+        ros_discovery=arguments.ros_discovery,
         container_user=arguments.container_user,
         # Thor and Orin: nvidia; a CPU-only container then asks for runc.
         default_runtime_is_nvidia=docker.default_runtime() == "nvidia",

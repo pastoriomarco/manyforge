@@ -1835,6 +1835,7 @@ inline constexpr std::string_view kStarterImageAbsent{"starter_image_absent"};
 inline constexpr std::string_view kStarterImageNotAllowed{"starter_image_not_allowed"};
 inline constexpr std::string_view kStarterImageReferenceInvalid{"starter_image_reference_invalid"};
 inline constexpr std::string_view kStarterRequestInvalid{"starter_request_invalid"};
+inline constexpr std::string_view kStarterRosEnvironmentUnavailable{"starter_ros_environment_unavailable"};
 inline constexpr std::string_view kStarterTemplateUnknown{"starter_template_unknown"};
 inline constexpr std::string_view kStarterUnreachable{"starter_unreachable"};
 inline constexpr std::string_view kStarterValueInvalid{"starter_value_invalid"};
@@ -1938,7 +1939,7 @@ inline constexpr std::string_view kXarmStatusUnavailable{"xarm_status_unavailabl
 inline constexpr std::string_view kZeroSpeedHoldTimeout{"zero_speed_hold_timeout"};
 
 /// Every live catalogued code, sorted by code text (byte order).
-inline constexpr std::array<std::string_view, 1928> kSortedCodes{
+inline constexpr std::array<std::string_view, 1929> kSortedCodes{
     kActionNotAllowed,
     kActionServerUnavailable,
     kActivationAuthoringCaptureMismatch,
@@ -3766,6 +3767,7 @@ inline constexpr std::array<std::string_view, 1928> kSortedCodes{
     kStarterImageNotAllowed,
     kStarterImageReferenceInvalid,
     kStarterRequestInvalid,
+    kStarterRosEnvironmentUnavailable,
     kStarterTemplateUnknown,
     kStarterUnreachable,
     kStarterValueInvalid,

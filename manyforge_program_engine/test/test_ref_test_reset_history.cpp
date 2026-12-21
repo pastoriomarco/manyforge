@@ -92,7 +92,10 @@ TEST(ResetHistoryReference, AFailedResetRecordsItsTypedErrorAndCause) {
 /// A History writer that loses every row (P4 is fire and forget).
 class LosingRecords final : public RecordSubmitter {
  public:
-  void SubmitAttempt(const AttemptRecordFacts &) noexcept override { ++lost; }
+  bool SubmitAttempt(const AttemptRecordFacts &) noexcept override {
+    ++lost;
+    return false;
+  }
   void SubmitRunEvent(RunEventFacts &&) noexcept override { ++lost; }
   void SubmitTriggerAnswer(const TriggerAnswerFacts &) noexcept override { ++lost; }
   void SubmitRecord(std::span<const std::uint8_t>) noexcept override { ++lost; }

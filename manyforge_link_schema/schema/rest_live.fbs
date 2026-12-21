@@ -13,8 +13,16 @@ table SiteCoreDumpsRead {
   max_bytes:ulong;
 }
 
-table SiteRosDiscoveryRead {
-  allowed_peers:[string] (required);
+enum SiteRosMiddleware : ubyte { fast_dds, cyclone_dds, zenoh }
+
+enum SiteRosDiscovery : ubyte { this_host, listed_hosts, ros_default }
+
+/// The site's ROS middleware, domain and discovery (OD-672), as written.
+table SiteRosRead {
+  middleware:SiteRosMiddleware = null (omittable);
+  domain_id:ubyte = null (omittable);
+  discovery:SiteRosDiscovery = null (omittable);
+  hosts:[string] (omittable);
   interface:string (omittable);
 }
 
@@ -26,7 +34,7 @@ table SiteSettingsRead {
   disk_always_free_bytes:ulong = null (omittable);
   disk_machine_minimum_bytes:ulong = null (omittable);
   core_dumps:SiteCoreDumpsRead (omittable);
-  ros_discovery:SiteRosDiscoveryRead (omittable);
+  ros:SiteRosRead (omittable);
 }
 
 /// @public Inputs recorded for a finished Program node attempt.

@@ -476,13 +476,58 @@ def test_network_ipc_runtime_gpu_per_template():
     assert build["HostConfig"]["NetworkMode"] == "none" and "IpcMode" not in build["HostConfig"]
 
 
-def test_ros_environment_and_user_from_the_starter_configuration():
-    cfg = S.StarterConfig(ros_environment={"ROS_DOMAIN_ID": "7", "RMW_IMPLEMENTATION": "rmw_fastrtps_cpp"},
-                          container_user="1000:1000")
+def test_ros_environment_and_user_from_the_session_ros_folder(tmp_path):
+    """OD-672: every container gets the session's ROS settings (allowlisted names only) and, read-only, only the
+    file they name (not the session folder)."""
+    folder = tmp_path / "ros-discovery"
+    folder.mkdir()
+    (folder / S.ROS_ENVIRONMENT_FILE).write_text(json.dumps({
+        "ROS_DOMAIN_ID": "7", "RMW_IMPLEMENTATION": "rmw_fastrtps_cpp",
+        "ROS_AUTOMATIC_DISCOVERY_RANGE": "SYSTEM_DEFAULT",
+        "FASTDDS_DEFAULT_PROFILES_FILE": "/tmp/manyforge-discovery/fastdds-components.xml",
+        "LD_PRELOAD": "/evil.so"}))
+    cfg = S.StarterConfig(ros_discovery=str(folder), container_user="1000:1000")
+    mount = {"Type": "bind", "Source": str(folder / "fastdds-components.xml"),
+             "Target": "/tmp/manyforge-discovery/fastdds-components.xml", "ReadOnly": True}
+    expected = ["RMW_IMPLEMENTATION=rmw_fastrtps_cpp", "ROS_DOMAIN_ID=7",
+                "ROS_AUTOMATIC_DISCOVERY_RANGE=SYSTEM_DEFAULT",
+                "FASTDDS_DEFAULT_PROFILES_FILE=/tmp/manyforge-discovery/fastdds-components.xml"]
     body = S.perception_start_body(cfg, "perc1", PER_IMAGE, LAUNCH, NAMESPACE)
-    assert body["Env"] == ["ROS_DOMAIN_ID=7", "RMW_IMPLEMENTATION=rmw_fastrtps_cpp"]
+    assert body["Env"] == expected
+    assert mount in body["HostConfig"]["Mounts"]
     assert body["User"] == "1000:1000"
     assert body["Labels"] == {"manyforge.component_id": "perc1", "manyforge.template": "perception"}
+    camera = S.realsense_start_body(cfg, "cam1", CAM_IMAGE, None, "d405", NAMESPACE, "", "/dev/bus/usb/001/002")
+    assert camera["Env"][:4] == expected and mount in camera["HostConfig"]["Mounts"]
+    handeye = S.handeye_start_body(cfg, "he", HANDEYE_CONTAINER["image"], "/cam/image", "/cam/info")
+    assert handeye["Env"][:4] == expected and handeye["HostConfig"]["Mounts"] == [mount]
+    assert S.perception_start_body(S.StarterConfig(), "perc1", PER_IMAGE, LAUNCH, NAMESPACE)["Env"] == []
+
+
+def test_each_ros_file_variable_mounts_only_its_file(tmp_path):
+    (tmp_path / S.ROS_ENVIRONMENT_FILE).write_text(json.dumps({
+        "RMW_IMPLEMENTATION": "rmw_cyclonedds_cpp", "CYCLONEDDS_URI": "file:///tmp/manyforge-discovery/cyclonedds.xml"}))
+    environment, mounts = S.ros_environment(S.StarterConfig(ros_discovery=str(tmp_path)))
+    assert environment == ["RMW_IMPLEMENTATION=rmw_cyclonedds_cpp",
+                           "CYCLONEDDS_URI=file:///tmp/manyforge-discovery/cyclonedds.xml"]
+    assert mounts == [{"Type": "bind", "Source": str(tmp_path / "cyclonedds.xml"),
+                       "Target": "/tmp/manyforge-discovery/cyclonedds.xml", "ReadOnly": True}]
+    (tmp_path / S.ROS_ENVIRONMENT_FILE).write_text(json.dumps({"ROS_AUTOMATIC_DISCOVERY_RANGE": "SUBNET"}))
+    assert S.ros_environment(S.StarterConfig(ros_discovery=str(tmp_path)))[1] == []
+
+
+def test_an_unreadable_session_ros_folder_refuses_the_start_typed(tmp_path):
+    cfg = S.StarterConfig(ros_discovery=str(tmp_path / "missing"))
+    with pytest.raises(S.StarterError) as error:
+        S.perception_start_body(cfg, "perc1", PER_IMAGE, LAUNCH, NAMESPACE)
+    assert error.value.code == "starter_ros_environment_unavailable"
+
+
+def test_the_container_allowlist_is_the_generators():
+    from scripts.lib import ros_discovery
+    assert S.ROS_ENVIRONMENT == ros_discovery.CONTAINER_VARIABLES
+    assert S.ROS_DISCOVERY_IN_CONTAINER == str(ros_discovery.MOUNT)
+    assert set(S.ROS_FILES) == set(ros_discovery.CONTAINER_FILES)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
