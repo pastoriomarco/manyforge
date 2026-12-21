@@ -393,11 +393,18 @@ HistorianEvent ProgramFlightRecorderEvent(const CanonicalValue &record) {
   return MakeHistorianEvent("manyforge.program_runner", "program_flight_recorder", "WARN", at_ns, at_utc_ns,
                             std::move(payload.value), std::move(payload.json));
 }
-HistorianEvent ActivityRecordEvent(CanonicalValue record,
-                                   const std::string &application_start_id,
-                                   const std::int64_t now_ns,
-                                   const std::int64_t now_utc_ns,
-                                   std::optional<std::string> error_reference) {
+namespace {
+
+/// ActivityRecordEvent with the clock `now_ns` was read on: `now_owner` is
+/// that clock's owner prefix (`headless:` for Headless's event clock,
+/// `program_runner:` for the host's raw CLOCK_MONOTONIC the Runner stamps
+/// with). A record carrying its own end time is always the Runner's.
+HistorianEvent StampedActivityEvent(CanonicalValue record,
+                                    const std::string &application_start_id,
+                                    const std::int64_t now_ns,
+                                    const std::int64_t now_utc_ns,
+                                    std::optional<std::string> error_reference,
+                                    const std::string_view now_owner) {
   const std::string code = "activity_record_invalid";
   Require(record.is_object(), code, "record", core::ProblemKind::wrong_type);
   // A Program Reset record (OD-305) also carries its `reset` facts, a
@@ -861,8 +868,9 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
                                                          : "ERROR";
   // M13: the payload is encoded once; History's one record ceiling bounds
   // it, a node attempt's deciding F4 included (OD-510 (4)).
-  Object added{{"clock_owner", CanonicalValue((attempt_end ? "program_runner:" : "headless:") +
-                                               application_start_id)}};
+  Object added{{"clock_owner",
+                CanonicalValue((attempt_end ? std::string("program_runner:") : std::string(now_owner)) +
+                               application_start_id)}};
   if (error_reference) {
     Require(has_error, code, "error_reference", core::ProblemKind::mismatch);
     added.emplace_back("error_reference", CanonicalValue(std::move(*error_reference)));
@@ -898,6 +906,17 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
       attempt_end ? attempt_end->first : now_ns,
       attempt_end ? attempt_end->second : now_utc_ns,
       std::move(payload.value), std::move(payload.json));
+}
+
+}  // namespace
+
+HistorianEvent ActivityRecordEvent(CanonicalValue record,
+                                   const std::string &application_start_id,
+                                   const std::int64_t now_ns,
+                                   const std::int64_t now_utc_ns,
+                                   std::optional<std::string> error_reference) {
+  return StampedActivityEvent(std::move(record), application_start_id, now_ns, now_utc_ns,
+                              std::move(error_reference), "headless:");
 }
 
 namespace {
@@ -1488,7 +1507,10 @@ std::vector<HistorianEvent> ProgramRecordEvents(
   std::vector<HistorianEvent> events;
   const auto attempt = [&](const CanonicalValue &activity) {
     try {
-      events.push_back(ActivityRecordEvent(activity, application_start_id, now_ns, now_utc_ns));
+      // `now` is the Manager's read of the host's raw CLOCK_MONOTONIC, the
+      // Runner's own clock: a record without its own time is stamped there.
+      events.push_back(StampedActivityEvent(activity, application_start_id, now_ns, now_utc_ns,
+                                            std::nullopt, "program_runner:"));
     } catch (const core::TypedError &error) {
       // The failure is its code; the typed problem is the caller's (C19).
       failed(error.code(), {});

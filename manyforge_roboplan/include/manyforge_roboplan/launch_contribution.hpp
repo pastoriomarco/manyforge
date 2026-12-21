@@ -49,7 +49,9 @@ struct LaunchRemapping final {
 /// `LaunchContribution`.
 ///
 /// `controllers_yaml` is a controllers template the generator expands:
-/// - `/**/controller_manager:` (exactly once) becomes the component's manager;
+/// - `/**/controller_manager:` (exactly once) becomes the component's manager
+///   (`<namespace>/controller_manager`, renamed for each start:
+///   `write_started_controllers`);
 /// - `__controller__` is the model row's `controller`;
 /// - every `joints: [__joint__]` lists the arm joints;
 /// - one `__joint__: {<entries>max_deceleration_on_cancel: null}` line becomes

@@ -434,6 +434,19 @@ middleware and domain. Zenoh always runs the cell's router, whatever
 discovery is chosen. Startup, `status` and the badge in Composer's header
 show the effective middleware, domain and discovery.
 
+Zenoh is not release-tested and not yet suitable for long sessions. The
+router that rmw_zenoh 0.10.6 ships hands out at most 65,535 key-expression
+ids per connection, does not reuse the ids of processes that have ended, and
+searches them from the start for every new one. Each restart of a ROS
+process, for example a component's controller manager at a Load that
+changes it, uses about 90, so the router slows down as a session goes on:
+Loads take longer and a controller manager may wait a few seconds for its
+robot description. After roughly 700 such restarts in one session the router
+stops forwarding: Loads time out and new ROS processes hang at start-up.
+Restart ManyForge to recover. This is an upstream Zenoh defect
+([eclipse-zenoh/zenoh#2825](https://github.com/eclipse-zenoh/zenoh/issues/2825));
+use Fast DDS or Cyclone DDS until a fixed rmw_zenoh is available.
+
 Which choice?
 
 - Development, trials, Isaac Sim with its defaults: nothing to set (the
@@ -484,22 +497,32 @@ address, otherwise global IPv6) and reports the resolved addresses. Vendor TCP d
 With Fast DDS or Cyclone DDS, a ROS process that starts sends and receives
 every other process's endpoint announcements at once. Linux's default socket
 buffer limit (`net.core.rmem_max`, 212992 bytes) can overflow under that burst;
-the lost announcements arrive only with the next discovery heartbeat, about a
-second later, so a component's start (an Apply) can wait a second, for example
-`controller_manager` logging "Waiting for data on robot_description". The
-generated Fast DDS and Cyclone profiles (the plain ROS default included, where only the socket sizes
-change) ask for 4 MiB buffers, but the kernel
-grants no more than the limit, so raise it on the host (once, for every
-container: the limit is global to the host, not per container):
+a lost Fast DDS announcement is re-sent with the next discovery heartbeat
+(1 s), so a component's start (an Apply) can wait a second, for example
+`controller_manager` logging "Waiting for data on robot_description". This
+matches what was measured (host-wide `UdpRcvbufErrors`, one 1.136 s wait in
+60 Applies); larger buffers are a mitigation, not a proven cause. The
+generated Fast DDS profiles (the plain ROS default included, where only the
+socket sizes are added) ask for 4 MiB send and receive buffers, and the
+generated scoped Cyclone profiles (`this_host`, `listed_hosts`) for a 4 MiB
+receive buffer; Cyclone with `ros_default` has no generated profile and keeps
+its own defaults (1 MiB receive, 64 KiB send request). The kernel grants no
+more than its limit, so raise it on the host (once, for every container: the
+limit is global to the host, not per container). Only raise values below 4
+MiB, so a larger existing setting is kept:
 
 ```bash
-sudo sysctl -w net.core.rmem_max=4194304 net.core.wmem_max=4194304
-# persistent:
-printf 'net.core.rmem_max=4194304\nnet.core.wmem_max=4194304\n' | sudo tee /etc/sysctl.d/60-manyforge-ros.conf
+for k in rmem_max wmem_max; do
+  if [ "$(sysctl -n net.core.$k)" -lt 4194304 ]; then
+    sudo sysctl -w net.core.$k=4194304
+    # persistent, only for a key that needed the increase:
+    echo "net.core.$k=4194304" | sudo tee -a /etc/sysctl.d/60-manyforge-ros.conf
+  fi
+done
 ```
 
 Start-up never refuses: with smaller limits the `ROS:` line adds "Host UDP
-buffers are small" (not with Zenoh). Check for loss with
+buffers are small" (not with Zenoh; with Cyclone only `rmem_max` is checked). Check for loss with
 `nstat -az UdpRcvbufErrors`; a count that grows while components start means
 the buffers still overflow
 ([Troubleshooting](TROUBLESHOOTING.md#slow-apply-waiting-for-robot_description)).
@@ -560,18 +583,24 @@ emergency stops are.
 With `listed_hosts`, the start-up names one folder per listed host, for
 example
 `ROS peer kit for 192.168.1.50: <runtime root>/current/ros-discovery/peer-kits/192.168.1.50`.
-It holds `ros.env.sh` (middleware, domain and discovery variables) and the
-middleware's file naming this host as its peer (`fastdds.xml`,
-`cyclonedds.xml`, or Zenoh's `router.json` and `client.json`).
+It holds `ros.env.sh` (middleware, domain and discovery variables) and,
+with Fast DDS or Cyclone DDS, the middleware's file naming this host as its
+peer (`fastdds.xml` or `cyclonedds.xml`). With Zenoh, `ros.env.sh` sets
+`ZENOH_CONFIG_OVERRIDE` instead: it changes only the mode, the router
+addresses, multicast scouting (off) and shared memory (off) in rmw_zenoh's own
+default configuration.
 
 1. On the cell host, list the other machine in `ros.hosts`, set
    `ros.interface`, and `stop` and `start` the cell: the kits are written at
    start-up.
 2. Copy the newly printed folder to the other machine, replacing any older
-   copy, for example `scp -r <folder> laptop:~/manyforge-peer`.
+   copy, for example `ssh laptop 'mkdir -p ~/manyforge-peer'` and then
+   `scp -r <folder>/. laptop:~/manyforge-peer/` (the folder's contents, so an
+   existing destination is not nested).
 3. On the other machine, in every ROS shell (after its ROS setup):
    `source ~/manyforge-peer/ros.env.sh`. With Zenoh, also run that
-   machine's router once: `ros2 run rmw_zenoh_cpp rmw_zenohd`.
+   machine's router once, with the command written as a comment in
+   `ros.env.sh` (`ZENOH_CONFIG_OVERRIDE=... ros2 run rmw_zenoh_cpp rmw_zenohd`).
 4. Then start that machine's ROS participants (Isaac Sim, perception) from
    those shells.
 5. Check from such a shell: `ros2 topic list --no-daemon` shows the cell's
@@ -596,8 +625,8 @@ take precedence: `RMW_IMPLEMENTATION` over `middleware`, `ROS_DOMAIN_ID` over
 Only a value you set counts: the default that ROS's own setup scripts put
 in `ROS_AUTOMATIC_DISCOVERY_RANGE` does not. Component containers get the
 manual values of `ROS_AUTOMATIC_DISCOVERY_RANGE`, `ROS_STATIC_PEERS`,
-`ROS_DISCOVERY_SERVER` and `ROS_SUPER_CLIENT`, not profile files of this
-host. With manual Zenoh settings, provide your own router.
+`ROS_DISCOVERY_SERVER`, `ROS_SUPER_CLIENT` and `ZENOH_CONFIG_OVERRIDE`, not
+profile files of this host. With manual Zenoh settings, provide your own router.
 
 - With Fast DDS, `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` enables shared
   memory even when `FASTDDS_BUILTIN_TRANSPORTS=UDPv4`. For manual loopback

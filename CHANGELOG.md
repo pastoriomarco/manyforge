@@ -61,12 +61,16 @@ formats; such changes are listed explicitly.
 
 ### Behaviour changes
 
-- ROS discovery no longer stalls for a second when a component starts on a
-  host with default UDP buffer limits. The generated Fast DDS and Cyclone DDS
-  profiles ask for 4 MiB socket buffers; raise `net.core.rmem_max` and
-  `net.core.wmem_max` on the host to 4 MiB to let them take effect (see "Host
-  UDP buffers" in the workbench guide). Start-up adds a note to the `ROS:`
-  line when the limits are smaller, and never refuses.
+- A component's start could wait about a second for ROS discovery on a host
+  with default UDP buffer limits (seen once in 60 Applies: host-wide
+  `UdpRcvbufErrors`, and a 1.136 s wait that matches one lost endpoint-discovery
+  sample re-sent on Fast DDS's 1 s heartbeat). Packet loss is suspected; larger
+  socket buffers mitigate it. The generated Fast DDS profiles (the plain
+  ROS default included) ask for 4 MiB send and receive buffers, the generated
+  scoped Cyclone DDS profiles for a 4 MiB receive buffer; raise
+  `net.core.rmem_max` and `net.core.wmem_max` on the host to let them take
+  effect (see "Host UDP buffers" in the workbench guide). Start-up adds a
+  note to the `ROS:` line when the limits are smaller, and never refuses.
 - **Program and Deployment compatibility labels removed.** The hand-written
   Program `compatibility` (`assistant`, `requires`, `tags`) and Deployment
   `compatibility` (`provides`, `tags`) are gone, with their Program settings
@@ -78,7 +82,8 @@ formats; such changes are listed explicitly.
 - **ROS network settings.** One `ros` section in the site settings
   (`manyforge.site.v4`) chooses the ROS middleware (`middleware`:
   `fast_dds`, `cyclone_dds` or `zenoh`), the domain (`domain_id`, 0 to 232)
-  and how far discovery reaches (`discovery`):
+  and how far ROS discovery looks for partners (`discovery`; it is not
+  access control):
   - `ros_default` (the default) is plain ROS: no generated discovery
     profile, subnet-wide discovery as before. Existing setups, Isaac Sim
     included, work with nothing to set. With Zenoh, other machines reach the
@@ -88,15 +93,18 @@ formats; such changes are listed explicitly.
     ManyForge writes a peer kit for each listed host (`ros.env.sh` and the
     middleware's file) to copy there and source.
 
-  The configuration is generated once at start-up and is the same for the
-  cell's ROS processes, its component containers and the optional medkit
+  The generated configuration is made once at start-up and is the same for
+  the cell's ROS processes, its component containers and the optional medkit
   sidecar. With Zenoh, the cell runs its own router. The start-up `ROS:`
   line, `status` and a badge in Composer's header show the effective
   middleware, domain and discovery; with the default, the start-up line adds
-  a note to restrict it for production. ROS variables set in the launching
-  shell (`RMW_IMPLEMENTATION`, `ROS_DOMAIN_ID`, `ROS_AUTOMATIC_DISCOVERY_RANGE`,
-  `ROS_STATIC_PEERS`, profile files, ...) still take precedence and are shown
-  as manual. Before production, give the cell its own domain and restrict
+  a note to restrict it for production. `RMW_IMPLEMENTATION` and `ROS_DOMAIN_ID`
+  set in the launching shell override the middleware and the domain of the
+  site settings without making the setup manual; any of the discovery
+  variables (`ROS_AUTOMATIC_DISCOVERY_RANGE`, `ROS_STATIC_PEERS`, profile
+  files, ...) takes precedence over the generated discovery and is shown as
+  manual. Manual settings are kept as they are: they are not generated
+  into every component container. Before production, give the cell its own domain and restrict
   discovery ([Taking a cell to production: ROS network](docs/operations/DEVELOPMENT_WORKBENCH.md#taking-a-cell-to-production-ros-network)).
 - **History records changes and counts repeats.** An attempt that waited
   for nothing is recorded only when its outcome differs from the same
@@ -110,8 +118,9 @@ formats; such changes are listed explicitly.
   waited, a motion) or acted (an I/O write or read, a request to a device,
   a value write that changed the stored value), and every attempt held by a
   Halt or a Stop, or ended by a Stop, an interruption or an operator
-  action. Before, every successful instant node and its failed checks were
-  counted whatever the outcome. See
+  action. A held or interrupted attempt always gets its full row, a Timer
+  or an input wait included. Before, every successful instant node and its
+  failed checks were counted whatever the outcome. See
   [History coverage](docs/operations/HISTORY_COVERAGE.md).
 - **"History fell behind" alarm.** When History's queue fills, the disk
   alarm now says that records arrived faster than they were written and
@@ -217,10 +226,10 @@ formats; such changes are listed explicitly.
   cell's own settings from `current/ros-discovery/cell.env.sh` in the state
   folder ([Troubleshooting](docs/operations/TROUBLESHOOTING.md)).
 - [Troubleshooting](docs/operations/TROUBLESHOOTING.md#everything-goes-stale-for-seconds-at-a-time-jetson-nvme-stalls)
-  explains the Jetson NVMe stall (every component and the Manager go stale
+  explains the Jetson NVMe stall (components and the Manager can go stale
   for up to about 30 s, with `nvme ... timeout` in the kernel log): its
-  cause, what ManyForge keeps doing meanwhile, and the fix
-  (`nvme_core.default_ps_max_latency_us=0`).
+  cause, what ManyForge keeps doing meanwhile, and a candidate workaround
+  (`nvme_core.default_ps_max_latency_us=0`; verify no recurrence).
 - The 3D view's point cloud has a rate setting (Viewer settings, Display;
   default 5 Hz, never above the robot update rate). A point-cloud source
   reading a RealSense camera component's cloud turns the driver's point cloud
@@ -339,6 +348,11 @@ formats; such changes are listed explicitly.
 
 ### Changed
 
+- With Zenoh and the `this_host` or `listed_hosts` discovery, the cell and
+  its peer kits set only the mode, the router addresses, multicast scouting
+  and shared memory, through `ZENOH_CONFIG_OVERRIDE` (`ros_default` uses
+  rmw_zenoh's own defaults); everything else is rmw_zenoh's own default
+  configuration. The kits no longer ship Zenoh configuration files.
 - The point cloud and the occupancy map are requested separately: showing
   one no longer starts the other's source. The Composer's point-cloud
   status is `manyforge.viewer_pointcloud_status.v4`, with
@@ -565,9 +579,21 @@ formats; such changes are listed explicitly.
 - Control clients can use the error code, reason and typed details
   instead of parsing a displayed message. If Composer cannot read a
   command receipt, it marks delivery of that command unconfirmed.
+- Each start of a component's controller launch, including a driver restart,
+  runs its controller manager under a name of its own:
+  `/manyforge/<component>/controller_manager_g<N>`, N counting the
+  component's starts since the execution host started. A launch kept across
+  a Load keeps its name. The current name is in the execution host's log
+  (`controller_manager=`); `ros2 control` commands need it with `-c`.
 
 ### Fixed
 
+- With Zenoh selected, the cell starts again: its router container starts
+  directly with ROS instead of stopping at the image's build-directory check,
+  and the robot controllers no longer abort at start-up, because the cell
+  keeps rmw_zenoh's default timestamping.
+- Regenerating the REST reference keeps the site settings schema for real
+  robot addresses at `manyforge.site.v4`.
 - The occupancy map integrates depth images from a camera on a moving arm
   again. An image delivered before the arm's transforms for its moment now
   waits briefly for them instead of being dropped as `pose_unavailable`.
@@ -585,6 +611,11 @@ formats; such changes are listed explicitly.
   seconds for the reply reader to match, up from 100 ms. A missed
   reply can still leave the result unknown.
 
+- A Load is no longer refused with `ros2_control_controller_load_timeout`
+  because a previous controller manager of the component that ended
+  abruptly still appeared ready. With Fast DDS such a manager stays visible
+  for about 20 seconds; the new one now has its own name, so its requests
+  never go to the old one.
 - A tool with its own ros2_control lane now uses one controller per commanded
   gripper target. The controllers share one launch and switch together.
 - The candidate worker now honors the same site setting for core dumps as
@@ -608,6 +639,10 @@ formats; such changes are listed explicitly.
   were always refused, and so were joint moves with tighter speed bounds.
   A speed change still in progress at the blend continues at the next
   move's speed-change rate.
+- History no longer marks some Program reset or lost-record rows as "wall
+  clock regressed" when no clock moved backwards. These rows are now timed
+  on the Program runner's clock (`clock_owner` `program_runner:<start>`),
+  like the runner's other records.
 
 ### Known issues
 
@@ -621,6 +656,16 @@ formats; such changes are listed explicitly.
   wait is longer, but an unanswered request is never repeated automatically:
   Load can then stop at `preparing_components` with the result unknown.
   Recover the component or Apply again to restart the failed launch.
+- Zenoh is not release-tested. Its router slows down with every restart of
+  a ROS process in one session (for example a controller manager at a Load
+  that changes a component): a Load that took about 14 seconds took about
+  23 seconds after 60 such Loads, and a controller manager may wait a few
+  seconds for its robot description. After roughly 700 restarts the router
+  stops forwarding: Loads time out and new ROS processes hang at start-up.
+  Restart ManyForge to recover. Upstream Zenoh defect
+  [eclipse-zenoh/zenoh#2825](https://github.com/eclipse-zenoh/zenoh/issues/2825),
+  fixed by a pending upstream change; Fast DDS (the default) and Cyclone DDS
+  are not affected.
 
 ## 0.4.2 – 2026-12-05
 

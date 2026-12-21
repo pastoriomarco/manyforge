@@ -4004,7 +4004,8 @@ struct RobotControllerOwnerProcess final {
                               ensured.decision == ControllerLaunchDecision::kKeep    ? "kept"
                               : ensured.decision == ControllerLaunchDecision::kStart ? "started"
                                                                                      : "restarted",
-                              " pid=", ensured.process->pid()));
+                              " pid=", ensured.process->pid(),
+                              " controller_manager=", ensured.process->controller_manager()));
 
   auto handle = RetainedRos2ControlRuntimeHandle::Create();
   const auto owner_timeout = handle->SetOwnerShutdownTimeout(spec.lifecycle_command_timeout_ns);
@@ -4014,9 +4015,8 @@ struct RobotControllerOwnerProcess final {
           "manyforge_ros2_control_execution_backend", written.runtime_namespace, 1U,
           input.ros_context_provider),
       *input.shared_clock,
-      RetainedRos2ControlArmController{
-          retained_ros2_control_scoped_name(written.runtime_namespace, kControllerManagerNodeName),
-          "", written.hardware_component_name},
+      RetainedRos2ControlArmController{ensured.process->controller_manager(), "",
+                                       written.hardware_component_name},
       input.shared_clock);
   Require(bound.ok(), bound.ok() ? std::string{} : core::ErrorJson(bound.error()));
   handle->InstallControllerProcessFaultSource(
@@ -4316,11 +4316,21 @@ class HostComponentProcess final : public IComponentProcess {
             ControllerLaunchProcessExit(next->ReadCachedFaultState()));
       },
       [next = restarted.process] { return next->output_tail_detail(); });
-  // The handle loads the restarted launch's controllers, not the stopped
-  // one's, once its controller manager reported (OD-620 (5)).
-  handle->ReplaceControllerLaunch(restarted.process->controller_load(),
-                                  restarted.process->started_at());
+  // The handle loads the restarted launch's controllers into the restarted
+  // occurrence's own controller manager, not the stopped one.
+  std::optional<core::ErrorDTO> rebind_refused;
+  try {
+    handle->ReplaceControllerLaunch(restarted.process->controller_load(),
+                                    restarted.process->started_at(),
+                                    restarted.process->controller_manager());
+  } catch (const core::TypedError &error) {
+    // No endpoint of the new manager: its ROS owner closed or faulted, or
+    // ROS refused to create one (the cause carries ROS's text).
+    rebind_refused.emplace(restart_refused());
+    core::SetCause(*rebind_refused, error.error());
+  }
   restarted.process->watch_exit(handle->ControllerLaunchExitWatch());
+  if (rebind_refused) return failed(std::move(*rebind_refused));
   return core::Result<void>::Ok();
 }
 
@@ -4459,7 +4469,8 @@ struct ArmLaunchSelection final {
                               ensured.decision == ControllerLaunchDecision::kKeep    ? "kept"
                               : ensured.decision == ControllerLaunchDecision::kStart ? "started"
                                                                                      : "restarted",
-                              " pid=", ensured.process->pid()));
+                              " pid=", ensured.process->pid(),
+                              " controller_manager=", ensured.process->controller_manager()));
   return launch;
 }
 
@@ -4470,7 +4481,8 @@ struct ArmLaunchSelection final {
 /// overrides) as the in-motion staleness check.
 [[nodiscard]] RetainedRos2ControlBackendConfig ArmBackendConfig(
     const ComponentBuildInput &build, const ArmLaunchSelection &arm,
-    const ControllerLaunchArtifacts &written, const core::RuntimeParticipantBinding &motion) {
+    const ControllerLaunchArtifacts &written, const core::RuntimeParticipantBinding &motion,
+    const ControllerLaunchProcess &launch) {
   const auto &configuration = build.spec.host_configuration;
   const auto &cancel_by_source_joint = arm.profile->max_deceleration_on_cancel_rad_s2;
   auto config =
@@ -4481,6 +4493,7 @@ struct ArmLaunchSelection final {
           : make_retained_real_ros2_control_backend_config(configuration, arm.lane.row, written,
                                                            motion, cancel_by_source_joint,
                                                            build.spec.stream_overrides);
+  bind_started_controller_manager(config, launch.controller_manager());
   config.ros_context_provider = build.host.ros_context_provider;
   config.arm.adapter.lifecycle_command_timeout_ns = build.spec.lifecycle_command_timeout_ns;
   config.arm.adapter.motion_trace = build.host.motion_trace;
@@ -4602,6 +4615,8 @@ struct ToolLaunch final {
                 : host.controller_request_context)));
   }
   for (auto &config : result.configs) {
+    // A tool's controllers run in its started launch's controller manager.
+    if (result.launch) bind_started_controller_manager(config, result.launch->process->controller_manager());
     config.defer_ros_start = host.defer_ros_start;
     config.measured_receiver_clock = host.shared_clock;
     config.ros_context_provider = host.ros_context_provider;
@@ -5308,7 +5323,8 @@ BuildSingleProductComposition(CompositionBuildInput input) {
   InstallControllerLaunch(*ros2_control_runtime_handle, controller_process,
                           component.host.launch_settle_bound, component.host.shared_scheduler);
   auto ros2_control_backend_config =
-      ArmBackendConfig(component, arm, written, direct_control_motion_binding.value());
+      ArmBackendConfig(component, arm, written, direct_control_motion_binding.value(),
+                       *controller_process);
   // A subordinate runtime retains the exact supplied pair, or creates both.
   const auto measured_receiver_clock = input.shared_clock != nullptr
                                            ? input.shared_clock

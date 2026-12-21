@@ -173,13 +173,16 @@ a candidate built from `dev`, before any release tag exists:
    (it fails with a message if that image is not published yet; it never builds
    ROS). Only `dev` and release tags are accepted; any other branch is refused.
 3. It publishes `ghcr.io/pastoriomarco/manyforge:dev-<12-char commit sha>` and
-   `ghcr.io/pastoriomarco/manyforge-handeye:dev-<12-char commit sha>`, and
-   nothing else: never `<VERSION>` or `latest`. The run summary shows the exact
+   `ghcr.io/pastoriomarco/manyforge-handeye:dev-<12-char commit sha>` as runtime
+   image tags, never `<VERSION>` or `latest` (it also refreshes the shared
+   `ccache-v1-<arch>` compiler cache tags). The run summary shows the exact
    tag and digest.
 4. Pull it on the test machine, on x86 or arm64 (Docker picks the platform):
    `docker pull ghcr.io/pastoriomarco/manyforge:dev-<12-char sha>`.
-5. Run the gates on that image. When they pass, tag the same commit's release
-   (step 4 above); the tag build publishes `<VERSION>`.
+5. Run the gates on that image. When they pass, squash-merge `dev` into `main`
+   and put the release tag on the `main` commit whose tree matches the tested
+   candidate (compare trees, not commit SHAs: `git rev-parse <commit>^{tree}`);
+   the tag build publishes `<VERSION>`.
 
 ## Reporting issues
 

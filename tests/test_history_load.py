@@ -132,6 +132,9 @@ class FakeCell:
         self.counts = {k: 0 for k in hl.COUNTERS}
         self.sequence = 100
         self.special: list[dict[str, Any]] = []
+        self.work: list[dict[str, Any]] = []
+        self.evidence = "valid"
+        self.wait_loop = False
         self.overflow_per_read = 0
         self.halt_after_reads: int | None = None
         self.reads = 0
@@ -145,6 +148,25 @@ class FakeCell:
         self.counts["delivered_count"] += BATCH
         self.counts["overflow_count"] += self.overflow_per_read
         self.sequence += BATCH
+        run = self.run_id + int(self.evidence == "other_run")
+        if self.evidence != "unrelated":
+            for i in range(1 if self.wait_loop else 2):
+                seq = self.sequence - i
+                if self.wait_loop:
+                    kind = "program_node_counts"
+                    node = "wait_part"
+                    count = int(self.evidence != "zero")
+                    payload = {"program_run_id": run, "application_start_id": START,
+                               "nodes": [{"node_instance_id": node, "succeeded": count, "failed": 0}],
+                               "totals": {"succeeded": count, "failed": 0}}
+                else:
+                    kind = "program_node_attempt_finished"
+                    node = "clamp_on" if i or self.evidence == "one_side" else "clamp_off"
+                    payload = {"subject": "io.set_output", "outcome": "succeeded",
+                               "attempt": {"program_run_id": run, "node_instance_id": node,
+                                           "node_attempt_id": seq}}
+                self.work.append({"sequence": seq, "event_type": kind, "node": node,
+                                  "run": run, "payload": payload})
         if self.halt_after_reads is not None and self.reads >= self.halt_after_reads:
             self.run_state = "halted"
             self.sequence += 1
@@ -205,6 +227,21 @@ class FakeCell:
         if path == "/api/execution/history":
             limit = int(query["limit"][0])
             types = query.get("event_types")
+            if types and any(t.startswith("program_node_") for t in types):
+                before = int(query.get("before_sequence", [self.sequence + 1])[0])
+                after = int(query.get("after_sequence", [0])[0])
+                selected = [r for r in self.work if after < r["sequence"] < before
+                            and r["event_type"] in types
+                            and ("node_instance_id" not in query or r["node"] in query["node_instance_id"])]
+                ascending = "after_sequence" in query
+                selected.sort(key=lambda r: r["sequence"], reverse=not ascending)
+                page = selected[:limit]
+                cursor = page[-1]["sequence"] if len(selected) > limit else None
+                return 200, {"events": [{"sequence": r["sequence"], "application_start_id": START,
+                                         "event": {"event_type": r["event_type"], "program_run_id": str(r["run"])}}
+                                        for r in page], "truncated": cursor is not None,
+                             "next_before_sequence": None if ascending else cursor,
+                             "next_after_sequence": cursor if ascending else None}
             if types:
                 rows = [r for r in reversed(self.special) if r["event_type"] in types][:limit]
             else:
@@ -214,6 +251,10 @@ class FakeCell:
                          "next_before_sequence": None, "retention": self.retention()}
         if parts[:3] == ["api", "execution", "history"] and len(parts) == 4:
             sequence = int(parts[3])
+            work = next((r for r in self.work if r["sequence"] == sequence), None)
+            if work:
+                return 200, {"sequence": sequence, "event": {"event_type": work["event_type"],
+                                                             "payload": work["payload"]}}
             special = next((r for r in self.special if r["sequence"] == sequence), None)
             return 200, {"event": {"payload": special["payload"] if special else {"value": "x" * (sequence % 50)}}}
         return 404, {"detail": {"code": "not_found", "path": path}}
@@ -227,6 +268,8 @@ class FakeCell:
 
     def post(self, path: str, body: dict[str, Any]) -> tuple[int, Any]:
         self.posts.append(path)
+        if path == "/api/scenario/load":
+            self.wait_loop = "history_wait_loop" in body["path"]
         if path in ("/api/scenario/new", "/api/scenario/load"):
             return self.command(body, path.rsplit("/", 1)[1], self.apply_ended)
         if path == "/api/program/runs":
@@ -344,11 +387,13 @@ def test_overflow_is_bracketed_between_samples(fake: Any, tmp_path: Path) -> Non
     assert 0 <= low <= high
 
 
-def test_an_idle_run_fails_workload_progressed(fake: Any, tmp_path: Path) -> None:
-    fake.produce = lambda: None
+@pytest.mark.parametrize("evidence", ["other_run", "zero", "unrelated"])
+def test_short_wait_without_its_own_success_is_unjudged(fake: Any, tmp_path: Path, evidence: str) -> None:
+    fake.evidence = evidence
     assert hl.main(["--base-url", fake.url, "--out", str(tmp_path), "--phases", "wait", *ARGS]) == 1
     phase = json.loads((tmp_path / "summary.json").read_text())["phases"][0]
-    assert _checks(phase)["workload_progressed"] == "FAIL" and phase["produced"] == 0
+    assert _checks(phase)["workload_progressed"] == "UNJUDGED" and phase["produced"] > 0
+    assert phase["verdict"] == "UNJUDGED"
 
 
 def test_progress_must_continue_in_the_last_quarter() -> None:
@@ -387,3 +432,34 @@ def test_arguments() -> None:
         hl.parse_args(["--out", "x", "--minutes", "0"])
     with pytest.raises(SystemExit):
         hl.parse_args([])
+
+
+def test_boundary_samples_do_not_duplicate_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    cell = FakeCell()
+    cell.run_id = 1
+    monkeypatch.setattr(hl, "read", lambda path: cell.get(path)[1])
+
+    def progress() -> dict:
+        return hl.workload_progress("io_write", START, 1, 100, cell.sequence, 30.0)
+
+    cell.produce()
+    assert progress()["outcome"] == "FAIL"  # both directions returned the same pair
+    cell.evidence = "one_side"
+    cell.produce()
+    assert progress()["outcome"] == "FAIL"
+    cell.evidence = "valid"
+    cell.produce()
+    assert progress()["outcome"] == "PASS"
+
+
+def test_wait_requires_positive_counts_in_this_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    cell = FakeCell()
+    cell.run_id = 1
+    cell.wait_loop = True
+    monkeypatch.setattr(hl, "read", lambda path: cell.get(path)[1])
+    cell.produce()
+    for start, run in ((START, 2), ("fedcba9876543210", 1)):
+        assert hl.workload_progress("wait", start, run, 100, cell.sequence, 5.0)["outcome"] == "FAIL"
+    result = hl.workload_progress("wait", START, 1, 100, cell.sequence, 5.0)
+    assert result["outcome"] == "PASS"
+    assert result["observed"]["sampled_count_rows"] == 1

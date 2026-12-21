@@ -1582,11 +1582,13 @@ TEST(RetainedRos2ControlBackendFactoryTest, StockGripperTargetsBindTheirOwnContr
   artifacts.hardware_component_name = "TestSystem";
   artifacts.gripper_controller_names = {"inner_controller", "outer_controller"};
   const std::string node_namespace = "/manyforge/tool_1";
-  const std::string controller_manager = node_namespace + "/controller_manager";
+  const std::string controller_manager = node_namespace + "/controller_manager_g1";
   const auto physical_config = [&](const core::RuntimeParticipantBinding &binding, std::size_t index) {
     auto config = gripper_only_factory_config("tool_1");
-    configure_retained_mock_gripper_action(config, binding, row, artifacts,
-                                           node_namespace, controller_manager, index);
+    configure_retained_mock_gripper_action(config, binding, row, artifacts, node_namespace, index);
+    // The host binds it to the started launch's manager.
+    EXPECT_TRUE(config.arm.gripper_controller->controller_manager.empty());
+    bind_started_controller_manager(config, controller_manager);
     config.gripper->state_freshness_timeout_s = 1.0;
     return config;
   };
@@ -1596,6 +1598,8 @@ TEST(RetainedRos2ControlBackendFactoryTest, StockGripperTargetsBindTheirOwnContr
   ASSERT_TRUE(inner_config.arm.gripper_controller && outer_config.arm.gripper_controller);
   EXPECT_EQ(inner_config.arm.gripper_controller->controller_name, "inner_controller");
   EXPECT_EQ(outer_config.arm.gripper_controller->controller_name, "outer_controller");
+  EXPECT_EQ(inner_config.arm.gripper_controller->controller_manager, controller_manager);
+  EXPECT_EQ(outer_config.arm.gripper_controller->controller_manager, controller_manager);
   EXPECT_EQ(inner_config.gripper->action_name, node_namespace + "/inner_controller/gripper_cmd");
   EXPECT_EQ(outer_config.gripper->action_name, node_namespace + "/outer_controller/gripper_cmd");
   EXPECT_EQ(inner_config.gripper->command_joint_names, std::vector<std::string>{"source_inner_joint"});

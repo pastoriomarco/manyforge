@@ -637,6 +637,21 @@ def test_manyforge_image_builds_from_the_digest_pinned_ros_image() -> None:
         assert path in paths, path
 
 
+def test_site_workflow_skips_a_manual_dev_image_run_and_shares_one_group() -> None:
+    workflow = yaml.safe_load((_REPO_ROOT / ".github/workflows/site.yml").read_text(encoding="utf-8"))
+    # The page is built for a successful release image run or by hand; a
+    # manual manyforge-image run on dev (a candidate) never builds it. The
+    # skip is the job's condition, so every run still takes the one pending
+    # slot of the group before the job is skipped.
+    condition = " ".join(workflow["jobs"]["build"]["if"].split())
+    assert condition == (
+        "github.event_name == 'workflow_dispatch' || "
+        "(github.event.workflow_run.conclusion == 'success' && "
+        "!(github.event.workflow_run.event == 'workflow_dispatch' && "
+        "github.event.workflow_run.head_branch == 'dev'))")
+    assert workflow["concurrency"] == {"group": "site", "cancel-in-progress": False}
+
+
 def test_manyforge_image_workflow_publishes_the_release_from_the_ros_image() -> None:
     text = (_REPO_ROOT / ".github/workflows/manyforge-image.yml").read_text(encoding="utf-8")
     workflow = yaml.safe_load(text)
@@ -649,7 +664,8 @@ def test_manyforge_image_workflow_publishes_the_release_from_the_ros_image() -> 
     inputs = workflow["jobs"]["inputs"]
     assert "github.event.workflow_run.conclusion == 'success'" in inputs["if"]
     assert "startsWith(github.event.workflow_run.head_branch, 'v')" in inputs["if"]
-    assert "github.event.workflow_run.head_branch" in workflow["concurrency"]["group"]
+    assert workflow["concurrency"]["group"] == (
+        "${{ github.workflow }}-${{ github.event.workflow_run.head_branch || github.ref_name }}")
     assert workflow["concurrency"]["cancel-in-progress"] is False
     # Exactly the tagged commit: the tag vVERSION must name the commit checked
     # out, and every job builds and labels that commit.
@@ -657,7 +673,14 @@ def test_manyforge_image_workflow_publishes_the_release_from_the_ros_image() -> 
     assert inputs["steps"][0]["with"]["ref"] == sha
     key = next(step for step in inputs["steps"] if step.get("id") == "key")
     assert key["env"] == {"TAG": "${{ github.event.workflow_run.head_branch || github.ref_name }}",
-                          "SHA": sha}
+                          "SHA": sha, "EVENT": "${{ github.event_name }}"}
+    # A manual run on dev builds the release candidate dev-<12-char sha>; any
+    # other manual branch run is refused; everything else needs the release tag.
+    for line in ('if [[ "$EVENT" == workflow_dispatch && "$GITHUB_REF" == refs/heads/* ]]; then',
+                 'if [[ "$GITHUB_REF" != refs/heads/dev ]]; then',
+                 'tag="dev-${SHA:0:12}"',
+                 'ros_tag=$(scripts/ci/ros-image-inputs.sh)'):
+        assert line in key["run"]
     assert '[[ "$TAG" != "v$version" ]]' in key["run"]
     assert '[[ $(git rev-parse "refs/tags/$TAG^{commit}") != "$SHA" ]]' in key["run"]
     checkout = next(step for step in workflow["jobs"]["build"]["steps"]
@@ -675,8 +698,10 @@ def test_manyforge_image_workflow_publishes_the_release_from_the_ros_image() -> 
     assert "MANYFORGE_ROS_IMAGE=${{ needs.inputs.outputs.ros_image }}" in build["with"]["build-args"]
     assert "push-by-digest=true" in build["with"]["outputs"]
     assert "MANYFORGE_REVISION=${{ needs.inputs.outputs.sha }}" in build["with"]["build-args"]
-    # Only the release version is published; both digests and the index are attested.
-    assert '--tag "$IMAGE:$VERSION"' in text
+    # One tag per run: VERSION on the release tag, dev-<sha> for a candidate
+    # (never latest); both digests and the index are attested.
+    assert [line.strip() for line in key["run"].splitlines()].count("tag=$version") == 1 and 'tag="dev-${SHA:0:12}"' in key["run"]
+    assert '--tag "$IMAGE:$TAG"' in text and ":latest" not in text
     handeye = next(step for step in workflow["jobs"]["build"]["steps"] if step.get("id") == "handeye")
     assert handeye["with"]["file"] == "manyforge_handeye/Dockerfile"
     assert handeye["with"]["platforms"] == build["with"]["platforms"]
@@ -685,8 +710,8 @@ def test_manyforge_image_workflow_publishes_the_release_from_the_ros_image() -> 
     merge_steps = workflow["jobs"]["merge"]["steps"]
     publish_handeye = next(step for step in merge_steps if step.get("id") == "publish-handeye")
     assert publish_handeye["env"]["IMAGE"] == "${{ needs.inputs.outputs.image }}-handeye"
-    assert publish_handeye["env"]["VERSION"] == "${{ needs.inputs.outputs.version }}"
-    assert '--tag "$IMAGE:$VERSION"' in publish_handeye["run"]
+    assert publish_handeye["env"]["TAG"] == "${{ needs.inputs.outputs.tag }}"
+    assert '--tag "$IMAGE:$TAG"' in publish_handeye["run"]
     for job in ("build", "merge"):
         subjects = [
             step["with"]["subject-name"] for step in workflow["jobs"][job]["steps"]

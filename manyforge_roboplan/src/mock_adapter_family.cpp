@@ -45,8 +45,7 @@ ControllerLaunchCommand mock_tool(const Ros2ControlToolLaneInput &input) {
   for (std::size_t index = 0; index < input.targets.size(); ++index) {
     const auto &target = input.targets[index];
     configure_retained_mock_gripper_action(target.config, target.gripper_binding, input.row, artifacts,
-                                           input.runtime_namespace,
-                                           input.runtime_namespace + "/controller_manager", index);
+                                           input.runtime_namespace, index);
     configure_retained_gripper_output_mode(target.config, input.configuration, target.gripper_binding);
     target.config.arm.measured_joint_state_lane = retained_measured_joint_state_lane(
         input.configuration, value.controllable_component_id,

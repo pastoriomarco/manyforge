@@ -389,7 +389,9 @@ terminal, with the typed error code and message (each payload's
   synchronization is not a set and records nothing. Severity WARN.
 - `program_reset_finished` — one per Program Reset, at its end (component
   `manyforge.program_runner`); a Reset continued by a later confirmation
-  records again at that confirmation's end. The payload has `outcome`
+  records again at that confirmation's end. Its time is when the Manager
+  received it, on the runner's clock (`clock_owner` `program_runner:<start>`).
+  The payload has `outcome`
   (`succeeded`, `refused` before it was accepted, `failed`, `unknown` when its
   effect needs reconciliation), `error`, and `reset`: the options
   `reload_initial_scene`, `reset_robot_position` and `reset_stored_values`,
@@ -532,7 +534,11 @@ terminal, with the typed error code and message (each payload's
   failed or stopped.
 - `historian_records_lost` — one WARN row when a run of records that History
   could not take ends, with `lost_count`, `reason_code` and the first and last
-  lost time (`first_lost_utc_ns`, `last_lost_utc_ns`).
+  lost time (`first_lost_utc_ns`, `last_lost_utc_ns`). Losses the Program
+  runner reports are timed when the Manager receives them, on the runner's
+  clock (`clock_owner` `program_runner:<start>`). Losses inside History
+  itself are timed on the host's raw monotonic clock and carry no
+  `clock_owner`.
 - `clock_anchor` — one row per start: Headless's event clock
   (`owner_monotonic_ns`, `clock_owner` `headless:<start>`) next to the host's
   `raw_monotonic_ns` and `utc_ns`, read back to back, so Headless times can

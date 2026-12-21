@@ -3720,15 +3720,15 @@ void RunOwner::OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end,
   }
   // OD-673: an attempt that completed in the step it started (it never
   // waited and sent no request of its own; or its only wait was an I/O watch
-  // the host found met when it armed it, or a Timer's whole duration, and no
-  // Halt or Stop hold held it), changed no stored value and succeeded or
-  // failed on its own: History records it only when its outcome or inputs
-  // changed.
+  // the host found met when it armed it, or a Timer's whole duration), that
+  // no Halt or Stop hold held (a paused attempt is never counted), changed no
+  // stored value and succeeded or failed on its own: History records it only
+  // when its outcome or inputs changed.
   const LeafHistoryFacts &own = record->history_facts;
-  const bool own_step = (!record->waited && !record->request.has_value()) ||
-                        (!record->paused && (own.matched_when_armed || own.timed_wait_completed));
-  const bool instant = !ended_by_parent && own_step && !own.changed_values && !record->cancelled &&
-                       (end == LeafEnd::kSucceeded || end == LeafEnd::kFailed);
+  const bool own_step = (!record->waited && !record->request.has_value()) || own.matched_when_armed ||
+                        own.timed_wait_completed;
+  const bool instant = !ended_by_parent && !record->paused && own_step && !own.changed_values &&
+                       !record->cancelled && (end == LeafEnd::kSucceeded || end == LeafEnd::kFailed);
   // A held attempt may outlive its action. Transfer the final successful
   // resolution now, without reading the store again or projecting JSON; an
   // instant attempt's inputs are handed over only when it is recorded.
@@ -4326,14 +4326,21 @@ void RunOwner::UpdateHeldClock() {
       ++it;
     }
   }
-  for (const auto &held : held_scopes) {
-    if (!held_since_.try_emplace(held, now).second)
+  bool began = false;
+  for (const auto &held : held_scopes)
+    began = held_since_.try_emplace(held, now).second || began;
+  if (!began)
+    return;
+  // OD-673: a hold began: each active attempt of a scope held since now was
+  // held (one pass over the records).
+  for (auto &[node, record] : nodes_) {
+    if (!record.active || record.paused)
       continue;
-    // OD-673: the hold begins: each active attempt of the scope was held.
-    for (const auto &[node, leaf] : setup_.leaves)
-      if (leaf.hold_scope == held)
-        if (NodeRecord *record = Node(node); record != nullptr && record->active)
-          record->paused = true;
+    const auto leaf = setup_.leaves.find(node);
+    if (leaf == setup_.leaves.end() || leaf->second.hold_scope.empty())
+      continue;
+    if (const auto since = held_since_.find(leaf->second.hold_scope); since != held_since_.end() && since->second == now)
+      record.paused = true;
   }
 }
 

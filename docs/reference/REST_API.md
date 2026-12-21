@@ -3,7 +3,7 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py structural-rest
-  Last regenerated: 2026-12-18 01:24:45 CET
+  Last regenerated: 2026-12-21 12:48:41 UTC
   Generator source: scripts/regen-public-contracts.py:gen_rest_api
 -->
 

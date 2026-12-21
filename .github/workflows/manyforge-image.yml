@@ -29,7 +29,7 @@ permissions:
 # One release tag at a time, queued, not cancelled. A workflow_run's own ref is
 # the default branch; its tag is the triggering run's head_branch.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_branch || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_branch || github.ref_name }}
   cancel-in-progress: false
 
 jobs:

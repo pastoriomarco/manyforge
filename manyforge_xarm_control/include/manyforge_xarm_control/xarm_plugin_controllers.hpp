@@ -58,10 +58,14 @@ inline constexpr std::string_view kXArmPluginListedController = "manyforge_arm_c
 /// (`Deactivate`, from the arm adapter's report callback), on only at Enable.
 class XArmPluginControllers final {
 public:
-  /// `controller_manager`: the component's controller manager node
-  /// (`<component namespace>/controller_manager`).
+  using SwitchController = controller_manager_msgs::srv::SwitchController;
+  /// The `switch_controller` client of the component's running controller
+  /// manager (the ros2_control connection's: each start of the launch has its
+  /// own manager name); null while there is none.
+  using ControllerSwitchClient = std::function<rclcpp::Client<SwitchController>::SharedPtr()>;
+
   XArmPluginControllers(rclcpp::Node &node, std::string_view driver_namespace,
-                        const std::string &controller_manager,
+                        ControllerSwitchClient controller_switch,
                         const XArmRosOwner *ros_owner = nullptr);
 
   /// One best-effort `switch_controller` to the controller manager
@@ -71,19 +75,17 @@ public:
   [[nodiscard]] bool Deactivate(std::vector<std::string> controllers,
                                 std::function<void()> answered) const;
 
-  /// Preserve this object's identity while rebinding the servers and the
-  /// client.
+  /// Preserve this object's identity while rebinding the servers.
   void SwapRosState(XArmPluginControllers &replacement) noexcept;
 
 private:
   using ListControllers = controller_manager_msgs::srv::ListControllers;
-  using SwitchController = controller_manager_msgs::srv::SwitchController;
 
   mutable std::mutex mutex_;
   rclcpp::Logger logger_;
+  ControllerSwitchClient controller_switch_;
   rclcpp::Service<ListControllers>::SharedPtr list_controllers_;
   rclcpp::Service<SwitchController>::SharedPtr switch_controller_;
-  rclcpp::Client<SwitchController>::SharedPtr deactivate_;
 };
 
 } // namespace manyforge::xarm_control

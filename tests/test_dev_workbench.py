@@ -1178,7 +1178,7 @@ def test_generated_zenoh_waits_for_the_router_container_and_stops_it_after_manag
     actions = []
 
     def router_started(_delay):
-        assert (directory / "router.json").is_file()
+        assert "ZENOH_CONFIG_OVERRIDE=" in (directory / "router.env").read_text()
         assert "manyforge-zenoh-router-required" in capsys.readouterr().out
         (directory / "router.pid").write_text("123\n")
 
@@ -1192,7 +1192,7 @@ def test_generated_zenoh_waits_for_the_router_container_and_stops_it_after_manag
                         lambda fd, sig: actions.append((fd, sig)))
     monkeypatch.setattr(workbench, "_stop_manager", lambda: actions.append("halt") or True)
     workbench._start_ros_discovery()
-    assert workbench.ros_discovery_environment["ZENOH_SESSION_CONFIG_URI"] == str(directory / "client.json")
+    assert 'connect/endpoints=["tcp/127.0.0.1:7447"]' in workbench.ros_discovery_environment["ZENOH_CONFIG_OVERRIDE"]
     assert workbench.ros_discovery_environment["RMW_IMPLEMENTATION"] == "rmw_zenoh_cpp"
     with monkeypatch.context() as closing:
         closing.setattr(dev_workbench.os, "close", lambda fd: actions.append(("close", fd)))

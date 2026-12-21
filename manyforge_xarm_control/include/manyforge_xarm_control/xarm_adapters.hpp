@@ -58,9 +58,9 @@ struct XArmRobotControllerInputs final {
   /// The host's load of that launch's controllers (owner port of the same name).
   std::function<std::optional<core::ActionResult>(core::ComponentAction, std::stop_token)>
       load_controllers;
-  /// The robot controller's controller manager node
-  /// (`<component namespace>/controller_manager`).
-  std::string controller_manager;
+  /// The `switch_controller` client of the robot controller's running
+  /// controller manager (its ros2_control connection's).
+  XArmPluginControllers::ControllerSwitchClient controller_switch;
   std::function<bool()> controller_load_ended{};
 };
 

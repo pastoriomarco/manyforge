@@ -141,14 +141,37 @@ def active_alarm_causes(snapshot: dict[str, Any]) -> dict[str, Any]:
         [row["definition_id"], row["subject"]["subject_id"], cause_code(row)] for row in rows)}
 
 
-def _switch_off_arm_controller(component_id: str) -> str:
+_MANAGER_BLOCK = re.compile(r"^(/\S*/controller_manager_g(\d+)):\s*$", re.MULTILINE)
+
+
+def _started_controller_manager(root: Any, component_id: str) -> str | None:
+    """`component_id`'s running controller manager as its last start named it
+    (`controller_manager_g<N>`): the manager block of the started controllers
+    file its launch artifact records (written before the start); None only
+    without a launch artifact."""
+
+    for record in root.rglob("controller_launch_artifacts.json"):
+        artifact = json.loads(record.read_bytes())
+        if artifact.get("controllable_component_id") != component_id:
+            continue
+        blocks = _MANAGER_BLOCK.findall(
+            open(artifact["started_controllers_file"], encoding="utf-8").read())
+        assert len(blocks) == 1, f"one started controller manager of {component_id}: {blocks}"
+        return blocks[0][0]
+    return None
+
+
+def _switch_off_arm_controller(root: Any, component_id: str) -> str:
     """Deactivates the stock JTC of `component_id`'s Mock controller manager
     through its own service, as an operator's or a fault's switch would; the
-    controller's name."""
+    controller's name. The manager is the one its last start named; only
+    without a launch artifact, the highest generation listed (a stopped one
+    may linger on the graph until its lease expires)."""
 
     import rclpy  # noqa: PLC0415
     from controller_manager_msgs.srv import ListControllers, SwitchController  # noqa: PLC0415
 
+    started = _started_controller_manager(root, component_id)
     rclpy.init()
     node = rclpy.create_node("manyforge_edge_failure_test")
     try:
@@ -156,15 +179,17 @@ def _switch_off_arm_controller(component_id: str) -> str:
         # manager's service shows, up to the bound.
         deadline = time.monotonic() + runs.STEP_BOUND_S
         while True:
-            managers = [name.removesuffix("/list_controllers")
+            managers = {name.removesuffix("/list_controllers")
                         for name, types in node.get_service_names_and_types()
                         if "controller_manager_msgs/srv/ListControllers" in types
-                        and component_id in name]
-            if managers or time.monotonic() > deadline:
+                        and component_id in name}
+            if (started in managers if started else managers) or time.monotonic() > deadline:
                 break
             rclpy.spin_once(node, timeout_sec=0.05)
-        assert len(managers) == 1, f"one controller manager of {component_id}: {managers}"
-        (manager,) = managers
+        generations = {int(match.group(1)): name for name in managers
+                       if (match := re.search(r"/controller_manager_g(\d+)$", name))}
+        manager = started or (generations[max(generations)] if generations else None)
+        assert manager in managers, f"the running controller manager of {component_id}: {managers}"
 
         def call(service_type: Any, service: str, request: Any) -> Any:
             client = node.create_client(service_type, service)
@@ -197,7 +222,7 @@ def test_a_controller_switched_off_mid_run_ends_the_motion_typed() -> None:
         with HeadlessHttpClient(stack.composer_url, timeout_seconds=20.0) as client:
             run = runs.execute(stack, applied)
             assert runs.wait_first_motion(stack, run)
-            _switch_off_arm_controller("lite6")
+            _switch_off_arm_controller(stack.root, "lite6")
             runs.drive_to_end(client, PICK_AND_PLACE, run)
             observed = runs.observe_run(stack, run)
             assert observed["state"] in runs.ENDED_RUN_STATES

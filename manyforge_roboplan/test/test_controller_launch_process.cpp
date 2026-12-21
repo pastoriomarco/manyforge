@@ -82,20 +82,23 @@ mock_artifacts(const std::filesystem::path &directory,
   value.directory = directory / component;
   value.robot_description_file = value.directory / "robot_description.urdf";
   value.controllers_file = value.directory / "controllers.yaml";
+  value.started_controllers_file = value.directory / "started_controllers.yaml";
   value.robot_description_sha256 = description_sha;
   value.controllers_sha256 = "sha256:bb";
-  value.controllers_yaml = "mock_controller:\n  update_rate: 100\n";
   value.runtime_namespace = "/manyforge/" + component;
+  value.controllers_yaml = value.runtime_namespace +
+                           "/controller_manager:\n  ros__parameters:\n    update_rate: 100\n";
   value.arm_controller_name = "lite6_traj_controller";
   value.gripper_controller_names = {"lite_gripper_controller"};
   value.frame_prefix = component + "/";
   value.launch_arguments = {
       "robot_description_file:=" + value.robot_description_file.string(),
-      "controllers_file:=" + value.controllers_file.string(),
+      "controllers_file:=" + value.started_controllers_file.string(),
       "runtime_namespace:=" + value.runtime_namespace,
-      "controller_manager_name:=controller_manager",
       "frame_prefix:=" + value.frame_prefix,
   };
+  // Each start writes its started controllers file here.
+  if (directory.is_absolute()) std::filesystem::create_directories(value.directory);
   return value;
 }
 
@@ -298,10 +301,11 @@ TEST(ControllerLaunchCommand, MockArgvAndIdentityArePinned) {
             (std::vector<std::string>{
                 "ros2", "launch", "manyforge_ros_bringup", "ros2_control.launch.py",
                 "robot_description_file:=" + directory + "/robot_description.urdf",
-                "controllers_file:=" + directory + "/controllers.yaml",
+                "controllers_file:=" + directory + "/started_controllers.yaml",
                 "runtime_namespace:=/manyforge/dual_lite6",
-                "controller_manager_name:=controller_manager",
                 "frame_prefix:=dual_lite6/"}));
+  EXPECT_EQ(command.started_controllers_file,
+            std::filesystem::path(directory) / "started_controllers.yaml");
   EXPECT_EQ(command.identity,
             "ros2_control\ndual_lite6\nlite6_lite_gripper\n/manyforge/dual_lite6\n"
             "lite6_traj_controller\nlite_gripper_controller\ndual_lite6/\n"
@@ -318,17 +322,18 @@ real_artifacts(const std::filesystem::path &directory,
   value.directory = directory / value.controllable_component_id;
   value.robot_description_file = value.directory / "robot_description.urdf";
   value.controllers_file = value.directory / "controllers.yaml";
+  value.started_controllers_file = value.directory / "started_controllers.yaml";
   value.driver_parameters_file = value.directory / "driver_parameters.yaml";
   value.robot_description_sha256 = "sha256:aa";
   value.controllers_sha256 = "sha256:bb";
   value.driver_parameters_sha256 = driver_sha;
   value.runtime_namespace = "/manyforge/real_lite6";
+  value.controllers_yaml = value.runtime_namespace + "/controller_manager:\n";
   value.arm_controller_name = "lite6_traj_controller";
   value.launch_arguments = {
       "robot_description_file:=" + value.robot_description_file.string(),
-      "controllers_file:=" + value.controllers_file.string(),
+      "controllers_file:=" + value.started_controllers_file.string(),
       "runtime_namespace:=" + value.runtime_namespace,
-      "controller_manager_name:=controller_manager",
       "hardware_plugin:=uf_robot_hardware/UFRobotSystemHardware",
       "driver_parameters_file:=" + value.driver_parameters_file.string(),
       "hardware_remappings:=/controller_manager/list_controllers="
@@ -929,8 +934,18 @@ TEST(ControllerLaunchSupervisor, StartsKeepsAndRestartsOneLaunchPerComponent) {
     std::istringstream lines(read_file(fake.out(first.process->pid(), ".args")));
     for (std::string line; std::getline(lines, line);) recorded.push_back(line);
   }
-  EXPECT_EQ(recorded, std::vector<std::string>(first_command.argv.begin() + 1,
-                                               first_command.argv.end()));
+  // The started occurrence's manager name is the launch's one added argument.
+  auto expected_argv = std::vector<std::string>(first_command.argv.begin() + 1,
+                                                first_command.argv.end());
+  expected_argv.push_back("controller_manager_name:=controller_manager_g1");
+  EXPECT_EQ(recorded, expected_argv);
+  EXPECT_EQ(first.process->controller_manager(), "/manyforge/dual_lite6/controller_manager_g1");
+  EXPECT_EQ(read_file(first_command.started_controllers_file),
+            "/manyforge/dual_lite6/controller_manager_g1:\n  ros__parameters:\n"
+            "    update_rate: 100\n");
+  // The configured command, its identity without the started name.
+  EXPECT_EQ(first.process->command().argv, first_command.argv);
+  EXPECT_EQ(first_command.identity.find("controller_manager"), std::string::npos);
 
   // Same robot and description at the next activation keeps the process
   // even though the artifacts were written below another epoch.
@@ -940,6 +955,8 @@ TEST(ControllerLaunchSupervisor, StartsKeepsAndRestartsOneLaunchPerComponent) {
   EXPECT_EQ(kept.decision, ControllerLaunchDecision::kKeep);
   EXPECT_EQ(kept.process, first.process);
   EXPECT_TRUE(alive(first.process->pid()));
+  // A kept launch keeps its manager's name.
+  EXPECT_EQ(kept.process->controller_manager(), "/manyforge/dual_lite6/controller_manager_g1");
 
   // A changed description replaces it: the predecessor ends first.
   const auto changed = supervisor.ensure(
@@ -949,6 +966,8 @@ TEST(ControllerLaunchSupervisor, StartsKeepsAndRestartsOneLaunchPerComponent) {
   EXPECT_EQ(changed.decision, ControllerLaunchDecision::kRestart);
   EXPECT_NE(changed.process->pid(), first.process->pid());
   EXPECT_TRUE(first.process->exited().has_value());
+  // Each start has its own manager name, never a predecessor's.
+  EXPECT_EQ(changed.process->controller_manager(), "/manyforge/dual_lite6/controller_manager_g2");
   // An ordered stop is not a component failure.
   EXPECT_FALSE(ControllerLaunchSupervisor::fault_source(first.process)()
                    .has_value());
@@ -971,10 +990,31 @@ TEST(ControllerLaunchSupervisor, StartsKeepsAndRestartsOneLaunchPerComponent) {
   EXPECT_EQ(relaunched.decision, ControllerLaunchDecision::kRestart);
   EXPECT_TRUE(changed.process->exited().has_value());
   EXPECT_EQ(relaunched.process->controller_load()->load(), ControllerLoad::kPending);
+  EXPECT_EQ(relaunched.process->controller_manager(),
+            "/manyforge/dual_lite6/controller_manager_g3");
+
+  // A driver restart is a start too: the next generation.
+  const auto restarted = supervisor.restart(relaunched.process, "Driver restart");
+  EXPECT_EQ(restarted.process->controller_manager(),
+            "/manyforge/dual_lite6/controller_manager_g4");
+  EXPECT_EQ(restarted.process->command().identity, relaunched.process->command().identity);
 
   supervisor.stop_all();
-  EXPECT_TRUE(relaunched.process->exited().has_value());
+  EXPECT_TRUE(restarted.process->exited().has_value());
   EXPECT_FALSE(supervisor.observe("dual_lite6").has_value());
+
+  // Removed and started again within this host: the generation goes on.
+  const auto readded = supervisor.ensure(
+      ros2_control_launch_command(mock_artifacts(fake.root() / "epoch-5")), log);
+  EXPECT_EQ(readded.decision, ControllerLaunchDecision::kStart);
+  EXPECT_EQ(readded.process->controller_manager(),
+            "/manyforge/dual_lite6/controller_manager_g5");
+  // Another component counts its own starts.
+  const auto other = supervisor.ensure(
+      ros2_control_launch_command(mock_artifacts(fake.root() / "epoch-5", "sha256:aa", "tool")),
+      log);
+  EXPECT_EQ(other.process->controller_manager(), "/manyforge/tool/controller_manager_g1");
+  supervisor.stop_all();
 }
 
 

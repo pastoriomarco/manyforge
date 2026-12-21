@@ -566,6 +566,26 @@ bool jtc_accepts_speed_scaling(const std::vector<std::string> &command_interface
          !claims("effort");
 }
 
+std::string controller_manager_occurrence_name(const std::uint64_t generation) {
+  if (generation == 0U) fail("controller_manager.generation", core::ProblemKind::invalid_value);
+  return std::string(kControllerManagerNodeName) + "_g" + std::to_string(generation);
+}
+
+void write_started_controllers(const std::filesystem::path &path,
+                               const std::string_view controllers_yaml,
+                               const std::string_view runtime_namespace,
+                               const std::string_view manager_node_name) {
+  require_token(manager_node_name, "controller_manager_name");
+  const auto configured =
+      std::string(runtime_namespace) + "/" + std::string(kControllerManagerNodeName) + ":";
+  auto lines = lines_of(controllers_yaml);
+  const auto block = std::find(lines.begin(), lines.end(), configured);
+  if (block == lines.end() || std::find(std::next(block), lines.end(), configured) != lines.end())
+    fail("controllers.controller_manager", core::ProblemKind::cardinality);
+  *block = std::string(runtime_namespace) + "/" + std::string(manager_node_name) + ":";
+  write_exact(path, join_lines(lines));
+}
+
 std::string
 controller_runtime_namespace(const std::string_view controllable_component_id) {
   require_token(controllable_component_id, "controllable_component_id");
@@ -711,6 +731,7 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
   }
   result.robot_description_file = result.directory / "robot_description.urdf";
   result.controllers_file = result.directory / "controllers.yaml";
+  result.started_controllers_file = result.directory / "started_controllers.yaml";
   write_exact(result.robot_description_file, description);
   write_exact(result.controllers_file, controllers);
   if (contribution.driver_parameters_yaml.has_value()) {
@@ -726,12 +747,12 @@ ControllerLaunchArtifacts write_launch_artifacts(const ModelLaneRow &row,
 
   // ros2_control.launch.py; `ros2 launch` rejects an empty `name:=` value, so
   // an absent prefix omits its argument. The controllers are the host's to
-  // load (ControllerLaunchCommand::controllers), not the launch's.
+  // load (ControllerLaunchCommand::controllers), not the launch's. Each start
+  // writes the started controllers file and adds the manager's started name.
   result.launch_arguments = {
       "robot_description_file:=" + result.robot_description_file.string(),
-      "controllers_file:=" + result.controllers_file.string(),
+      "controllers_file:=" + result.started_controllers_file.string(),
       "runtime_namespace:=" + runtime_namespace,
-      "controller_manager_name:=" + std::string(kControllerManagerNodeName),
       "hardware_plugin:=" + plugin,
   };
   if (!result.frame_prefix.empty()) {
@@ -804,6 +825,9 @@ controller_launch_artifacts_evidence(const ControllerLaunchArtifacts &value) {
          json_string(value.robot_description_sha256);
   out += ",\"controllers_file\":" + json_string(value.controllers_file.string());
   out += ",\"controllers_sha256\":" + json_string(value.controllers_sha256);
+  if (!value.started_controllers_file.empty())
+    out += ",\"started_controllers_file\":" +
+           json_string(value.started_controllers_file.string());
   out += ",\"frame_prefix\":" + json_string(value.frame_prefix);
   if (!value.driver_parameters_sha256.empty()) {
     out += ",\"driver_parameters_sha256\":" +

@@ -293,6 +293,8 @@ class ProgramRecordsReader final {
         reinterpret_cast<const char *>(bytes.data()), bytes.size())));
   }
 
+  /// The host's raw CLOCK_MONOTONIC: the Runner's clock, the domain of
+  /// `program_runner:<start>` (ProgramRecordEvents).
   static std::int64_t MonotonicNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::steady_clock::now().time_since_epoch())

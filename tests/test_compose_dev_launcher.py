@@ -2317,10 +2317,12 @@ def test_the_router_starts_when_the_workbench_asks_with_the_sessions_settings(tm
         assert "--network host" in router and "--rm" in router
         assert "--pid=container:" + "d" * 64 in router
         assert f"--env-file {discovery}/router.env" in router
-        assert f"-v {discovery}:/tmp/manyforge-discovery:ro" in router
+        # The router's settings come from router.env alone: no discovery folder mount.
+        assert "/tmp/manyforge-discovery" not in router
         assert f"-v {discovery}/router.pid:/tmp/router.pid" in router
         assert "RMW_IMPLEMENTATION" not in router and "ZENOH_ROUTER_CONFIG_URI" not in router
-        assert "sha256:test" in router
+        assert "--entrypoint /bin/bash sha256:test" in router
+        assert "source /opt/ros/lyrical/setup.bash" in router
         assert "docker.sock" not in router
         assert calls.index(serve) < calls.index(router)
 

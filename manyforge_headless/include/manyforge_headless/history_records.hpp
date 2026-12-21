@@ -58,8 +58,9 @@ inline constexpr std::string_view kProgramHistoryPublisher =
     "program_runner_history_publisher";
 
 /// One activity record (`activity_event.v5`) as its History event; the
-/// event is stamped `now` (monotonic and UTC nanoseconds) unless the record
-/// carries its own end time.
+/// event is stamped `now` (Headless's event clock, `clock_owner`
+/// `headless:<start>`, and UTC nanoseconds) unless the record carries its
+/// own end time (the Runner's, `program_runner:<start>`).
 /// `error_reference`: the record's writer keeps the record's error whole
 /// under this History key (OD-547 (1), core::ErrorReferenceText of the
 /// error's `reference`), written at the payload's top level.
@@ -135,7 +136,10 @@ ProgramResetActivityRecord(const link::P4ResetOutcomeRecord &body);
 /// and no text: the caller's error is the code), counted by the caller as a
 /// lost record; the others still are made. Throws link::schema_json::SchemaJsonError, before any
 /// event is made, when a member it reads holds a value outside its schema
-/// (an enum or union value it does not declare).
+/// (an enum or union value it does not declare). `now_ns` is the host's raw
+/// CLOCK_MONOTONIC, the Runner's clock: a record without its own time (a
+/// Reset outcome, a batch's lost records) is stamped with it under
+/// `program_runner:<start>`.
 [[nodiscard]] std::vector<HistorianEvent> ProgramRecordEvents(
     const link::P4RecordFrame &record,
     const std::string &application_start_id, std::int64_t now_ns,

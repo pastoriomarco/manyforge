@@ -371,6 +371,9 @@ TEST(HistoryRecords, APtFourBatchIsItsEventsAndABadEntryIsCounted) {
   ASSERT_EQ(events.size(), 2U);
   EXPECT_EQ(events[0].event_type, "program_node_attempt_finished");
   EXPECT_EQ(events[1].event_type, "historian_records_lost");
+  // Stamped `now`, the Runner's clock: the Runner's clock owner.
+  EXPECT_EQ(events[1].payload.find_object_member("clock_owner")->as_string(),
+            "program_runner:3f9a0000000000a1");
   EXPECT_EQ(failures, std::vector<std::string>{"activity_record_invalid"});
 }
 
@@ -1045,9 +1048,19 @@ std::vector<HistorianEvent> Events(const link::P4RecordFrame &frame, const std::
                                    const std::int64_t now_ns, const std::int64_t now_utc_ns,
                                    const std::function<void(const std::string &)> &failed) {
   std::vector<HistorianEvent> events;
+  // `now` is the Runner's clock (the host's raw CLOCK_MONOTONIC): a record
+  // without its own time is filed under the Runner's clock owner.
+  const auto on_runner_clock = [&](HistorianEvent event) {
+    auto payload = event.payload.as_object();
+    for (auto &[name, value] : payload)
+      if (name == "clock_owner") value = CanonicalValue("program_runner:" + start);
+    return MakeHistorianEvent(std::move(event.component), std::move(event.event_type),
+                              std::move(event.severity), event.occurred_at_ns, event.occurred_at_utc_ns,
+                              CanonicalValue(std::move(payload)));
+  };
   const auto attempt = [&](const CanonicalValue &activity) {
     try {
-      events.push_back(ActivityRecordEvent(activity, start, now_ns, now_utc_ns));
+      events.push_back(on_runner_clock(ActivityRecordEvent(activity, start, now_ns, now_utc_ns)));
     } catch (const core::TypedError &error) {
       failed(error.code());
     } catch (const std::exception &) {

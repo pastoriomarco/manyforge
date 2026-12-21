@@ -238,14 +238,51 @@ TEST(LaunchArtifacts, MockRowWritesTheDescriptionControllersAndWriter) {
             std::string::npos);
   EXPECT_NE(controllers.find("/**/" + writer.controller_name + ":\n"), std::string::npos);
 
+  // The launch runs the started controllers file; each start writes it and
+  // adds the manager's started name (ControllerLaunchSupervisor::ensure).
+  EXPECT_EQ(written.started_controllers_file,
+            written.directory / "started_controllers.yaml");
+  EXPECT_FALSE(std::filesystem::exists(written.started_controllers_file));
   EXPECT_EQ(written.launch_arguments,
             (std::vector<std::string>{
                 "robot_description_file:=" + written.robot_description_file.string(),
-                "controllers_file:=" + written.controllers_file.string(),
+                "controllers_file:=" + written.started_controllers_file.string(),
                 "runtime_namespace:=/manyforge/lite6_robot",
-                "controller_manager_name:=controller_manager",
                 "hardware_plugin:=mock_components/GenericSystem",
             }));
+}
+
+// Each start names its controller manager `controller_manager_g<N>`; its
+// controllers file has the manager block under that name and nothing else
+// changed. The configured file (the launch identity's bytes) stays as written.
+TEST(LaunchArtifacts, AStartedOccurrenceNamesItsManagerBlockAfterItsGeneration) {
+  EXPECT_EQ(controller_manager_occurrence_name(1U), "controller_manager_g1");
+  EXPECT_EQ(controller_manager_occurrence_name(12U), "controller_manager_g12");
+  EXPECT_THROW(static_cast<void>(controller_manager_occurrence_name(0U)), core::ProblemError);
+  TemporaryRoot root;
+  const std::string configured =
+      "/manyforge/arm/controller_manager:\n"
+      "  ros__parameters:\n"
+      "    update_rate: 100\n"
+      "\n"
+      "/**/arm_controller:\n"
+      "  ros__parameters:\n"
+      "    joints: [joint1]\n";
+  const auto path = root.path() / "started_controllers.yaml";
+  write_started_controllers(path, configured, "/manyforge/arm", "controller_manager_g3");
+  EXPECT_EQ(read_file(path),
+            "/manyforge/arm/controller_manager_g3:\n"
+            "  ros__parameters:\n"
+            "    update_rate: 100\n"
+            "\n"
+            "/**/arm_controller:\n"
+            "  ros__parameters:\n"
+            "    joints: [joint1]\n");
+  // Another component's block, or none, is refused.
+  EXPECT_THROW(write_started_controllers(path, configured, "/manyforge/tool", "controller_manager_g3"),
+               core::ProblemError);
+  EXPECT_THROW(write_started_controllers(path, configured, "/manyforge/arm", "bad name"),
+               core::ProblemError);
 }
 
 TEST(LaunchArtifacts, MockToolRowWritesItsGripperController) {

@@ -30,10 +30,10 @@ describe('OD-455 History rows', () => {
     expect(event.eventType).toBe('program_node_counts');
     const counts = parseProgramNodeCounts(event.payload, 'event.payload');
     expect(counts.nodes.map((node) => [node.nodeInstanceId, node.nodeId, node.succeeded, node.failed])).toEqual([
-      ['check_ready', 'logic.check_condition', 3, 1],
-      ['count_up', 'logic.set_value', 3, 0],
+      ['check_ready', 'logic.check_condition', 2, 1],
+      ['count_up', 'logic.set_value', 2, 0],
     ]);
-    expect([counts.succeeded, counts.failed]).toEqual([6, 1]);
+    expect([counts.succeeded, counts.failed]).toEqual([4, 1]);
     expect(event.payload.code).toBe('program_run_node_counts');
     const message = 'program node counts';
     const markup = renderToStaticMarkup(createElement(ExecutionHistoryPanel, {
@@ -53,8 +53,8 @@ describe('OD-455 History rows', () => {
     expect(markup).toContain(`<strong>${message}</strong>`);
     expect(markup).toContain('<strong>Program node counts</strong>');
     expect(markup).toContain('aria-label="Instant node counts"');
-    expect(markup).toContain('<td>count_up</td><td>logic.set_value</td><td>3</td><td>0</td>');
-    expect(markup).toContain('<td>check_ready</td><td>logic.check_condition</td><td>3</td><td>1</td>');
+    expect(markup).toContain('<td>count_up</td><td>logic.set_value</td><td>2</td><td>0</td>');
+    expect(markup).toContain('<td>check_ready</td><td>logic.check_condition</td><td>2</td><td>1</td>');
   });
 
   it('shows a flight recorder\'s trigger, its attempts oldest first and its counts', () => {
@@ -68,6 +68,7 @@ describe('OD-455 History rows', () => {
         ['count_up', 'succeeded', null], ['check_ready', 'succeeded', null],
         ['count_up', 'succeeded', null], ['check_ready', 'succeeded', null],
         ['check_ready', 'failed', 'program_node_failed'],
+        ['check_ready', 'failed', 'program_node_failed'],
         ['count_up', 'succeeded', null],
         ['move_pick', 'interrupted', 'program_node_interrupted'],
       ]);
@@ -77,7 +78,7 @@ describe('OD-455 History rows', () => {
     expect(markup).toContain('<strong>Flight recorder at Stop</strong>');
     expect(markup).toContain('Stop 12');
     expect(markup).toContain('aria-label="Flight recorder attempts"');
-    expect(markup).toContain('<td>move_pick</td><td>motion.move_to_pose</td><td>9</td><td>interrupted</td>');
+    expect(markup).toContain('<td>move_pick</td><td>motion.move_to_pose</td><td>10</td><td>interrupted</td>');
     expect(markup).toContain('<td>program_node_interrupted</td>');
     expect(markup).toContain('1 succeeded; each node is in the count row saved with this flight recorder.');
     expect(markup).not.toContain('(cut)');
@@ -91,7 +92,7 @@ describe('OD-455 History rows', () => {
       ? attempt : { ...attempt, error: { ...attempt.error, truncated: true } }));
     const recorder = parseProgramFlightRecorder({ ...event.payload, attempts }, 'event.payload');
     expect(recorder.attempts.filter((attempt) => attempt.errorCut).map((attempt) => attempt.errorCode))
-      .toEqual(['program_node_failed', 'program_node_interrupted']);
+      .toEqual(['program_node_failed', 'program_node_failed', 'program_node_interrupted']);
     const markup = renderToStaticMarkup(createElement(FlightRecorderView, { recorder }));
     expect(markup).toContain('<td>program_node_interrupted <small class="muted" title="The recorded error text is cut at its byte limit.">(cut)</small></td>');
     const cut = { ...event, payload: { ...event.payload, error: { code: 'program_node_failed', message: 'x', truncated: true } } };

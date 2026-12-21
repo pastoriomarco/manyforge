@@ -735,11 +735,21 @@ def switch_unanswered_capture(out: Path, attempt: str, container: str, component
     retried Enable succeeds without a new Load."""
     d = out / f"{attempt}-switch-unanswered-{component_id}"
     d.mkdir(parents=True, exist_ok=True)
-    service = f"/manyforge/{component_id}/controller_manager/switch_controller"
-    r = subprocess.run(["docker", "exec", container, "bash", "-lc",
-                        f"source /opt/ros/lyrical/setup.bash; timeout 30 ros2 service info --verbose {service} --no-daemon"],
-                       capture_output=True, text=True, timeout=60)
-    (d / "service-info-verbose.txt").write_text(r.stdout + r.stderr)
+    # Each start of the component's launch names its manager
+    # `controller_manager_g<N>`: every listed one (a stopped one can linger).
+    prefix = f"/manyforge/{component_id}/controller_manager_g"
+    listed = subprocess.run(["docker", "exec", container, "bash", "-lc",
+                             "source /opt/ros/lyrical/setup.bash; timeout 30 ros2 service list --no-daemon"],
+                            capture_output=True, text=True, timeout=60)
+    services = [name for name in listed.stdout.split()
+                if name.startswith(prefix) and name.endswith("/switch_controller")]
+    info = []
+    for service in services:
+        r = subprocess.run(["docker", "exec", container, "bash", "-lc",
+                            f"source /opt/ros/lyrical/setup.bash; timeout 30 ros2 service info --verbose {service} --no-daemon"],
+                           capture_output=True, text=True, timeout=60)
+        info.append(f"## {service}\n{r.stdout}{r.stderr}")
+    (d / "service-info-verbose.txt").write_text("\n".join(info) or f"no {prefix}<N>/switch_controller listed\n")
     stamp = datetime.fromtimestamp(since - 30, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     logs = subprocess.run(["docker", "logs", "--timestamps", "--since", stamp, container],
                           capture_output=True, timeout=60)

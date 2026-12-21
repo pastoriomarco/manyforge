@@ -697,7 +697,7 @@ def gen_rest_api() -> str:
     )
     body.append(
         "**Real robot.** A real robot's address is a site fact "
-        "(`device_addresses` in the `manyforge.site.v2` site settings file); "
+        "(`device_addresses` in the `manyforge.site.v4` site settings file); "
         "a Scenario names only its key (`lanes.real.device_address_ref` of "
         "the robot controller owner). Component states, faults, the cell latch and "
         "readiness are readable here; the site file, robot power, network and "

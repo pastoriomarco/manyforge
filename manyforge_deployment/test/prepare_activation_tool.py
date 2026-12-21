@@ -8,6 +8,7 @@ import base64
 import copy
 import hashlib
 import json
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -2308,9 +2309,9 @@ def _observe_manager_ros() -> int:
     parser.add_argument("--label", required=True)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args(sys.argv[2:])
-    records = [json.loads(p.read_bytes()) for p in
-               (args.execution_root / "controller-launch-artifacts").rglob("controller_launch_artifacts.json")]
-    records = [row for row in records if row["controllable_component_id"] == args.component]
+    all_records = [json.loads(p.read_bytes()) for p in
+                   (args.execution_root / "controller-launch-artifacts").rglob("controller_launch_artifacts.json")]
+    records = [row for row in all_records if row["controllable_component_id"] == args.component]
     if len(records) != 1:
         raise AssertionError("Expected exactly one actual arm launch artifact")
     artifact = records[0]
@@ -2323,7 +2324,6 @@ def _observe_manager_ros() -> int:
     if raw_sha256_digest(Path(artifact["controllers_file"]).read_bytes()) != artifact["controllers_sha256"]:
         raise AssertionError("Actual controllers YAML does not match its writing receipt")
     gripper_namespace = "/manyforge/" + args.gripper_component
-    controller_manager = launch["controller_manager_name"]
 
     import manyforge_headless_py as core  # type: ignore[import-not-found]
 
@@ -2376,6 +2376,38 @@ def _observe_manager_ros() -> int:
             return None
         return {row.name: {"state": row.state, "type": row.type} for row in future.result().controller}
 
+    def started_manager(component_id: str) -> str | None:
+        """The component's running controller manager as its last start named
+        it (`controller_manager_g<N>`): the manager block of the started
+        controllers file its launch artifact records (written before the
+        start); None only without a launch artifact."""
+        for row in all_records:
+            if row["controllable_component_id"] != component_id:
+                continue
+            blocks = re.findall(r"^(/\S*/controller_manager_g\d+):\s*$",
+                                Path(row["started_controllers_file"]).read_text(encoding="utf-8"),
+                                re.MULTILINE)
+            if len(blocks) != 1:
+                raise AssertionError({"started_controller_managers": blocks, "component": component_id})
+            return blocks[0]
+        return None
+
+    def running_manager(namespace: str, started: str | None) -> str | None:
+        """The namespace's running controller manager once listed: the started
+        one when recorded; only without a launch artifact, the highest
+        generation listed (a stopped one may linger on the graph until its
+        lease expires)."""
+        generations = {}
+        for name, types in node.get_service_names_and_types():
+            if "controller_manager_msgs/srv/ListControllers" not in types:
+                continue
+            match = re.fullmatch(re.escape(namespace) + r"/controller_manager_g(\d+)/list_controllers", name)
+            if match:
+                generations[int(match.group(1))] = name.removesuffix("/list_controllers")
+        if started:
+            return started if started in generations.values() else None
+        return generations[max(generations)] if generations else None
+
     def broadcasters(rows) -> list[str]:
         return [name for name, row in (rows or {}).items()
                 if row["type"] == "joint_state_broadcaster/JointStateBroadcaster" and row["state"] == "active"]
@@ -2394,9 +2426,17 @@ def _observe_manager_ros() -> int:
                 and len(broadcasters(arm_rows)) == 1 and len(broadcasters(gripper_rows)) == 1)
 
     try:
-        arm_client = node.create_client(ListControllers, arm_namespace + "/" + controller_manager + "/list_controllers")
-        gripper_client = node.create_client(ListControllers, gripper_namespace + "/" + controller_manager + "/list_controllers")
+        arm_manager = gripper_manager = arm_client = gripper_client = None
         while time.monotonic() < deadline:
+            if arm_client is None or gripper_client is None:
+                arm_manager = running_manager(arm_namespace, started_manager(args.component))
+                gripper_manager = running_manager(gripper_namespace,
+                                                  started_manager(args.gripper_component))
+                if arm_manager is None or gripper_manager is None:
+                    pause()
+                    continue
+                arm_client = node.create_client(ListControllers, arm_manager + "/list_controllers")
+                gripper_client = node.create_client(ListControllers, gripper_manager + "/list_controllers")
             arm_rows = list_controllers(arm_client)
             arm = arm_controller(arm_rows)
             gripper_rows = list_controllers(gripper_client)
@@ -2435,8 +2475,8 @@ def _observe_manager_ros() -> int:
             raise AssertionError({"expected_state": args.state, "arm_controllers": arm_rows,
                                   "gripper_controllers": gripper_rows, "topic": topic, "fresh_gripper_sample": sample})
         evidence = {"label": args.label,
-                    "controller_manager": arm_namespace + "/" + controller_manager,
-                    "gripper_controller_manager": gripper_namespace + "/" + controller_manager,
+                    "controller_manager": arm_manager,
+                    "gripper_controller_manager": gripper_manager,
                     "arm_controller": arm, "gripper_controller": gripper,
                     # Arm and gripper controller names are distinct; both sets
                     # are kept whole beside the merged lookup.

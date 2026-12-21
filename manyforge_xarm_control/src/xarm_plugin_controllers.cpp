@@ -32,29 +32,22 @@ std::string xarm_plugin_controllers_namespace(const std::string_view driver_name
 
 XArmPluginControllers::XArmPluginControllers(rclcpp::Node &node,
                                              const std::string_view driver_namespace,
-                                             const std::string &controller_manager,
+                                             ControllerSwitchClient controller_switch,
                                              const XArmRosOwner *ros_owner)
-    : logger_(node.get_logger()) {
+    : logger_(node.get_logger()), controller_switch_(std::move(controller_switch)) {
   const auto ns = xarm_plugin_controllers_namespace(driver_namespace);
   const auto create = [&] {
-    // Two bundles: the stand-in servers run in their own time-critical group
-    // (OD-66; the plugin's control loop waits on them) and retire with it;
-    // the deactivation client stays on the owner's default group, with the
-    // report callback that sends on it.
+    // The stand-in servers run in their own time-critical group (OD-66; the
+    // plugin's control loop waits on them) and retire with it.
     struct StandIn final {
       rclcpp::Node::SharedPtr node;
       rclcpp::CallbackGroup::SharedPtr group;
       rclcpp::Service<ListControllers>::SharedPtr list_controllers;
       rclcpp::Service<SwitchController>::SharedPtr switch_controller;
     };
-    struct Client final {
-      rclcpp::Node::SharedPtr node;
-      rclcpp::Client<SwitchController>::SharedPtr deactivate;
-    };
     auto stand_in = std::make_shared<StandIn>();
-    auto client = std::make_shared<Client>();
     if (ros_owner) {
-      stand_in->node = client->node = ros_owner->node;
+      stand_in->node = ros_owner->node;
       if (ros_owner->time_critical_group) stand_in->group = ros_owner->time_critical_group();
     }
     const auto active = ros_owner ? ros_owner->active : nullptr;
@@ -85,8 +78,6 @@ XArmPluginControllers::XArmPluginControllers(rclcpp::Node &node,
           service->send_response(*header, response);
         },
         rclcpp::ServicesQoS(), stand_in->group);
-    client->deactivate =
-        node.create_client<SwitchController>(controller_manager + "/switch_controller");
     std::shared_ptr<void> stand_in_held = stand_in;
     if (ros_owner)
       stand_in_held = stand_in->group && ros_owner->retain_time_critical
@@ -97,9 +88,6 @@ XArmPluginControllers::XArmPluginControllers(rclcpp::Node &node,
     list_controllers_ = decltype(list_controllers_)(stand_in_held, servers->list_controllers.get());
     switch_controller_ =
         decltype(switch_controller_)(stand_in_held, servers->switch_controller.get());
-    std::shared_ptr<void> client_held = ros_owner ? ros_owner->retain(std::move(client)) : client;
-    deactivate_ = decltype(deactivate_)(client_held,
-                                        static_cast<Client *>(client_held.get())->deactivate.get());
   };
   if (ros_owner) ros_owner->invoke(create);
   else create();
@@ -107,13 +95,9 @@ XArmPluginControllers::XArmPluginControllers(rclcpp::Node &node,
 
 bool XArmPluginControllers::Deactivate(std::vector<std::string> controllers,
                                        std::function<void()> answered) const {
-  rclcpp::Client<SwitchController>::SharedPtr client;
-  {
-    std::lock_guard lock(mutex_);
-    client = deactivate_;
-  }
+  const auto client = controller_switch_ ? controller_switch_() : nullptr;
   // No discovery wait: an undiscovered service is not sent.
-  if (!client->service_is_ready()) return false;
+  if (!client || !client->service_is_ready()) return false;
   auto request = std::make_shared<SwitchController::Request>();
   request->deactivate_controllers = std::move(controllers);
   request->strictness = SwitchController::Request::BEST_EFFORT;
@@ -140,7 +124,6 @@ void XArmPluginControllers::SwapRosState(XArmPluginControllers &replacement) noe
   std::scoped_lock lock(mutex_, replacement.mutex_);
   list_controllers_.swap(replacement.list_controllers_);
   switch_controller_.swap(replacement.switch_controller_);
-  deactivate_.swap(replacement.deactivate_);
 }
 
 } // namespace manyforge::xarm_control

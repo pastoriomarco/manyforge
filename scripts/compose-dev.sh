@@ -167,15 +167,17 @@ frontend_ready() {
 # or rmw_zenoh's default configuration). Join only that container's PID
 # namespace: its init owns the lifetime even on abrupt shutdown. The daemon
 # keeps the exec'ing shell's PID.
+# The router needs only ROS, not the image's build-tree entrypoint, which
+# refuses a build root this user cannot write.
 start_zenoh_router() {
   local discovery="$runtime_root/current/ros-discovery"
   docker run -d --rm --name "$container_name-zenoh-$session_id" \
     --network host --pid=container:"$container_ref" --user "$(id -u):$(id -g)" \
     --log-opt max-size=50m --log-opt max-file=3 \
     --env HOME=/tmp --env-file "$discovery/router.env" \
-    -v "$discovery:/tmp/manyforge-discovery:ro" \
     -v "$discovery/router.pid:/tmp/router.pid" \
-    "$image_id" bash -ec 'echo "$$" > /tmp/router.pid; exec /opt/ros/lyrical/lib/rmw_zenoh_cpp/rmw_zenohd' >/dev/null
+    --entrypoint /bin/bash "$image_id" \
+    -ec 'source /opt/ros/lyrical/setup.bash; echo "$$" > /tmp/router.pid; exec /opt/ros/lyrical/lib/rmw_zenoh_cpp/rmw_zenohd' >/dev/null
 }
 
 # With discovery listed_hosts, one ready-to-use folder per listed host.

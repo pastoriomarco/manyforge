@@ -158,6 +158,14 @@ core::ExecutionReplacementExperimentFlagsDTO experimental_replacement_flags() {
 
 } // namespace
 
+void bind_started_controller_manager(RetainedRos2ControlBackendConfig &config,
+                                     const std::string &controller_manager) {
+  if (!config.arm.controller.controller_name.empty())
+    config.arm.controller.controller_manager = controller_manager;
+  if (config.arm.gripper_controller)
+    config.arm.gripper_controller->controller_manager = controller_manager;
+}
+
 RetainedRos2ControlBackendConfig
 make_ros2_control_jtc_config(const std::string &runtime_namespace,
                            const std::string_view arm_controller_name,
@@ -196,8 +204,7 @@ make_ros2_control_jtc_config(const std::string &runtime_namespace,
   // within it, and otherwise aborts with a goal-tolerance result.
   lane.goal_tolerance_policy = core::ExecutionGoalTolerancePolicy::kKept;
   config.arm.controller = RetainedRos2ControlArmController{
-      retained_ros2_control_scoped_name(runtime_namespace, kControllerManagerNodeName),
-      std::string(arm_controller_name), std::string(hardware_component_name)};
+      {}, std::string(arm_controller_name), std::string(hardware_component_name)};
 
   auto &participant = config.participant;
   participant.stop.trip_authority = core::StateAuthorityClass::kCommanded;
@@ -538,7 +545,6 @@ void configure_retained_mock_gripper_action(
     const ModelLaneRow& row,
     const ControllerLaunchArtifacts& artifacts,
     const std::string_view runtime_namespace,
-    const std::string& controller_manager,
     const std::size_t controller_index) {
   if (gripper.value().resources.size() != 1U ||
       gripper.value().resources.front().compiled_resource_name.empty() ||
@@ -559,9 +565,7 @@ void configure_retained_mock_gripper_action(
   gripper_config.action_name = retained_ros2_control_scoped_name(
       runtime_namespace, controller + "/gripper_cmd");
   config.arm.gripper_controller = RetainedRos2ControlArmController{
-      controller_manager,
-      controller,
-      artifacts.hardware_component_name};
+      {}, controller, artifacts.hardware_component_name};
   gripper_config.command_joint_names = {
       *gripper.value().resources.front().source_joint_name};
   gripper_config.state_joint_name =

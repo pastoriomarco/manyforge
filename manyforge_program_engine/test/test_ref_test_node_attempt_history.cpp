@@ -8,9 +8,11 @@
 
 #include <manyforge_deployment/program_value_path.hpp>
 
+#include <algorithm>
 #include <functional>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace manyforge::program_engine::test {
@@ -420,7 +422,7 @@ TEST(NodeAttemptHistoryReference, AStartAHaltHeldIsNotStartedWhenExecuteEntersIt
 // parameters' value sources.
 struct KindRig {
   KindRig(const std::string &kind, CanonicalValue::Object parameters, std::vector<KeyDeclaration> keys,
-          const std::int64_t loop = 0, std::vector<SourcedParameter> sources = {})
+          const std::int64_t loop = 0, std::vector<SourcedParameter> sources = {}, const bool twin = false)
       : rig(std::move(keys)), requests(engine.loop) {
     RunOwnerSetup setup;
     setup.program_run_id = 7U;
@@ -431,6 +433,12 @@ struct KindRig {
     leaf.hold_scope = "n";
     setup.leaves = {{"n", leaf}};
     setup.groups = {{"g", {"n"}}};
+    if (twin) {  // `twin`: a second leaf `m` of its own hold scope, run beside `n`
+      leaf.hold_scope = "m";
+      setup.node_ids = {"n", "m"};
+      setup.leaves.emplace("m", leaf);
+      setup.groups = {{"g", {"n", "m"}}};
+    }
     setup.store = rig.store.get();
     setup.clock = &engine.clock;
     history = std::make_unique<HistoryRecorder>(
@@ -444,6 +452,8 @@ struct KindRig {
     rig.services.questions = owner.get();
     rig.services.waits = owner.get();
     rig.services.evidence = owner.get();
+    if (twin)
+      rig.Register(kind, parameters, "m", sources);
     rig.Register(kind, std::move(parameters), "n", std::move(sources));
     NodeSpec root;
     root.node_instance_id = "n";
@@ -452,6 +462,16 @@ struct KindRig {
     RunSetup run_setup;
     run_setup.program_run_id = 7U;
     run_setup.root = loop > 0 ? Repeat("r", loop, std::move(root)) : std::move(root);
+    if (twin) {
+      NodeSpec other;
+      other.node_instance_id = "m";
+      other.node_id = kind;
+      other.kind = NodeKind::kLeaf;
+      std::vector<NodeSpec> both;
+      both.push_back(std::move(run_setup.root));
+      both.push_back(loop > 0 ? Repeat("rm", loop, std::move(other)) : std::move(other));
+      run_setup.root = Parallel("p", "all", std::move(both));
+    }
     run_setup.leaves = rig.factory.get();
     run_setup.observer = owner.get();
     run_setup.holds = owner.get();
@@ -649,14 +669,28 @@ TEST(NodeAttemptHistory, AWaitLoopOnAHeldInputIsCountedAfterItsFirstRecordAndAWa
   return source;
 }
 
-/// The run's counted successes of its node counts records.
-[[nodiscard]] double CountedSucceeded(const HistorySink &records) {
+/// The run's counted successes of its node counts records (of node `only`,
+/// when named).
+[[nodiscard]] double CountedSucceeded(const HistorySink &records, const std::string &only = {}) {
   double counted = 0.0;
   for (const auto &record : records.records)
     if (Field(record, "schema_version") == Text("manyforge.program_node_counts.v1"))
       for (const auto &node : Field(record, "nodes").as_array())
-        counted += Field(node, "succeeded").as_number();
+        if (only.empty() || Field(node, "node_instance_id") == Text(only))
+          counted += Field(node, "succeeded").as_number();
   return counted;
+}
+
+/// The recorded attempts as (node_instance_id, node_attempt_id), in order;
+/// of node `only`, when named.
+[[nodiscard]] std::vector<std::pair<std::string, double>> RecordedPairs(const HistorySink &records,
+                                                                        const std::string &only = {}) {
+  std::vector<std::pair<std::string, double>> recorded;
+  for (const auto &attempt : records.attempts)
+    if (only.empty() || Field(attempt, "node_instance_id") == Text(only))
+      recorded.emplace_back(Field(attempt, "node_instance_id").as_string(),
+                            Field(attempt, "node_attempt_id").as_number());
+  return recorded;
 }
 
 [[nodiscard]] std::vector<CanonicalValue> RecordedAttempts(const HistorySink &records) {
@@ -749,6 +783,187 @@ TEST(NodeAttemptHistory, ATimerAStopHeldAndReleasedIsRecordedInFullForPauseAndCo
     EXPECT_EQ(RecordedAttempts(rig.records), (std::vector<CanonicalValue>{CanonicalValue(1.0), CanonicalValue(2.0)}));
     EXPECT_EQ(CountedSucceeded(rig.records), 0.0);
   }
+}
+
+/// A Stop's hold of the node scopes `held` (indices of the run owner's node
+/// ids), at revision `revision`; none releases it.
+void PostStopHold(Engine &engine, const std::vector<std::int64_t> &held, const std::int64_t revision) {
+  CanonicalValue::Array indices;
+  for (const std::int64_t index : held)
+    indices.push_back(IntegerValue(index));
+  PostFact(engine, "run_scope", {{"program_run_id", IntegerValue(7)}},
+           {{"scope", Obj({{"hold_revision", IntegerValue(revision)},
+                           {"held_node_indices", Arr(std::move(indices))},
+                           {"stopping_node_indices", Arr({})},
+                           {"faulted_node_indices", Arr({})},
+                           {"ready_node_indices", Arr({})},
+                           {"program_held_nodes", Arr({})}})},
+            {"program_run_hold", Obj({{"frozen", Text("none")}})}});
+  engine.Settle();
+}
+
+/// The store's met watches go to the run at once, as in production
+/// (run_starter.cpp RunEvents: Run::DeliverLocal): a value wait met when it
+/// is armed is judged within its own step and never reported waiting.
+class RunLocalEvents final : public RunEventSink {
+ public:
+  void Post(RunEvent event) override {
+    if (run != nullptr)
+      run->DeliverLocal(std::move(event));
+  }
+  EngineRun *run{nullptr};
+};
+
+/// OD-673: a value wait `w` (key `ready`, met when armed) repeated in
+/// Parallel with a branch that runs in step with it and fails at its third
+/// iteration, `pause_for_operator`:
+///   p: Parallel(all)
+///     r: Repeat(4) of s: Sequence(t: timer 0.5 s, w)
+///     s2: Sequence(t2a: timer 0.5 s, w2a, t2b: timer 0.5 s, w2b, t2c: timer 0.5 s, c)
+/// `c` checks `ok == 1` (`ok` is 0). Each timer ends in its own round, each
+/// next node is entered in the round after and `w` acts in the round after
+/// its entry, `r`'s branch ahead of `s2`'s in every round: `c` is entered,
+/// and fails, in the round that enters `w`'s third attempt, after it.
+/// Attempt ids (one counter for the tree, entries in that order): t 1, t2a 2,
+/// w 3, w2a 4, t 5, t2b 6, w 7, w2b 8, t 9, t2c 10, w 11, c 12.
+struct DormantRig {
+  DormantRig() : requests(engine.loop) {
+    auto opened = ValueStore::Open(Program({Key("ready", "int64", KeyAccess::kReadWrite, IntegerValue(1)),
+                                            Key("ok", "int64", KeyAccess::kReadWrite, IntegerValue(0))}),
+                                   RunId{7}, nullptr, {}, &events, &rig.frames);
+    EXPECT_TRUE(std::holds_alternative<std::unique_ptr<ValueStore>>(opened));
+    rig.store = std::get<std::unique_ptr<ValueStore>>(std::move(opened));
+    rig.services.store = rig.store.get();
+    const CanonicalValue::Object timer{{"duration_s", Num(0.5)}};
+    const CanonicalValue::Object wait{{"key", Text("ready")}, {"operator", Text("==")}, {"value", IntegerValue(1)}};
+    const CanonicalValue::Object check{{"key", Text("ok")}, {"operator", Text("==")}, {"value", IntegerValue(1)}};
+    const std::vector<std::pair<std::string, std::string>> leaves{
+        {"w", "logic.wait_for_value"}, {"t", "timer"},   {"t2a", "timer"}, {"w2a", "logic.wait_for_value"},
+        {"t2b", "timer"},              {"w2b", "logic.wait_for_value"}, {"t2c", "timer"}, {"c", "logic.check_value"}};
+    RunOwnerSetup setup;
+    setup.program_run_id = 7U;
+    for (const auto &[id, kind] : leaves) {
+      setup.node_ids.push_back(id);  // `w` is index 0
+      OwnedLeaf leaf;
+      leaf.node_id = kind;
+      leaf.groups = {"g"};
+      leaf.hold_scope = id;
+      if (id == "c")
+        leaf.recovery_policy = RecoveryPolicy::kPauseForOperator;
+      setup.leaves.emplace(id, leaf);
+      rig.Register(kind, kind == "timer" ? timer : kind == "logic.check_value" ? check : wait, id);
+    }
+    setup.groups = {{"g", setup.node_ids}};
+    setup.store = rig.store.get();
+    setup.clock = &engine.clock;
+    history = std::make_unique<HistoryRecorder>(
+        records, engine.clock, [] { return std::int64_t{1'700'000'000'000'000'000}; }, engine.log, "0123456789abcdef");
+    setup.history = history.get();
+    owner = std::make_unique<RunOwner>(std::move(setup), requests, rig.keys, progress, sink);
+    owner->ReserveRows(rig.services.capacities);
+    rig.services.held = owner.get();
+    rig.services.rows = owner.get();
+    rig.services.after_result = owner.get();
+    rig.services.questions = owner.get();
+    rig.services.waits = owner.get();
+    rig.services.evidence = owner.get();
+    const auto leaf = [](const std::string &id, const std::string &kind) {
+      NodeSpec spec;
+      spec.node_instance_id = id;
+      spec.node_id = kind;
+      spec.kind = NodeKind::kLeaf;
+      return spec;
+    };
+    std::vector<NodeSpec> branches;
+    branches.push_back(Repeat("r", 4, Sequence("s", {leaf("t", "timer"), leaf("w", "logic.wait_for_value")})));
+    branches.push_back(Sequence("s2", {leaf("t2a", "timer"), leaf("w2a", "logic.wait_for_value"),
+                                       leaf("t2b", "timer"), leaf("w2b", "logic.wait_for_value"),
+                                       leaf("t2c", "timer"), leaf("c", "logic.check_value")}));
+    NodeSpec root = Parallel("p", "all", std::move(branches));
+    rig.Root(root);
+    RunSetup run_setup;
+    run_setup.program_run_id = 7U;
+    run_setup.root = std::move(root);
+    run_setup.leaves = rig.factory.get();
+    run_setup.observer = owner.get();
+    run_setup.holds = owner.get();
+    auto opened_run = engine.loop.OpenRun(std::move(run_setup));
+    EXPECT_TRUE(std::holds_alternative<EngineRun *>(opened_run));
+    events.run = std::get<EngineRun *>(opened_run);
+    owner->Attach(*events.run);
+    engine.Settle();
+  }
+  ~DormantRig() { engine.loop.CloseRun(owner->id()); }
+  DormantRig(const DormantRig &) = delete;
+  DormantRig &operator=(const DormantRig &) = delete;
+
+  RunLocalEvents events;  // declared before the store's rig: it outlives the store
+  Rig rig;
+  Engine engine;
+  LoopOwnerRequests requests;
+  Progress progress;
+  StateSink sink;
+  HistorySink records;
+  std::unique_ptr<HistoryRecorder> history;
+  std::unique_ptr<RunOwner> owner;
+};
+
+// OD-673: an attempt that neither waited nor sent a request, and that a Stop
+// held, is recorded in full, not counted as an identical repeat. Such an
+// attempt can be held in production: a value wait met when armed acts in the
+// round after its entry (Run::Waiting, no OnLeafWaiting); when a failure
+// pause of another branch, in the round of its entry, makes the tree dormant,
+// it acts only in the tree's next step (StepQueued), after the facts the
+// owner takes meanwhile: here a Stop's hold of its scope (UpdateHeldClock).
+TEST(NodeAttemptHistory, AnAttemptThatNeverWaitedButAStopHeldIsRecordedInFullAndTheNextRepeatIsCounted) {
+  DormantRig rig;
+  rig.engine.AdvanceAndSettle(kSecond / 10, 15);  // the timers end at 0.5, 1.0 and 1.5 s
+  // `c` failed and holds the tree dormant; `w`'s third attempt was entered
+  // in that round and has not acted yet.
+  ASSERT_EQ(rig.owner->state(), RunState::kInterventionRequired);
+  ASSERT_EQ(rig.owner->NodeStatuses().at("w"), "running");
+  // 3 recorded (the first); 7, identical, not: `w`'s attempts are instant
+  // (no wait, no request of their own).
+  ASSERT_EQ(RecordedPairs(rig.records, "w"), (std::vector<std::pair<std::string, double>>{{"w", 3.0}}));
+  // A Stop holds `w`'s scope: the dormant tree steps `w` once the owner took
+  // the hold; it succeeds, identical to attempt 3, and is recorded in full.
+  PostStopHold(rig.engine, {0}, 2);
+  EXPECT_EQ(RecordedPairs(rig.records, "w"),
+            (std::vector<std::pair<std::string, double>>{{"w", 3.0}, {"w", 11.0}}));
+  // The hold released, `ok` set and `c` retried: the tree runs again; `w`'s
+  // fourth attempt, unheld and identical to 11, is counted.
+  PostStopHold(rig.engine, {}, 3);
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(rig.rig.store->WriteInput("ok", IntegerValue(1), OperatorOrigin())));
+  const auto offers = rig.owner->Offers();
+  ASSERT_EQ(offers.size(), 1U);
+  rig.owner->Post(RunCommand{1U, RunCommandKind::kApplyRecoveryAction,
+                             RecoveryActionRequest{"0123456789abcdef0123456789abcdef", "", offers[0].offer_id,
+                                                   offers[0].offer_revision, "retry_runtime_step", std::nullopt}});
+  rig.engine.Settle();
+  rig.engine.AdvanceAndSettle(kSecond / 10, 6);  // `t`, entered at the retry, then `w`'s fourth attempt
+  ASSERT_EQ(rig.owner->state(), RunState::kSucceeded);
+  // 7 counted, and the fourth attempt (against 11).
+  EXPECT_EQ(RecordedPairs(rig.records, "w"),
+            (std::vector<std::pair<std::string, double>>{{"w", 3.0}, {"w", 11.0}}));
+  EXPECT_EQ(CountedSucceeded(rig.records, "w"), 2.0);
+}
+
+// Two nodes of their own hold scopes run side by side; a Stop holds only
+// `n`'s scope: its attempt is recorded in full, `m`'s identical repeats are
+// still counted. Attempt ids: n 1, m 2, n 3, m 4, n 5, m 6 (entered in
+// child order).
+TEST(NodeAttemptHistory, AStopHoldOfOneScopeDoesNotHoldTheOtherScopesAttempt) {
+  KindRig rig("timer", {{"duration_s", Num(0.5)}}, {}, 3, {}, true);
+  rig.engine.AdvanceAndSettle(kSecond / 10, 6);  // n 1 and m 2 recorded; n 3 and m 4 running
+  PostStopHold(rig.engine, {0}, 2);  // n's scope only (node id index 0) ...
+  PostStopHold(rig.engine, {}, 3);   // ... released at the same Program time
+  rig.engine.AdvanceAndSettle(kSecond / 10, 30);
+  ASSERT_EQ(rig.owner->state(), RunState::kSucceeded);
+  // n: 1 (the first), 3 (held), 5 counted; m: 2 (the first), 4 and 6 counted.
+  EXPECT_EQ(RecordedPairs(rig.records),
+            (std::vector<std::pair<std::string, double>>{{"n", 1.0}, {"m", 2.0}, {"n", 3.0}}));
+  EXPECT_EQ(CountedSucceeded(rig.records, "n"), 1.0);
+  EXPECT_EQ(CountedSucceeded(rig.records, "m"), 2.0);
 }
 
 }  // namespace

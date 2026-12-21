@@ -64,7 +64,14 @@ struct ControllerLaunchCommand final {
   std::string arm_controller_name;
   std::vector<std::string> gripper_controller_names;
   std::string frame_prefix;
+  /// The generated controllers, the manager under its configured name.
   std::string controllers_yaml;
+  /// A launch with a controller manager (every ros2_control launch): each
+  /// start names it `controller_manager_occurrence_name` of the component's
+  /// next generation, writes `controllers_yaml` here with that name
+  /// (`write_started_controllers`) and passes it as `controller_manager_name`.
+  /// Not part of `identity`. Empty for a launch without a controller manager.
+  std::filesystem::path started_controllers_file;
   /// The controllers the execution host loads into this launch's controller
   /// manager at its first Prepare (OD-488; no spawner processes), in load
   /// order: the joint state broadcaster (activated), then the arm and
@@ -241,8 +248,15 @@ public:
   [[nodiscard]] const std::shared_ptr<ControllerLoadState> &controller_load() const noexcept {
     return controller_load_;
   }
+  /// The configured command (its `identity`, its restart's command).
   [[nodiscard]] const ControllerLaunchCommand &command() const noexcept {
     return command_;
+  }
+  /// This occurrence's controller manager, `<namespace>/controller_manager_g<N>`:
+  /// its own name, never a predecessor's. Every client of the manager binds
+  /// to it. Empty for a launch without a controller manager.
+  [[nodiscard]] const std::string &controller_manager() const noexcept {
+    return controller_manager_;
   }
   /// Non-blocking: the exit description once the child has exited. The
   /// leader stays unreaped to pin its process-group identity until stop().
@@ -277,8 +291,8 @@ public:
 private:
   friend class ControllerLaunchSupervisor;
   struct ForwardingCounters;
-  ControllerLaunchProcess(ControllerLaunchCommand command, int pid,
-                          std::filesystem::path upstream_log_directory,
+  ControllerLaunchProcess(ControllerLaunchCommand command, std::string controller_manager,
+                          int pid, std::filesystem::path upstream_log_directory,
                           std::string context,
                           std::shared_ptr<ForwardingCounters> counters);
   void begin_stop(std::chrono::milliseconds grace) noexcept;
@@ -296,6 +310,7 @@ private:
   std::shared_ptr<Output> output_;
 
   ControllerLaunchCommand command_;
+  std::string controller_manager_;
   std::shared_ptr<ControllerLoadState> controller_load_{std::make_shared<ControllerLoadState>()};
   int pid_{-1};
   std::chrono::steady_clock::time_point started_at_{std::chrono::steady_clock::now()};
@@ -351,7 +366,11 @@ public:
   ControllerLaunchSupervisor &
   operator=(const ControllerLaunchSupervisor &) = delete;
 
-  /// Start, keep or restart the component's launch for `command`. The child's
+  /// Start, keep or restart the component's launch for `command`. Each start
+  /// of a launch with a controller manager takes the component's next
+  /// generation (from 1, never reused in this host), writes its started
+  /// controllers file and names the manager by it; a kept launch keeps its
+  /// name. The child's
   /// stdout/stderr enter bounded memory and best-effort tagged host output.
   /// Upstream ROS_LOG_DIR is `artifacts_root/ros`; no bulk file is written
   /// here; ROS_HOME is the host's own. The optional context names the existing Apply/request or honest
@@ -467,6 +486,9 @@ private:
   /// O(distinct actually launched IDs): vacant slots keep only two counters,
   /// never a process, generated artifacts or output tail. No silent eviction.
   std::map<std::string, Slot> processes_;
+  /// Per component: its controller-manager starts so far (the last `_g<N>`).
+  /// O(distinct components started with a manager); never reset.
+  std::map<std::string, std::uint64_t> controller_manager_generations_;
   /// Components whose launch is being spawned (outside `mutex_`) and not yet
   /// published. A same-component ensure, observe and counters read, and
   /// host-shutdown/stop_all snapshots wait on `start_done_` until it is

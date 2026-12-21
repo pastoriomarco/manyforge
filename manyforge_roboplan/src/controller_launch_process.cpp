@@ -491,6 +491,7 @@ ros2_control_launch_command(const ControllerLaunchArtifacts &artifacts) {
   command.gripper_controller_names = artifacts.gripper_controller_names;
   command.frame_prefix = artifacts.frame_prefix;
   command.controllers_yaml = artifacts.controllers_yaml;
+  command.started_controllers_file = artifacts.started_controllers_file;
   // What the launch's spawners loaded before OD-488, in the same roles: the
   // broadcaster active; the arm, else a tool's gripper, and the writer inactive.
   command.controllers.push_back({std::string(kJointStateBroadcasterControllerName), true});
@@ -827,10 +828,11 @@ struct ControllerLaunchProcess::Output final {
 };
 
 ControllerLaunchProcess::ControllerLaunchProcess(
-    ControllerLaunchCommand command, const int pid,
+    ControllerLaunchCommand command, std::string controller_manager, const int pid,
     std::filesystem::path upstream_log_directory, std::string context,
     std::shared_ptr<ForwardingCounters> counters)
-    : command_(std::move(command)), pid_(pid),
+    : command_(std::move(command)), controller_manager_(std::move(controller_manager)),
+      pid_(pid),
       upstream_log_directory_(std::move(upstream_log_directory)),
       start_context_(std::move(context)),
       current_request_context_(start_context_) {
@@ -844,6 +846,8 @@ void ControllerLaunchProcess::append_start_header() {
       utc_text(observed_utc_now()) +
       " component=" + log_field(command().controllable_component_id) +
       " pid=" + std::to_string(pid_) +
+      (controller_manager_.empty() ? std::string()
+                                   : " controller_manager=" + log_field(controller_manager_)) +
       " request_context=" + log_field(start_context_) +
       " launch_identity=" + bounded_log_field(command().identity, 4096U) + "\n";
   output_->append(line);
@@ -1659,6 +1663,14 @@ ControllerLaunchSupervisor::ensure(const ControllerLaunchCommand &command,
             : found->second.counters;
     if (found != processes_.end())
       found->second.current.reset();
+    // This start's controller manager: the component's next generation, so a
+    // predecessor that ended without a goodbye (still on the ROS graph until
+    // its lease expires) is never taken for it.
+    std::string manager_node;
+    if (!command.started_controllers_file.empty()) {
+      manager_node =
+          controller_manager_occurrence_name(++controller_manager_generations_[component]);
+    }
     // Mark the start, spawn without the map lock (the ChildSpawnThread forks
     // and execs), then publish and unmark under it. A failed start leaves the
     // slot as cleared above (or absent) and its error escapes as before.
@@ -1667,12 +1679,19 @@ ControllerLaunchSupervisor::ensure(const ControllerLaunchCommand &command,
     std::shared_ptr<ControllerLaunchProcess> process;
     SpawnResult spawned;
     try {
-      spawned = spawner_->spawn(command.argv, artifacts_root,
-                                parent_death_signal(command));
+      auto argv = command.argv;
+      if (!manager_node.empty()) {
+        write_started_controllers(command.started_controllers_file, command.controllers_yaml,
+                                  command.runtime_namespace, manager_node);
+        argv.push_back("controller_manager_name:=" + manager_node);
+      }
+      spawned = spawner_->spawn(argv, artifacts_root, parent_death_signal(command));
       process =
           std::shared_ptr<ControllerLaunchProcess>(new ControllerLaunchProcess(
-              command, spawned.pid, artifacts_root / "ros", std::move(context),
-              counters));
+              command,
+              manager_node.empty() ? std::string()
+                                   : command.runtime_namespace + "/" + manager_node,
+              spawned.pid, artifacts_root / "ros", std::move(context), counters));
     } catch (...) {
       if (spawned.exit_fd >= 0) ::close(spawned.exit_fd);
       lock.lock();

@@ -27,7 +27,7 @@ def _module():
     return module
 
 
-CONTROLLERS = """/**/controller_manager:
+CONTROLLERS = """/fixture/arm/controller_manager_g3:
   ros__parameters:
     update_rate: 100
     joint_state_broadcaster:
@@ -62,7 +62,7 @@ def _context(
     context = LaunchContext()
     context.launch_configurations.update(
         robot_description_file=str(description), controllers_file=str(controllers),
-        runtime_namespace="/fixture/arm", controller_manager_name="control",
+        runtime_namespace="/fixture/arm", controller_manager_name="controller_manager_g3",
         frame_prefix=frame_prefix,
         hardware_plugin=plugin,
     )
@@ -125,7 +125,7 @@ def test_the_manager_and_observation_run_and_no_spawner(tmp_path):
     # the hardware plugin's own in-process nodes.
     assert nodes[1]._Node__node_name is None
     assert nodes[1]._Node__ros_arguments == [
-        "--disable-external-lib-logs", "-r", "controller_manager:__node:=control",
+        "--disable-external-lib-logs", "-r", "controller_manager:__node:=controller_manager_g3",
     ]
 
 
@@ -149,10 +149,12 @@ def test_every_declared_controller_gets_its_params_file(tmp_path):
 
 
 @pytest.mark.parametrize("text", [
-    "{}\n", CONTROLLERS + "\n/other/controller_manager:\n  ros__parameters: {}\n",
+    "{}\n", CONTROLLERS + "\n/other/controller_manager_g3:\n  ros__parameters: {}\n",
+    # A block of the configured name, not the started one (each start has its own).
+    CONTROLLERS.replace("/fixture/arm/controller_manager_g3:", "/fixture/arm/controller_manager:"),
 ])
-def test_a_controllers_file_without_one_manager_block_is_refused(tmp_path, text):
-    with pytest.raises(ValueError, match="one controller_manager block"):
+def test_a_controllers_file_without_the_started_manager_block_is_refused(tmp_path, text):
+    with pytest.raises(ValueError, match="one controller_manager_g3 block"):
         _module().launch_setup(_context(tmp_path, controllers_text=text))
 
 

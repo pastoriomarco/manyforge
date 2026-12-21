@@ -36,12 +36,15 @@ What the API exposes and how each side is counted:
   ``disk_cannot_keep_records`` (disk_check.py HALT_SOURCE_LABEL), or the run
   seen ``halted``.
 
-Criteria (each PASS/FAIL per phase): run_kept_running, drained,
+Criteria per phase: run_kept_running, drained,
 no_queue_overflow (overflow_count delta 0, no ``historian_records_lost``
 record, no ``historian_queue_overflow`` error seen), no_delivery_failure,
 no_od215_halt, history_count_equals_produced (stored == produced and no
-duplicate), same_application_start, workload_progressed (produced > 0 and
-still increasing in the last quarter). A run under 30 minutes is labelled
+duplicate), same_application_start, and workload_progressed (run-specific
+History evidence sampled after drain). Missing progress evidence below one
+count window is UNJUDGED. For phases of at least 20 seconds the independent
+historian_arrivals_sustained check looks for aggregate growth in the last
+quarter. A run under 30 minutes is labelled
 ``diagnostic`` (summary ``kind``), not release. ``metrics.burst`` reports the
 first-interval, first-second and max sampled arrival rate (accepted + overflow)
 and delivered rate, and between which samples the first overflow showed; health
@@ -64,6 +67,7 @@ import socket
 import sys
 import time
 from typing import Any, Callable
+from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import load_soak as soak  # noqa: E402
@@ -75,6 +79,10 @@ DISK_HALT_LABEL = "disk_cannot_keep_records"
 RELEASE_MINUTES = 30.0
 OVERFLOW_CODE = "historian_queue_overflow"
 COUNTERS = ("accepted_count", "delivered_count", "duplicate_count", "overflow_count", "delivery_failure_count")
+COUNT_WINDOW_S = 5.0
+SUSTAINED_WINDOW_S = 4 * COUNT_WINDOW_S
+PROGRESS_PAGE_LIMIT = 8
+PROGRESS_PAGES_PER_BOUNDARY = 2
 
 
 class GateError(Exception):
@@ -123,6 +131,77 @@ def history_after(query: str, after: int) -> list[dict[str, Any]]:
 
 def payload(sequence: int) -> Any:
     return read(f"/api/execution/history/{sequence}")["event"]["payload"]
+
+
+def progress_samples(start_id: str, run_id: str, event_type: str, lo: int, hi: int,
+                     node: str | None = None) -> set[int]:
+    """Bounded samples at the initial and newest retained phase boundaries."""
+    query = {"application_start_id": start_id, "program_run_id": run_id,
+             "event_types": event_type, "limit": PROGRESS_PAGE_LIMIT}
+    if node is not None:
+        query["node_instance_id"] = node
+    sequences: set[int] = set()
+    for direction, initial in (("after", lo), ("before", hi + 1)):
+        cursor = initial
+        for _ in range(PROGRESS_PAGES_PER_BOUNDARY):
+            page = read("/api/execution/history?" + urlencode({
+                **query, f"{direction}_sequence": cursor,
+            }))
+            for row in page.get("events") or []:
+                seq = int(row["sequence"])
+                if (lo < seq <= hi and row.get("application_start_id") == start_id
+                        and row["event"]["event_type"] == event_type):
+                    sequences.add(seq)
+            continuation = page.get(f"next_{direction}_sequence")
+            if continuation is None or not lo < int(continuation) <= hi:
+                break
+            next_cursor = int(continuation)
+            if (direction == "after" and next_cursor <= cursor
+                    or direction == "before" and next_cursor >= cursor):
+                break
+            cursor = next_cursor
+    return sequences
+
+
+def workload_progress(phase: str, start_id: str, run_id: str, lo: int, hi: int,
+                      duration: float) -> dict[str, Any]:
+    observed: dict[str, Any] = {"application_start_id": start_id, "program_run_id": run_id}
+    if phase == "wait":
+        rows = progress_samples(start_id, run_id, "program_node_counts", lo, hi)
+        successes = []
+        for sequence in sorted(rows):
+            body = payload(sequence)
+            if body.get("application_start_id") != start_id or str(body.get("program_run_id")) != str(run_id):
+                continue
+            for node in body.get("nodes") or []:
+                count = node.get("succeeded")
+                if node.get("node_instance_id") == "wait_part" and type(count) is int and count > 0:
+                    successes.append({"sequence": sequence, "succeeded": count})
+        observed.update(sampled_count_rows=len(rows), positive_wait_counts=successes)
+        expected = "positive wait_part succeeded count in this run's History"
+        ok = bool(successes)
+    else:
+        attempts: dict[str, list[int]] = {}
+        sampled: dict[str, int] = {}
+        for node in ("clamp_on", "clamp_off"):
+            rows = progress_samples(start_id, run_id, "program_node_attempt_finished", lo, hi, node)
+            sampled[node] = len(rows)
+            attempts[node] = []
+            seen_attempts = set()
+            for sequence in sorted(rows):
+                body = payload(sequence)
+                attempt = body.get("attempt") or {}
+                attempt_id = attempt.get("node_attempt_id")
+                if (body.get("subject") == "io.set_output" and body.get("outcome") == "succeeded"
+                        and str(attempt.get("program_run_id")) == str(run_id)
+                        and attempt.get("node_instance_id") == node
+                        and attempt_id is not None and str(attempt_id) not in seen_attempts):
+                    attempts[node].append(sequence)
+                    seen_attempts.add(str(attempt_id))
+        observed.update(sampled_attempt_rows=sampled, succeeded_attempt_sequences=attempts)
+        expected = "at least two full succeeded attempts each for clamp_on and clamp_off in this run"
+        ok = all(len(rows) >= 2 for rows in attempts.values())
+    return check("workload_progressed", ok if ok or duration >= COUNT_WINDOW_S else None, expected, observed)
 
 
 def partitions(retention: Any) -> dict[str, list[int]]:
@@ -200,8 +279,8 @@ class Burst:
         if len(rows) < 2:
             return False
         cut = t0 + 0.75 * (rows[-1][0] - t0)
-        ref = [r for r in rows if r[0] <= cut][-1]
-        return self.produced(rows[-1]) > 0 and rows[-1][1] > ref[1]
+        ref = next((r for r in reversed(rows) if r[0] <= cut), None)
+        return ref is not None and self.produced(rows[-1]) > 0 and rows[-1][1] > ref[1]
 
     def summary(self) -> dict[str, Any]:
         rows = self.rows
@@ -254,8 +333,15 @@ class Output:
 
 # ---------------------------------------------------------------- one phase
 
-def check(name: str, ok: bool, expected: Any, observed: Any) -> dict[str, Any]:
-    return {"name": name, "outcome": "PASS" if ok else "FAIL", "expected": expected, "observed": observed}
+def check(name: str, ok: bool | None, expected: Any, observed: Any) -> dict[str, Any]:
+    outcome = "UNJUDGED" if ok is None else "PASS" if ok else "FAIL"
+    return {"name": name, "outcome": outcome, "expected": expected, "observed": observed}
+
+
+def verdict(outcomes: list[str]) -> str:
+    if not outcomes or "FAIL" in outcomes:
+        return "FAIL"
+    return "UNJUDGED" if "UNJUDGED" in outcomes else "PASS"
 
 
 def load(path: str, action_timeout: float) -> None:
@@ -356,11 +442,12 @@ def run_phase(phase: str, args: argparse.Namespace, output: Output,
             ended_early = {"t_s": row["t_s"], "state": run.get("state"), "reason_code": run.get("reason_code")}
             break
     duration = clock() - t0
-    progressed = burst.progressed(t0)
+    sustained = burst.progressed(t0)
     soak.reset_cycle()
     drained_end, h1 = drain(args.drain_s)
     seq1, ret1 = newest()
     end_id = read("/api/runtime")["application_start_id"]
+    progress = workload_progress(phase, start_id, run_id, seq0, seq1, duration)
 
     delta = {k: int(h1[k]) - int(h0[k]) for k in COUNTERS}
     produced = delta["accepted_count"] + delta["overflow_count"]
@@ -389,6 +476,7 @@ def run_phase(phase: str, args: argparse.Namespace, output: Output,
             "sample_rate_per_s": {"p50": percentile(rates, 0.5), "p95": percentile(rates, 0.95),
                                   "max": max(rates, default=None)},
             "burst": burst.summary(),
+            "historian_arrivals_still_increasing": sustained,
             "queue_high_water_sampled": depth_max,
             "queue_depth_sampled": {"p50": percentile(depth_samples, 0.5), "p95": percentile(depth_samples, 0.95)},
             "queue_capacity": h1.get("queue_capacity"),
@@ -416,11 +504,14 @@ def run_phase(phase: str, args: argparse.Namespace, output: Output,
               {"stored": stored, "produced": produced, "duplicate_count_delta": delta["duplicate_count"],
                "delivered_delta": delta["delivered_count"]}),
         check("same_application_start", start_id == end_id, start_id, end_id),
-        check("workload_progressed", progressed,
-              "produced > 0 and still increasing in the last quarter of the phase",
-              {"produced": produced, "samples": n}),
+        progress,
     ]
-    result["verdict"] = "PASS" if all(c["outcome"] == "PASS" for c in result["checks"]) else "FAIL"
+    if duration >= SUSTAINED_WINDOW_S:
+        result["checks"].append(check(
+            "historian_arrivals_sustained", sustained, "aggregate arrivals still increasing in the last quarter",
+            {"produced": produced, "samples": n, "still_increasing": sustained},
+        ))
+    result["verdict"] = verdict([c["outcome"] for c in result["checks"]])
     return result
 
 
@@ -500,7 +591,7 @@ def main(argv: list[str] | None = None) -> int:
         except (GateError, soak.StepFailed) as error:
             phases.append({"phase": phase, "verdict": "FAIL", "error": {"step": error.step, "info": error.info}})
         print(f"{time.strftime('%H:%M:%S')} {phase}: {phases[-1]['verdict']}", flush=True)
-    summary = {"verdict": "PASS" if phases and all(p["verdict"] == "PASS" for p in phases) else "FAIL",
+    summary = {"verdict": verdict([p["verdict"] for p in phases]),
                "kind": "release" if args.minutes >= RELEASE_MINUTES else "diagnostic",
                "machine": args.machine, "commit": args.commit, "base_url": soak.BASE,
                "samples_dropped": output.dropped, "phases": phases}

@@ -21,6 +21,12 @@ TEST(IsaacAdapterFamily, SharedArmConfigurationSupportsScheduledReplacement) {
   const auto config = roboplan_backend::make_ros2_control_jtc_config(
       "/isaac", "arm", "robot", {"joint1"}, {100.0, 100.0, 50.0}, 1.0, 100'000'000, true);
   EXPECT_TRUE(config.arm.adapter.lane_facts.supports_scheduled_replacement);
+  // The controllers' manager is named only after the started launch.
+  EXPECT_TRUE(config.arm.controller.controller_manager.empty());
+  auto bound = config;
+  roboplan_backend::bind_started_controller_manager(bound, "/isaac/controller_manager_g2");
+  EXPECT_EQ(bound.arm.controller.controller_manager, "/isaac/controller_manager_g2");
+  EXPECT_EQ(bound.arm.controller.controller_name, "arm");
 }
 
 class IdleAdapter final : public core::IComponentAdapter {

@@ -611,6 +611,19 @@ struct RetainedRos2ControlRuntimeHandle::GripperOnlyState final {
   rclcpp::Client<ConfigureService>::SharedPtr configure_client;
 };
 
+// The endpoints of the controller manager a handle is bound to (its launch's
+// running occurrence): the arm's or the gripper-only owner's, swapped as one.
+struct RetainedRos2ControlRuntimeHandle::ControllerManagerEndpoints final {
+  rclcpp::Subscription<ActivityMessage>::SharedPtr activity_subscription;
+  rclcpp::Client<SwitchService>::SharedPtr switch_client;
+  rclcpp::Client<LoadService>::SharedPtr load_client;
+  rclcpp::Client<ConfigureService>::SharedPtr configure_client;
+  /// An arm's only.
+  rclcpp::Client<HardwareStateService>::SharedPtr hardware_state_client;
+  std::shared_ptr<RetainedControllerStatisticsMonitor> statistics_monitor;
+  rclcpp::Subscription<pal_statistics_msgs::msg::Statistics>::SharedPtr statistics_subscription;
+};
+
 // Unpublished replacement resources. The stage pins both epochs and all
 // entity handles until the enclosing authority finishes its commit.
 /// OD-499 (58) F12: the consumer of an arm's controller samples, off the ROS
@@ -681,6 +694,9 @@ struct RetainedRos2ControlRuntimeHandle::StagedMachineOwner final {
   std::shared_ptr<const TransportOwners> published_owners;
   std::shared_ptr<const TransportOwners> previous_published_owners;
   std::shared_ptr<ros2_control_execution::SelectedRosEndpointFacts> activity_endpoints;
+  /// The controller-manager occurrence these endpoints are bound to
+  /// (`controller_manager_occurrence_` when staged); another's ignores them.
+  std::uint64_t manager_occurrence{};
   rclcpp::Subscription<ActivityMessage>::SharedPtr activity_subscription;
   rclcpp::Client<SwitchService>::SharedPtr switch_client;
   rclcpp::Client<LoadService>::SharedPtr load_client;
@@ -751,6 +767,7 @@ RetainedRos2ControlRuntimeHandle::StageMachineOwner() {
       stage->controller.controller_manager = gripper_only_->controller_manager;
       stage->has_controller = gripper_only_->physical_controller_required;
     }
+    stage->manager_occurrence = controller_manager_occurrence_.load(std::memory_order_relaxed);
   }
   stage->candidate = factory();
   if (!stage->candidate || stage->candidate == stage->previous)
@@ -787,12 +804,14 @@ RetainedRos2ControlRuntimeHandle::StageMachineOwner() {
     const std::weak_ptr<RetainedRos2ControlRuntimeHandle> weak_handle = weak_from_this();
     const auto candidate_endpoints = stage->activity_endpoints;
     rclcpp::SubscriptionOptions options;
-    options.event_callbacks.matched_callback = [weak_stage, weak_handle, candidate_endpoints](rclcpp::MatchedInfo &info) {
+    options.event_callbacks.matched_callback = [weak_stage, weak_handle, candidate_endpoints,
+                                                topic = controller.controller_manager +
+                                                        "/activity"](rclcpp::MatchedInfo &info) {
       const auto current = weak_stage.lock();
       const auto handle = weak_handle.lock();
       if (!current || !handle) return;
       const auto received = handle->clock_->now();
-      candidate_endpoints->ObserveMatchedCount(info.current_count);
+      candidate_endpoints->ObserveMatchedCount(info.current_count, topic);
       candidate_endpoints->Refresh();
       std::lock_guard lock(current->activity_mutex);
       current->activity_matches = info.current_count;
@@ -933,6 +952,8 @@ RetainedRos2ControlRuntimeHandle::StageMachineOwner() {
 void RetainedRos2ControlRuntimeHandle::PublishStagedActivityLocked(
     const std::shared_ptr<StagedMachineOwner> &stage) {
   if (!stage->sample_sequence && !stage->matched_sequence) return;
+  // A driver restart since staging bound another occurrence's endpoints.
+  if (!ControllerManagerOccurrenceCurrent(stage->manager_occurrence)) return;
   if (!stage->previous_arm && !stage->sample_sequence &&
       stage->activity_matches && *stage->activity_matches > 0U)
     return;
@@ -940,8 +961,14 @@ void RetainedRos2ControlRuntimeHandle::PublishStagedActivityLocked(
   std::optional<RetainedRos2ControlArmActivity> gripper_activity;
   const bool lost_after_sample = stage->matched_sequence > stage->sample_sequence &&
       stage->activity_matches && *stage->activity_matches == 0U;
+  // OD-620 (5): a received message, never a matched count.
+  if (stage->activity_sample && !lost_after_sample &&
+      !NoteControllerManagerReport(stage->manager_occurrence))
+    return;
+  const auto occurrence = stage->manager_occurrence;
   if (stage->previous_gripper) {
-    ObserveActivity({}, {}, lost_after_sample ? nullptr : stage->activity_sample.get());
+    ObserveActivity({}, {}, lost_after_sample ? nullptr : stage->activity_sample.get(),
+                    occurrence);
     return;
   }
   if (stage->activity_sample && !lost_after_sample) {
@@ -979,11 +1006,11 @@ void RetainedRos2ControlRuntimeHandle::PublishStagedActivityLocked(
   } else if (stage->activity_matches && *stage->activity_matches > 0U) {
     activity.controller_manager_present = true;
   }
-  ObserveActivity(activity, gripper_activity);
+  ObserveActivity(activity, gripper_activity, nullptr, occurrence);
   if (stage->arm_transport && stage->arm_transport->mock_reset_position &&
       stage->activity_sample && !lost_after_sample) {
     std::lock_guard lock(mutex_);
-    if (!arm_) return;
+    if (!arm_ || !ControllerManagerOccurrenceCurrent(occurrence)) return;
     arm_->reset_writer_loaded = false;
     arm_->reset_writer_active = false;
     for (const auto &row : stage->activity_sample->controllers) {
@@ -2879,25 +2906,110 @@ void RetainedRos2ControlRuntimeHandle::InstallControllerLaunch(
 
 void RetainedRos2ControlRuntimeHandle::ReplaceControllerLaunch(
     std::shared_ptr<ControllerLoadState> load,
-    const std::chrono::steady_clock::time_point started_at) {
-  std::optional<LaunchLoadCall> abandoned;
+    const std::chrono::steady_clock::time_point started_at,
+    const std::string &controller_manager) {
+  std::shared_ptr<ros2_control_execution::Ros2TransportResources> owner;
+  std::shared_ptr<ros2_control_execution::SelectedRosEndpointFacts> facts;
+  RetainedRos2ControlArmController controller;
+  std::optional<RetainedRos2ControlArmController> gripper_controller;
+  std::optional<MockResetPositionTarget> reset_target;
+  double update_rate_hz{};
+  std::uint64_t occurrence{};
+  bool arm = false;
+  bool endpoints_bound = false;
   bool started = false;
   {
     std::lock_guard lock(mutex_);
     if (!launch_load_ || !load) return;
-    // The stopped occurrence's call in flight is left: its process is gone,
-    // and nobody reads its state any more.
+    // Nothing steps until the new occurrence is published below: the stopped
+    // one's call in flight is never read again.
+    launch_sequence_.reset();
+    // The restarted occurrence's manager has its own name; from here on only
+    // its endpoints' callbacks count, and its load awaits its first report
+    // (OD-620 (5)). The stopped manager's endpoints may stay on the ROS
+    // graph until their lease expires; they are never taken for it.
+    occurrence = controller_manager_occurrence_.load(std::memory_order_relaxed) + 1U;
+    controller_manager_occurrence_.store(occurrence, std::memory_order_release);
+    // The name every later binding (StartBackend, a machine-owner stage) uses.
+    arm = arm_ != nullptr;
+    if (arm) {
+      arm_->transport.controller.controller_manager = controller_manager;
+      if (arm_->transport.gripper_controller)
+        arm_->transport.gripper_controller->controller_manager = controller_manager;
+      controller = arm_->transport.controller;
+      gripper_controller = arm_->transport.gripper_controller;
+      reset_target = arm_->transport.mock_reset_position;
+      update_rate_hz = arm_->transport.adapter.lane_facts.controller_update_rate_hz;
+      facts = arm_->activity_endpoints;
+      endpoints_bound = true;
+    } else if (gripper_only_ && gripper_only_->physical_controller_required) {
+      gripper_only_->controller_manager = controller_manager;
+      facts = gripper_only_->activity_endpoints;
+      endpoints_bound = true;
+    }
+    launch_awaits_report_ = endpoints_bound;
+    owner = resources_;
+    // Before StartBackend no endpoint exists yet: it creates them by this name.
+    started = start_attempted_ && start_failure_ == nullptr && owner != nullptr;
+  }
+  ControllerManagerEndpoints endpoints;
+  std::optional<core::ErrorDTO> creation_failure;
+  if (endpoints_bound) {
+    if (facts) facts->Retarget(controller_manager + "/activity");
+    if (started) {
+      // The stopped manager is gone: nothing it reported holds for the new
+      // one, which reports on its own activity topic once it is up.
+      if (arm) ObserveActivity({});
+      else ObserveActivity({}, {}, nullptr);
+      try {
+        owner->invoke_creation([&] {
+          endpoints = arm ? MakeArmControllerManagerEndpoints(*owner, occurrence, controller,
+                                                             gripper_controller, reset_target,
+                                                             facts, update_rate_hz)
+                          : MakeGripperOnlyControllerManagerEndpoints(*owner, occurrence,
+                                                                      controller_manager, facts);
+        });
+      } catch (const core::TypedError &error) {
+        // Owner closing or faulted: the occurrence is still published below,
+        // without endpoints, and its load ends with this cause.
+        creation_failure.emplace(error.error());
+      } catch (const std::exception &error) {
+        // A ROS creation error (an rclcpp exception, rethrown by the owner):
+        // the typed restart failure, its text as outside text.
+        creation_failure.emplace(
+            with_exception(core::MakeError("component_driver_restart_failed"), error));
+      }
+    }
+  }
+  // Ended before it is published: no wake of it can end it first.
+  if (creation_failure) load->Finish(false, *creation_failure);
+  // One publication: the occurrence's load, sequence and endpoints together.
+  std::optional<LaunchLoadCall> abandoned;
+  std::shared_ptr<ControllerLoadState> superseded;
+  {
+    std::lock_guard lock(mutex_);
+    // The stopped endpoints swap out into `endpoints`: owner borrows, their
+    // last release retires on the owner after every borrower let go. After a
+    // creation failure none come in: no client of the stopped manager stays.
+    if (started && endpoints_bound) SwapControllerManagerEndpointsLocked(endpoints);
     abandoned = std::exchange(launch_in_flight_, std::nullopt);
+    if (launch_claimed_) superseded = launch_load_;
     launch_load_ = std::move(load);
     launch_sequence_.emplace(launch_controllers_);
     launch_settle_bound_ = started_at + launch_settle_span_;
-    // OD-620 (5): the stopped controller manager's endpoints may not have
-    // expired yet; this occurrence loads only after a report newer than it.
-    launch_relaunched_at_ = started_at;
     launch_claimed_ = false;
     started = start_attempted_;
   }
+  // The stopped occurrence's call: its process is gone, nobody reads it.
   if (abandoned) abandoned->remove();
+  // A load this handle began for the stopped occurrence ends (Finish is once).
+  if (superseded && superseded->load() == ControllerLoad::kLoading)
+    superseded->Finish(false, switch_error(core::ErrorReason::ros2_control_handle_retired));
+  if (creation_failure) {
+    core::NotifyComponentChange();
+    NotifyObservation();
+    throw core::TypedError(std::move(*creation_failure));
+  }
   if (started) {
     ScheduleControllerLoadAt(started_at + launch_settle_span_);
     PostControllerLoad();
@@ -2944,26 +3056,6 @@ void RetainedRos2ControlRuntimeHandle::ScheduleControllerLoadAt(
 
 void RetainedRos2ControlRuntimeHandle::NotifyObservation() const noexcept {
   controller_call_signal_->wake.Notify();
-}
-
-bool RetainedRos2ControlRuntimeHandle::ControllerLoadServicesReady() const {
-  rclcpp::Client<SwitchService>::SharedPtr switch_client;
-  rclcpp::Client<LoadService>::SharedPtr load_client;
-  rclcpp::Client<ConfigureService>::SharedPtr configure_client;
-  {
-    std::lock_guard lock(mutex_);
-    if (arm_) {
-      switch_client = arm_->switch_client;
-      load_client = arm_->load_client;
-      configure_client = arm_->configure_client;
-    } else if (gripper_only_) {
-      switch_client = gripper_only_->switch_client;
-      load_client = gripper_only_->load_client;
-      configure_client = gripper_only_->configure_client;
-    }
-  }
-  return switch_client && load_client && configure_client && load_client->service_is_ready() &&
-         configure_client->service_is_ready() && switch_client->service_is_ready();
 }
 
 bool RetainedRos2ControlRuntimeHandle::ControllerServicesAwaitMatch() const {
@@ -3018,6 +3110,9 @@ void RetainedRos2ControlRuntimeHandle::StepControllerLoad() {
   std::chrono::steady_clock::time_point bound;
   bool closing = false;
   bool report_gate_open = true;
+  // One snapshot: the occurrence's load, sequence and endpoints are
+  // published together (ReplaceControllerLaunch), so readiness and the send
+  // use the same occurrence's clients.
   {
     std::lock_guard lock(mutex_);
     load = launch_load_;
@@ -3042,12 +3137,14 @@ void RetainedRos2ControlRuntimeHandle::StepControllerLoad() {
     owner = resources_;
     bound = launch_settle_bound_;
     closing = closing_;
-    report_gate_open = !launch_relaunched_at_ || launch_report_at_ > *launch_relaunched_at_;
+    report_gate_open = !launch_awaits_report_;
   }
+  // The snapshot's occurrence is still the published one (`mutex_` held).
+  const auto current_locked = [&] { return launch_load_ == load && launch_sequence_; };
   const auto end = [&](const bool loaded, std::optional<core::ErrorDTO> cause = std::nullopt) {
     {
       std::lock_guard lock(mutex_);
-      if (launch_load_ == load) launch_in_flight_.reset();
+      if (current_locked()) launch_in_flight_.reset();
     }
     load->Finish(loaded, std::move(cause));
     // The row shows the load's end at once (OD-620 (4)); observed waits re-check.
@@ -3119,21 +3216,26 @@ void RetainedRos2ControlRuntimeHandle::StepControllerLoad() {
       end(false, std::move(error));
       return;
     }
-    // The reply is the call's result (OD-488 (5, 29)).
-    if (activation(call)) ApplySwitchReply(call.controllers, {});
+    // The reply is the call's result (OD-488 (5, 29)), applied only while
+    // its occurrence is still the published one.
     {
       std::lock_guard lock(mutex_);
-      if (launch_load_ != load) return;
+      if (!current_locked()) return;
+      if (activation(call)) ApplySwitchReplyLocked(call.controllers, {});
       launch_sequence_->Answered(true);
       launch_in_flight_.reset();
       next = launch_sequence_->Next();
     }
+    if (activation(call)) core::NotifyComponentChange();  // OD-499 (57) F11
   } else if (load->load() != ControllerLoad::kPending) {
     // Another handle's load (a kept occurrence): never sent twice.
     return;
-  } else if (!report_gate_open || !ControllerLoadServicesReady()) {
-    // OD-599 (3): the discovery bound passed with nothing sent, a known
-    // failure to start.
+  } else if (!report_gate_open || !switch_client || !load_client || !configure_client ||
+             !load_client->service_is_ready() || !configure_client->service_is_ready() ||
+             !switch_client->service_is_ready()) {
+    // OD-620 (5): a relaunched occurrence also awaits its manager's first
+    // report. OD-599 (3): the discovery bound passed with nothing sent, a
+    // known failure to start.
     if (now >= bound)
       end(false, switch_error(core::ErrorReason::ros2_control_controller_load_discovery_timeout));
     // The graph event, a report, the bound or, while a service is listed
@@ -3145,10 +3247,19 @@ void RetainedRos2ControlRuntimeHandle::StepControllerLoad() {
     return;
   }
   // The first call claims the occurrence: one loading handle (L3).
-  if (load->load() == ControllerLoad::kPending) {
-    if (!load->Begin()) return;
+  const bool claim = load->load() == ControllerLoad::kPending;
+  if (claim && !load->Begin()) return;
+  bool superseded = false;
+  {
     std::lock_guard lock(mutex_);
-    launch_claimed_ = launch_load_ == load;
+    superseded = !current_locked();
+    if (claim && !superseded) launch_claimed_ = true;
+  }
+  if (superseded) {
+    // Replaced since the snapshot: nothing goes out on the stopped
+    // occurrence's clients, and the load this handle runs for it ends.
+    end(false, switch_error(core::ErrorReason::ros2_control_handle_retired));
+    return;
   }
   if (!switch_client || !load_client || !configure_client || !owner) {
     end(false, switch_error(core::ErrorReason::ros2_control_switch_unavailable));
@@ -3211,7 +3322,7 @@ void RetainedRos2ControlRuntimeHandle::StepControllerLoad() {
   const auto deadline = sent.deadline;
   {
     std::lock_guard lock(mutex_);
-    if (launch_load_ == load) {
+    if (current_locked()) {
       launch_in_flight_ = std::move(sent);
       sent = {};
     }
@@ -3580,33 +3691,10 @@ void RetainedRos2ControlRuntimeHandle::StartBackend() {
         resources_->start();
         return;
       }
-      const auto &manager = gripper_only_->controller_manager;
-      const std::weak_ptr<RetainedRos2ControlRuntimeHandle> weak = weak_from_this();
-      const auto endpoint = gripper_only_->activity_endpoints;
-      rclcpp::SubscriptionOptions options;
-      options.event_callbacks.matched_callback = [weak, endpoint](rclcpp::MatchedInfo& info) {
-        endpoint->ObserveMatchedCount(info.current_count);
-        endpoint->Refresh();
-        const auto self = weak.lock();
-        if (!self) return;
-        // ObserveActivity wakes the observed waits and the load (OD-620, R1).
-        if (info.current_count == 0) self->ObserveActivity({});
-        else {
-          self->NotifyObservation();
-          self->PostControllerLoad();
-        }
-      };
-      gripper_only_->activity_subscription = node->create_subscription<ActivityMessage>(
-          manager + "/activity", rclcpp::QoS(1).reliable().transient_local(),
-          [weak](const ActivityMessage::ConstSharedPtr message) {
-            if (const auto self = weak.lock()) self->ObserveActivity({}, {}, message.get());
-          }, options);
-      gripper_only_->switch_client = node->create_client<SwitchService>(
-          manager + "/switch_controller");
-      gripper_only_->load_client = node->create_client<LoadService>(
-          manager + "/load_controller");
-      gripper_only_->configure_client = node->create_client<ConfigureService>(
-          manager + "/configure_controller");
+      auto endpoints = MakeGripperOnlyControllerManagerEndpoints(
+          *resources_, controller_manager_occurrence_.load(std::memory_order_relaxed),
+          gripper_only_->controller_manager, gripper_only_->activity_endpoints);
+      SwapControllerManagerEndpointsLocked(endpoints);
       resources_->start();
       return;
     }
@@ -3657,130 +3745,11 @@ void RetainedRos2ControlRuntimeHandle::StartBackend() {
                 self->reset_observation_wake_->notify();
               });
     }
-    rclcpp::SubscriptionOptions options;
-    // The controller manager appearing or disappearing changes what its
-    // (transient-local) activity sample can still claim.
-    options.event_callbacks.matched_callback =
-        [weak, endpoint_facts](rclcpp::MatchedInfo &info) {
-          endpoint_facts->ObserveMatchedCount(info.current_count);
-          endpoint_facts->Refresh();
-          if (const auto self = weak.lock()) {
-            auto activity = self->arm_activity();
-            activity.controller_manager_present = info.current_count > 0;
-            if (!activity.controller_manager_present) {
-              activity.observed = false;
-              activity.controller_loaded = activity.controller_active =
-                  activity.hardware_active = activity.broadcaster_loaded =
-                      activity.broadcaster_active = false;
-            }
-            self->ObserveActivity(activity);
-          }
-        };
-    arm_->activity_subscription = node->create_subscription<ActivityMessage>(
-        controller.controller_manager + "/activity",
-        rclcpp::QoS(1).reliable().transient_local(),
-        [weak, controller, reset_target,
-         gripper_controller](const ActivityMessage::ConstSharedPtr message) {
-          const auto self = weak.lock();
-          if (!self)
-            return;
-          RetainedRos2ControlArmActivity activity;
-          activity.controller_manager_present = true;
-          activity.observed = true;
-          for (const auto &row : message->controllers) {
-            if (row.name == kJointStateBroadcasterControllerName) {
-              activity.broadcaster_loaded =
-                  row.state.id == lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE ||
-                  row.state.id == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
-              activity.broadcaster_active =
-                  row.state.id ==
-                  lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
-            }
-            if (row.name != controller.controller_name)
-              continue;
-            activity.controller_loaded =
-                row.state.id == lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE ||
-                row.state.id == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
-            activity.controller_active =
-                row.state.id == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
-          }
-          for (const auto &row : message->hardware_components) {
-            if (row.name == controller.hardware_component_name) {
-              activity.hardware_active =
-                  row.state.id ==
-                  lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
-            }
-          }
-
-          std::optional<RetainedRos2ControlArmActivity> gripper_activity;
-          if (gripper_controller) {
-            gripper_activity = activity;
-            gripper_activity->controller_loaded = false;
-            gripper_activity->controller_active = false;
-            for (const auto &row : message->controllers) {
-              if (row.name == gripper_controller->controller_name) {
-                gripper_activity->controller_loaded =
-                    row.state.id ==
-                        lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE ||
-                    row.state.id ==
-                        lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
-                gripper_activity->controller_active =
-                    row.state.id ==
-                    lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
-              }
-            }
-          }
-          self->ObserveActivity(activity, gripper_activity);
-          if (reset_target) {
-            bool writer_changed = false;
-            {
-              std::lock_guard lock(self->mutex_);
-              const bool was_loaded = self->arm_->reset_writer_loaded;
-              const bool was_active = self->arm_->reset_writer_active;
-              self->arm_->reset_writer_loaded = false;
-              self->arm_->reset_writer_active = false;
-              for (const auto &row : message->controllers) {
-                if (row.name != reset_target->controller_name)
-                  continue;
-                self->arm_->reset_writer_loaded =
-                    row.state.id ==
-                        lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE ||
-                    row.state.id ==
-                        lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
-                self->arm_->reset_writer_active =
-                    row.state.id ==
-                    lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
-              }
-              writer_changed = was_loaded != self->arm_->reset_writer_loaded ||
-                               was_active != self->arm_->reset_writer_active;
-              self->reset_observation_wake_->notify();
-            }
-            // OD-456: the reset writer's state is an F19 input; marked after
-            // the handle's lock (one bounded append, no other lock held).
-            if (writer_changed)
-              core::PostExecutionFactMarks(core::kFactMarkResetCapability);
-          }
-        },
-        options);
-    arm_->switch_client = node->create_client<SwitchService>(
-        controller.controller_manager + "/switch_controller");
-    arm_->load_client = node->create_client<LoadService>(
-        controller.controller_manager + "/load_controller");
-    arm_->configure_client = node->create_client<ConfigureService>(
-        controller.controller_manager + "/configure_controller");
-    arm_->hardware_state_client = node->create_client<HardwareStateService>(
-        controller.controller_manager + "/set_hardware_component_state");
-    // One subscription to the controller manager's statistics;
-    // observed values only, a throttled warning, no execution authority.
-    arm_->statistics_monitor = std::make_shared<RetainedControllerStatisticsMonitor>(
-        RetainedControllerStatisticsConfig{
-            controller.controller_manager, controller.controller_name,
-            arm_->transport.adapter.lane_facts.controller_update_rate_hz},
-        clock_owner_, [logger = node->get_logger()](const std::string &text) {
-          RCLCPP_WARN(logger, "%s", text.c_str());
-        });
-    arm_->statistics_subscription =
-        RetainedControllerStatisticsMonitor::Subscribe(node, arm_->statistics_monitor);
+    auto endpoints = MakeArmControllerManagerEndpoints(
+        *resources_, controller_manager_occurrence_.load(std::memory_order_relaxed), controller,
+        gripper_controller, reset_target, endpoint_facts,
+        arm_->transport.adapter.lane_facts.controller_update_rate_hz);
+    SwapControllerManagerEndpointsLocked(endpoints);
     if (measured_state_observer_) {
       // The observer runs on this owner's time-critical thread (OD-66); it
       // holds only the channel and sink it publishes to, never this handle.
@@ -3811,6 +3780,222 @@ void RetainedRos2ControlRuntimeHandle::StartBackend() {
     start_failure_ = std::current_exception();
     throw;
   }
+}
+
+RetainedRos2ControlRuntimeHandle::ControllerManagerEndpoints
+RetainedRos2ControlRuntimeHandle::MakeGripperOnlyControllerManagerEndpoints(
+    ros2_control_execution::Ros2TransportResources &owner, const std::uint64_t occurrence,
+    const std::string &manager,
+    const std::shared_ptr<ros2_control_execution::SelectedRosEndpointFacts> &endpoint) {
+  ControllerManagerEndpoints endpoints;
+  const auto node = owner.node();
+  const std::weak_ptr<RetainedRos2ControlRuntimeHandle> weak = weak_from_this();
+  rclcpp::SubscriptionOptions options;
+  options.event_callbacks.matched_callback = [weak, endpoint, occurrence,
+                                              manager](rclcpp::MatchedInfo& info) {
+    const auto self = weak.lock();
+    if (!self || !self->ControllerManagerOccurrenceCurrent(occurrence)) return;
+    endpoint->ObserveMatchedCount(info.current_count, manager + "/activity");
+    endpoint->Refresh();
+    // ObserveActivity wakes the observed waits and the load (OD-620, R1).
+    if (info.current_count == 0) self->ObserveActivity({}, {}, nullptr, occurrence);
+    else {
+      self->NotifyObservation();
+      self->PostControllerLoad();
+    }
+  };
+  endpoints.activity_subscription = owner.retain_entity(node->create_subscription<ActivityMessage>(
+      manager + "/activity", rclcpp::QoS(1).reliable().transient_local(),
+      [weak, occurrence](const ActivityMessage::ConstSharedPtr message) {
+        const auto self = weak.lock();
+        if (!self || !self->NoteControllerManagerReport(occurrence)) return;
+        self->ObserveActivity({}, {}, message.get(), occurrence);
+      }, options));
+  endpoints.switch_client = owner.retain_entity(node->create_client<SwitchService>(
+      manager + "/switch_controller"));
+  endpoints.load_client = owner.retain_entity(node->create_client<LoadService>(
+      manager + "/load_controller"));
+  endpoints.configure_client = owner.retain_entity(node->create_client<ConfigureService>(
+      manager + "/configure_controller"));
+  return endpoints;
+}
+
+RetainedRos2ControlRuntimeHandle::ControllerManagerEndpoints
+RetainedRos2ControlRuntimeHandle::MakeArmControllerManagerEndpoints(
+    ros2_control_execution::Ros2TransportResources &owner, const std::uint64_t occurrence,
+    const RetainedRos2ControlArmController &controller,
+    const std::optional<RetainedRos2ControlArmController> &gripper_controller,
+    const std::optional<MockResetPositionTarget> &reset_target,
+    const std::shared_ptr<ros2_control_execution::SelectedRosEndpointFacts> &endpoint_facts,
+    const double update_rate_hz) {
+  ControllerManagerEndpoints endpoints;
+  const auto node = owner.node();
+  const std::weak_ptr<RetainedRos2ControlRuntimeHandle> weak = weak_from_this();
+  rclcpp::SubscriptionOptions options;
+  // The controller manager appearing or disappearing changes what its
+  // (transient-local) activity sample can still claim.
+  options.event_callbacks.matched_callback =
+      [weak, endpoint_facts, occurrence,
+       topic = controller.controller_manager + "/activity"](rclcpp::MatchedInfo &info) {
+        const auto self = weak.lock();
+        if (!self || !self->ControllerManagerOccurrenceCurrent(occurrence)) return;
+        endpoint_facts->ObserveMatchedCount(info.current_count, topic);
+        endpoint_facts->Refresh();
+        auto activity = self->arm_activity();
+        activity.controller_manager_present = info.current_count > 0;
+        if (!activity.controller_manager_present) {
+          activity.observed = false;
+          activity.controller_loaded = activity.controller_active =
+              activity.hardware_active = activity.broadcaster_loaded =
+                  activity.broadcaster_active = false;
+        }
+        self->ObserveActivity(activity, {}, nullptr, occurrence);
+      };
+  endpoints.activity_subscription = owner.retain_entity(node->create_subscription<ActivityMessage>(
+      controller.controller_manager + "/activity",
+      rclcpp::QoS(1).reliable().transient_local(),
+      [weak, controller, reset_target, gripper_controller,
+       occurrence](const ActivityMessage::ConstSharedPtr message) {
+        const auto self = weak.lock();
+        // Before ObserveActivity, whose post wakes the load (OD-620 (5)).
+        if (!self || !self->NoteControllerManagerReport(occurrence))
+          return;
+        RetainedRos2ControlArmActivity activity;
+        activity.controller_manager_present = true;
+        activity.observed = true;
+        for (const auto &row : message->controllers) {
+          if (row.name == kJointStateBroadcasterControllerName) {
+            activity.broadcaster_loaded =
+                row.state.id == lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE ||
+                row.state.id == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
+            activity.broadcaster_active =
+                row.state.id ==
+                lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
+          }
+          if (row.name != controller.controller_name)
+            continue;
+          activity.controller_loaded =
+              row.state.id == lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE ||
+              row.state.id == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
+          activity.controller_active =
+              row.state.id == lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
+        }
+        for (const auto &row : message->hardware_components) {
+          if (row.name == controller.hardware_component_name) {
+            activity.hardware_active =
+                row.state.id ==
+                lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
+          }
+        }
+
+        std::optional<RetainedRos2ControlArmActivity> gripper_activity;
+        if (gripper_controller) {
+          gripper_activity = activity;
+          gripper_activity->controller_loaded = false;
+          gripper_activity->controller_active = false;
+          for (const auto &row : message->controllers) {
+            if (row.name == gripper_controller->controller_name) {
+              gripper_activity->controller_loaded =
+                  row.state.id ==
+                      lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE ||
+                  row.state.id ==
+                      lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
+              gripper_activity->controller_active =
+                  row.state.id ==
+                  lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
+            }
+          }
+        }
+        self->ObserveActivity(activity, gripper_activity, nullptr, occurrence);
+        if (reset_target) {
+          bool writer_changed = false;
+          {
+            std::lock_guard lock(self->mutex_);
+            if (!self->ControllerManagerOccurrenceCurrent(occurrence)) return;
+            const bool was_loaded = self->arm_->reset_writer_loaded;
+            const bool was_active = self->arm_->reset_writer_active;
+            self->arm_->reset_writer_loaded = false;
+            self->arm_->reset_writer_active = false;
+            for (const auto &row : message->controllers) {
+              if (row.name != reset_target->controller_name)
+                continue;
+              self->arm_->reset_writer_loaded =
+                  row.state.id ==
+                      lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE ||
+                  row.state.id ==
+                      lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
+              self->arm_->reset_writer_active =
+                  row.state.id ==
+                  lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
+            }
+            writer_changed = was_loaded != self->arm_->reset_writer_loaded ||
+                             was_active != self->arm_->reset_writer_active;
+            self->reset_observation_wake_->notify();
+          }
+          // OD-456: the reset writer's state is an F19 input; marked after
+          // the handle's lock (one bounded append, no other lock held).
+          if (writer_changed)
+            core::PostExecutionFactMarks(core::kFactMarkResetCapability);
+        }
+      },
+      options));
+  endpoints.switch_client = owner.retain_entity(node->create_client<SwitchService>(
+      controller.controller_manager + "/switch_controller"));
+  endpoints.load_client = owner.retain_entity(node->create_client<LoadService>(
+      controller.controller_manager + "/load_controller"));
+  endpoints.configure_client = owner.retain_entity(node->create_client<ConfigureService>(
+      controller.controller_manager + "/configure_controller"));
+  endpoints.hardware_state_client = owner.retain_entity(node->create_client<HardwareStateService>(
+      controller.controller_manager + "/set_hardware_component_state"));
+  // One subscription to the controller manager's statistics;
+  // observed values only, a throttled warning, no execution authority.
+  endpoints.statistics_monitor = std::make_shared<RetainedControllerStatisticsMonitor>(
+      RetainedControllerStatisticsConfig{
+          controller.controller_manager, controller.controller_name,
+          update_rate_hz},
+      clock_owner_, [logger = node->get_logger()](const std::string &text) {
+        RCLCPP_WARN(logger, "%s", text.c_str());
+      });
+  endpoints.statistics_subscription = owner.retain_entity(
+      RetainedControllerStatisticsMonitor::Subscribe(node, endpoints.statistics_monitor));
+  return endpoints;
+}
+
+void RetainedRos2ControlRuntimeHandle::SwapControllerManagerEndpointsLocked(
+    ControllerManagerEndpoints &endpoints) {
+  if (arm_) {
+    arm_->activity_subscription.swap(endpoints.activity_subscription);
+    arm_->switch_client.swap(endpoints.switch_client);
+    arm_->load_client.swap(endpoints.load_client);
+    arm_->configure_client.swap(endpoints.configure_client);
+    arm_->hardware_state_client.swap(endpoints.hardware_state_client);
+    arm_->statistics_monitor.swap(endpoints.statistics_monitor);
+    arm_->statistics_subscription.swap(endpoints.statistics_subscription);
+  } else if (gripper_only_) {
+    gripper_only_->activity_subscription.swap(endpoints.activity_subscription);
+    gripper_only_->switch_client.swap(endpoints.switch_client);
+    gripper_only_->load_client.swap(endpoints.load_client);
+    gripper_only_->configure_client.swap(endpoints.configure_client);
+  }
+}
+
+bool RetainedRos2ControlRuntimeHandle::ControllerManagerOccurrenceCurrent(
+    const std::uint64_t occurrence) const noexcept {
+  return controller_manager_occurrence_.load(std::memory_order_acquire) == occurrence;
+}
+
+bool RetainedRos2ControlRuntimeHandle::NoteControllerManagerReport(const std::uint64_t occurrence) {
+  std::lock_guard lock(mutex_);
+  if (controller_manager_occurrence_.load(std::memory_order_relaxed) != occurrence) return false;
+  launch_awaits_report_ = false;
+  return true;
+}
+
+rclcpp::Client<controller_manager_msgs::srv::SwitchController>::SharedPtr
+RetainedRos2ControlRuntimeHandle::ControllerSwitchClient() const {
+  std::lock_guard lock(mutex_);
+  if (arm_) return arm_->switch_client;
+  return gripper_only_ ? gripper_only_->switch_client : nullptr;
 }
 
 void RetainedRos2ControlRuntimeHandle::ObserveNewSample(
@@ -3885,11 +4070,12 @@ RetainedRos2ControlRuntimeHandle::arm_activity() const {
 void RetainedRos2ControlRuntimeHandle::ObserveActivity(
     RetainedRos2ControlArmActivity activity,
     std::optional<RetainedRos2ControlArmActivity> gripper_activity,
-    const ActivityMessage *tool_sample) {
+    const ActivityMessage *tool_sample, const std::optional<std::uint64_t> occurrence) {
   // OD-499 (57) F11: the controller manager's report is the component's
   // state; reported after this handle's lock (lock-free).
   // OD-620: the report also wakes every observed-state wait and the launch
-  // load's stepper (a loss ends its call; a report opens a relaunch's gate).
+  // load's stepper (a loss ends its call; a relaunch's gate was opened by
+  // NoteControllerManagerReport before this, for a received message only).
   struct NotifyAfterUnlock final {
     const RetainedRos2ControlRuntimeHandle &handle;
     ~NotifyAfterUnlock() {
@@ -3909,9 +4095,10 @@ void RetainedRos2ControlRuntimeHandle::ObserveActivity(
     }
   } lost_after_unlock{lost, *controller_call_signal_};
   std::lock_guard lock(mutex_);
-  // OD-620 (5): the latest controller-manager report (the relaunch gate).
-  if (activity.controller_manager_present || tool_sample != nullptr)
-    launch_report_at_ = std::chrono::steady_clock::now();
+  // A callback of another occurrence's endpoints, checked under the lock
+  // that guards what it would change (a driver restart moved on meanwhile).
+  if (occurrence && controller_manager_occurrence_.load(std::memory_order_relaxed) != *occurrence)
+    return;
   if (!arm_) {
     if (gripper_only_) {
       lost = gripper_activity_.controller_manager_present && !tool_sample;
@@ -4150,6 +4337,14 @@ void RetainedRos2ControlRuntimeHandle::ApplySwitchReply(
     const std::vector<std::string> &activate, const std::vector<std::string> &deactivate) {
   {
     std::lock_guard lock(mutex_);
+    ApplySwitchReplyLocked(activate, deactivate);
+  }
+  core::NotifyComponentChange();  // OD-499 (57) F11; lock-free
+}
+
+void RetainedRos2ControlRuntimeHandle::ApplySwitchReplyLocked(
+    const std::vector<std::string> &activate, const std::vector<std::string> &deactivate) {
+  {
     const auto apply = [&](const std::string &name, const bool active) {
       if (arm_) {
         if (name == arm_->transport.controller.controller_name) {
@@ -4178,7 +4373,6 @@ void RetainedRos2ControlRuntimeHandle::ApplySwitchReply(
     if (gripper_only_) gripper_only_->UpdateAggregate(gripper_activity_);
     if (arm_) PublishReadinessLocked();
   }
-  core::NotifyComponentChange();  // OD-499 (57) F11; lock-free
 }
 
 RetainedRos2ControlSwitchResult
@@ -5404,8 +5598,11 @@ core::ActionResult RetainedRos2ControlRuntimeHandle::RecoverFaultedOwner(
       auto &self = *c.self;
       const auto &s = c.stage;
       try {
+        // A driver restart since staging bound another controller-manager
+        // occurrence: the stage's clients address the stopped manager.
         if (self.closing_ || self.resources_ != c.expected.machine || self.arm_ != s->previous_arm ||
             self.gripper_only_ != s->previous_gripper ||
+            !self.ControllerManagerOccurrenceCurrent(s->manager_occurrence) ||
             (self.arm_ && (self.arm_->epoch_resources != c.expected.epoch ||
                            self.arm_->epoch != s->previous_epoch)) ||
             !s->candidate->started() || s->candidate->joined() ||

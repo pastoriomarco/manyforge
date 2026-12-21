@@ -346,13 +346,16 @@ private:
 /// `--inactive`); `switch_controller` activates or deactivates it.
 class FakeControllerManager final : public PeerNode {
 public:
+  /// `activity_published` false: its endpoints are up, its first activity
+  /// report waits for SetActivityPublicationEnabled(true).
   FakeControllerManager(std::string manager, std::string controller,
                         std::string hardware, FakeJtc *jtc,
-                        std::string reset_writer = {})
+                        std::string reset_writer = {}, bool activity_published = true)
       : PeerNode("manyforge_fake_controller_manager"),
         controller_(std::move(controller)), hardware_(std::move(hardware)),
         jtc_(jtc), reset_writer_(std::move(reset_writer)) {
     manager_ = manager;
+    activity_publication_enabled_ = activity_published;
     activity_ = node()->create_publisher<controller_manager_msgs::msg::ControllerManagerActivity>(
         manager + "/activity", rclcpp::QoS(1).reliable().transient_local());
     switch_ = node()->create_service<controller_manager_msgs::srv::SwitchController>(

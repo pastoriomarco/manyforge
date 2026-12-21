@@ -572,6 +572,66 @@ TEST(EventHistorian, ClockRegressionsAreNotConfusedWithDelayedOtherOwnersOrOldEv
   EXPECT_TRUE(store.Read(6)->wall_clock_regressed); // late predecessor proves successor's uncertainty
 }
 
+// A Program Reset outcome and a batch's lost records carry no time of their
+// own: the Manager stamps them on the host's raw CLOCK_MONOTONIC (the
+// Runner's clock, here 41 h of uptime) and files them under the Runner's
+// clock owner. A later Headless row (its own event clock, seconds since its
+// process started) is another clock and never marks them regressed.
+TEST(EventHistorian, RunnerRecordsStampedByTheManagerAreNotRegressedByHeadlessRows) {
+  TemporaryDirectory directory;
+  SqliteEventHistoryStore store(directory.path(), kStart);
+  const auto events_of = [](const CanonicalValue &record, const std::int64_t now_ns,
+                            const std::int64_t now_utc_ns) {
+    const auto message = test::P4RecordMessage(record);
+    return ProgramRecordEvents(test::P4RecordOf(message), kStart, now_ns, now_utc_ns,
+                               [](const std::string &code, const std::string &text) {
+                                 throw std::logic_error(code + ": " + text);
+                               });
+  };
+  using Object = CanonicalValue::Object;
+  const CanonicalValue reset(Object{
+      {"outcome", CanonicalValue("succeeded")},
+      {"reset", CanonicalValue(Object{{"reload_initial_scene", CanonicalValue(true)},
+                                      {"reset_robot_position", CanonicalValue(false)},
+                                      {"reset_stored_values", CanonicalValue(false)},
+                                      {"program_run_id", CanonicalValue(nullptr)},
+                                      {"program_revision", CanonicalValue(nullptr)},
+                                      {"applied_record_digest", CanonicalValue(nullptr)},
+                                      {"scene_revision_id", CanonicalValue(nullptr)},
+                                      {"scene_content_hash", CanonicalValue(nullptr)},
+                                      {"cause_code", CanonicalValue(nullptr)}})},
+      {"schema_version", CanonicalValue("manyforge.program_reset_outcome.v1")}});
+  const CanonicalValue lost(Object{
+      {"application_start_id", CanonicalValue(kStart)},
+      {"attempts", CanonicalValue(CanonicalValue::Array{})},
+      {"lost_since_last_batch",
+       CanonicalValue(Object{{"count", CanonicalValue(2.0)},
+                             {"first_lost_utc_ns", CanonicalValue("1797760800000000000")},
+                             {"last_lost_utc_ns", CanonicalValue("1797760800500000000")}})},
+      {"run_events", CanonicalValue(CanonicalValue::Array{})},
+      {"schema_version", CanonicalValue("manyforge.program_node_attempt_batch.v5")}});
+  constexpr std::int64_t kUptimeNs = 149690091494874LL;
+  auto stamped = events_of(reset, kUptimeNs, Utc("2026-12-20T10:00:00Z"));
+  auto lost_events = events_of(lost, kUptimeNs + 1'000'000'000LL, Utc("2026-12-20T10:00:01Z"));
+  ASSERT_EQ(stamped.size(), 1U);
+  ASSERT_EQ(lost_events.size(), 1U);
+  EXPECT_EQ(stamped.front().event_type, "program_reset_finished");
+  EXPECT_EQ(lost_events.front().event_type, "historian_records_lost");
+  (void)store.Append(std::move(stamped.front()));
+  (void)store.Append(std::move(lost_events.front()));
+  // Headless's History export audit, two seconds later on its own clock.
+  (void)store.Append(MakeHistorianEvent(
+      "manyforge.headless", "history_exported", "INFO", 39784451978LL, Utc("2026-12-20T10:00:02Z"),
+      CanonicalValue(Object{{"clock_owner", CanonicalValue("headless:" + kStart)}})));
+  // The Runner's own records are stamped on the same host clock under the
+  // same owner, so the two Manager-stamped rows share their domain.
+  EXPECT_EQ(store.Read(1U)->clock_owner, "program_runner:" + kStart);
+  EXPECT_EQ(store.Read(2U)->clock_owner, "program_runner:" + kStart);
+  EXPECT_EQ(store.Read(3U)->clock_owner, "headless:" + kStart);
+  for (const std::uint64_t sequence : {1U, 2U, 3U})
+    EXPECT_FALSE(store.Read(sequence)->wall_clock_regressed) << sequence;
+}
+
 TEST(EventHistorian, DetailReadsMaximumLegalPrimaryKeyWithoutArithmetic) {
   TemporaryDirectory directory;
   const auto path = SqliteEventHistoryStore::DatabasePath(directory.path());

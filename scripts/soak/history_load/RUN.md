@@ -56,8 +56,20 @@ historian-side arrivals (accepted + overflow), not producer demand; health is sa
 before/after the run POST, then every 0.1 s for the first second.
 
 A 1-minute dry run first: `--minutes 1 --out $OUT/dry`. Output: `summary.txt`
-(PASS/FAIL per criterion and phase), `summary.json`, `samples-<phase>.jsonl`
+(PASS/FAIL/UNJUDGED per criterion and phase), `summary.json`, `samples-<phase>.jsonl`
 (bounded, `--max-output-mb`, default 20). Exit 0 = PASS.
+
+After Reset and drain, the gate checks evidence from the phase's application
+start and Program run. It checks repeated successful full attempts
+of both `clamp_on` and `clamp_off` for writes. For the wait loop it looks for
+a positive `wait_part` success count in `program_node_counts`. The initial
+input read and first successful wait alone cannot establish repetition.
+Overlapping reads count each sequence once.
+
+The count window lasts five seconds. A shorter diagnostic without enough
+evidence is UNJUDGED. A failure such as overflow still fails the phase.
+Record rates describe History traffic. A single count row can represent
+many attempts, so these rates do not measure Program iterations per second.
 
 Keep the cell's log for a FAIL (bounded):
 `docker logs --timestamps "$CELL" 2>&1 | tail -c 512M > "$OUT/cell.log"`.

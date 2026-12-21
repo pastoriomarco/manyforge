@@ -105,7 +105,7 @@ struct RobotController final : manyforge::roboplan_backend::AdapterTransportCons
   xarm::XArmVendorSettings settings;
   xarm::XArmRobotController parts;
   std::string driver_namespace;
-  std::string controller_manager;
+  xarm::XArmPluginControllers::ControllerSwitchClient controller_switch;
   std::weak_ptr<Owner> transport_owner;
   mutable std::mutex mutex;
 
@@ -157,7 +157,7 @@ struct RobotController final : manyforge::roboplan_backend::AdapterTransportCons
     next->io = std::make_shared<xarm::XArmIoStatesTransport>(
         *ros.node, driver_namespace, *clock, parts.owner, &ros);
     next->plugin = std::make_shared<xarm::XArmPluginControllers>(
-        *ros.node, driver_namespace, controller_manager, &ros);
+        *ros.node, driver_namespace, controller_switch, &ros);
     return next;
   }
   bool Validate(const std::shared_ptr<void> &staged) const override {
@@ -214,9 +214,13 @@ std::shared_ptr<RobotController> make_robot_controller(const ComponentAdapterCon
   robot_controller->clock = context.clock;
   robot_controller->transport_owner = context.ros_entity_owner;
   robot_controller->driver_namespace = context.ros_namespace + "/xarm";
-  robot_controller->controller_manager =
-      context.ros_namespace + "/" +
-      std::string(manyforge::roboplan_backend::kControllerManagerNodeName);
+  // The switch client of the connection's running controller manager: each
+  // start of the launch (a driver restart too) has its own manager name.
+  if (context.ros2_control)
+    robot_controller->controller_switch = [handle = std::weak_ptr(context.ros2_control)] {
+      const auto locked = handle.lock();
+      return locked ? locked->ControllerSwitchClient() : nullptr;
+    };
   robot_controller->settings = value_or_throw(xarm::load_xarm_vendor_settings(vendor_dir()));
   // The callbacks are used only while constructing the family entities. The
   // retirement handle does not retain the transport owner.
@@ -266,7 +270,7 @@ std::shared_ptr<RobotController> make_robot_controller(const ComponentAdapterCon
                                         })
                                   : std::function<std::optional<core::ActionResult>(
                                         core::ComponentAction, std::stop_token)>{},
-                              robot_controller->controller_manager,
+                              robot_controller->controller_switch,
                               context.ros2_control ? std::function<bool()>([handle = std::weak_ptr(context.ros2_control)] {
                                 const auto locked = handle.lock();
                                 return locked && locked->ControllerLoadEnded();

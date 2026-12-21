@@ -1,5 +1,6 @@
 """The session's ROS configuration, generated once at start-up (OD-672)."""
 import json
+import shlex
 import os
 import subprocess
 from pathlib import Path
@@ -27,6 +28,11 @@ def _listed(monkeypatch, middleware="fast_dds", hosts=("192.168.10.7",), local=(
 
 def _json(path):
     return json.loads(Path(path).read_text())
+
+
+def _override(text):
+    """ZENOH_CONFIG_OVERRIDE as key path -> value (rmw_zenoh: `key=json5;...`)."""
+    return {key: json.loads(value) for key, value in (item.split("=", 1) for item in text.split(";"))}
 
 
 # -- the site's `ros` section --------------------------------------------------------------------------------------
@@ -97,12 +103,19 @@ def test_this_host_generates_loopback_only(tmp_path, middleware):
     assert result.environment["ROS_AUTOMATIC_DISCOVERY_RANGE"] == "SYSTEM_DEFAULT"
     assert result.starts_router == (middleware == "zenoh")
     if middleware == "zenoh":
-        router = _json(result.environment["ZENOH_ROUTER_CONFIG_URI"])
-        assert router["listen"]["endpoints"] == ["tcp/127.0.0.1:7447"]
-        assert router["connect"]["endpoints"] == []
-        assert (tmp_path / "router.env").read_text().splitlines() == [
-            "RMW_IMPLEMENTATION=rmw_zenoh_cpp", "ROS_DOMAIN_ID=5", "ROS_AUTOMATIC_DISCOVERY_RANGE=SYSTEM_DEFAULT",
-            "ZENOH_ROUTER_CONFIG_URI=/tmp/manyforge-discovery/router.json"]
+        router_env = (tmp_path / "router.env").read_text().splitlines()
+        assert router_env[:3] == [
+            "RMW_IMPLEMENTATION=rmw_zenoh_cpp", "ROS_DOMAIN_ID=5", "ROS_AUTOMATIC_DISCOVERY_RANGE=SYSTEM_DEFAULT"]
+        assert len(router_env) == 4 and router_env[3].startswith("ZENOH_CONFIG_OVERRIDE=")
+        # Only these keys: rmw_zenoh's own default configuration keeps everything else (timestamping).
+        assert _override(router_env[3].split("=", 1)[1]) == {
+            "scouting/multicast/enabled": False, "transport/shared_memory/enabled": False, "mode": "router",
+            "listen/endpoints": ["tcp/127.0.0.1:7447"], "connect/endpoints": []}
+        assert _override(result.environment["ZENOH_CONFIG_OVERRIDE"]) == {
+            "scouting/multicast/enabled": False, "transport/shared_memory/enabled": False, "mode": "client",
+            "connect/endpoints": ["tcp/127.0.0.1:7447"]}
+        assert not {"ZENOH_ROUTER_CONFIG_URI", "ZENOH_SESSION_CONFIG_URI"} & set(result.environment)
+        assert not list(tmp_path.glob("*.json5")) and not (tmp_path / "client.json").exists()
     elif middleware == "fast_dds":
         profile = Path(result.environment["FASTDDS_DEFAULT_PROFILES_FILE"]).read_text()
         assert "<useBuiltinTransports>false</useBuiltinTransports>" in profile
@@ -181,12 +194,14 @@ def test_listed_hosts_generates_peer_mode_and_one_kit_per_host(tmp_path, monkeyp
         assert [e.attrib["Address"] for e in profile.iterfind(".//{*}Peer")] == [
             "192.168.10.7", "192.168.10.2", "192.168.10.9"]
     else:
-        assert 'export ZENOH_SESSION_CONFIG_URI="$kit/client.json"' in lines
-        assert 'export ZENOH_ROUTER_CONFIG_URI="$kit/router.json"' in lines
-        router = _json(kit / "router.json")
-        assert router["listen"]["endpoints"] == ["tcp/127.0.0.1:7447", "tcp/192.168.10.7:7447"]
-        assert router["connect"]["endpoints"] == ["tcp/192.168.10.2:7447", "tcp/192.168.10.9:7447"]
-        assert _json(kit / "client.json")["connect"]["endpoints"] == ["tcp/127.0.0.1:7447"]
+        session = next(line for line in lines if line.startswith("export ZENOH_CONFIG_OVERRIDE="))
+        assert _override(shlex.split(session.split("=", 1)[1])[0])["connect/endpoints"] == ["tcp/127.0.0.1:7447"]
+        command = shlex.split(next(line for line in lines if "rmw_zenohd" in line).removeprefix("#"))
+        assert command[1:] == ["ros2", "run", "rmw_zenoh_cpp", "rmw_zenohd"]
+        router = _override(command[0].removeprefix("ZENOH_CONFIG_OVERRIDE="))
+        assert router["listen/endpoints"] == ["tcp/127.0.0.1:7447", "tcp/192.168.10.7:7447"]
+        assert router["connect/endpoints"] == ["tcp/192.168.10.2:7447", "tcp/192.168.10.9:7447"]
+        assert sorted(path.name for path in kit.iterdir()) == ["ros.env.sh"]
     assert all(path.stat().st_mode & 0o777 == 0o400 for path in kit.iterdir())
 
 
@@ -223,11 +238,11 @@ def test_dual_stack_names_use_ipv4_and_aliases_collapse(tmp_path, monkeypatch):
 
 def test_zenoh_router_connects_to_listed_routers_and_sessions_use_local_router(tmp_path, monkeypatch):
     result = discovery.configure(_listed(monkeypatch, "zenoh"), {}, tmp_path)
-    router = _json(tmp_path / "router.json")
-    session = _json(tmp_path / "client.json")
-    assert router["listen"]["endpoints"] == ["tcp/127.0.0.1:7447", "tcp/192.168.10.2:7447"]
-    assert router["connect"]["endpoints"] == ["tcp/192.168.10.7:7447#iface=eth0"]
-    assert session["connect"]["endpoints"] == ["tcp/127.0.0.1:7447"]
+    router = _override(result.router_override)
+    session = _override(result.environment["ZENOH_CONFIG_OVERRIDE"])
+    assert router["listen/endpoints"] == ["tcp/127.0.0.1:7447", "tcp/192.168.10.2:7447"]
+    assert router["connect/endpoints"] == ["tcp/192.168.10.7:7447#iface=eth0"]
+    assert session["connect/endpoints"] == ["tcp/127.0.0.1:7447"]
     assert result.starts_router
 
 
@@ -244,11 +259,11 @@ def test_hosts_of_no_common_family_or_link_local_only_are_refused(tmp_path, monk
 
 def test_global_ipv6_hosts_skip_link_local_interface_addresses(tmp_path, monkeypatch):
     setting = _listed(monkeypatch, "zenoh", hosts=("2001:db8::7",), local=("192.168.10.2", "fe80::2", "2001:db8::2"))
-    discovery.configure(setting, {}, tmp_path)
-    router = _json(tmp_path / "router.json")
-    assert router["listen"]["endpoints"] == ["tcp/127.0.0.1:7447", "tcp/[2001:db8::2]:7447"]
-    assert router["connect"]["endpoints"] == ["tcp/[2001:db8::7]:7447#iface=eth0"]
-    assert _json(tmp_path / "client.json")["connect"]["endpoints"] == ["tcp/127.0.0.1:7447"]
+    result = discovery.configure(setting, {}, tmp_path)
+    router = _override(result.router_override)
+    assert router["listen/endpoints"] == ["tcp/127.0.0.1:7447", "tcp/[2001:db8::2]:7447"]
+    assert router["connect/endpoints"] == ["tcp/[2001:db8::7]:7447#iface=eth0"]
+    assert _override(result.environment["ZENOH_CONFIG_OVERRIDE"])["connect/endpoints"] == ["tcp/127.0.0.1:7447"]
 
 
 def test_an_interface_without_an_address_of_the_hosts_family_is_refused(tmp_path, monkeypatch):
@@ -410,7 +425,7 @@ def test_manual_variables_override_a_missing_site_interface(tmp_path, monkeypatc
 @pytest.mark.parametrize(("middleware", "variable", "mount_value"), [
     ("fast_dds", "FASTDDS_DEFAULT_PROFILES_FILE", "/tmp/manyforge-discovery/fastdds.xml"),
     ("cyclone_dds", "CYCLONEDDS_URI", "file:///tmp/manyforge-discovery/cyclonedds.xml"),
-    ("zenoh", "ZENOH_SESSION_CONFIG_URI", "/tmp/manyforge-discovery/client.json"),
+    ("zenoh", "ZENOH_CONFIG_OVERRIDE", None),
 ])
 def test_containers_use_owner_only_current_session_files(tmp_path, middleware, variable, mount_value):
     directory = tmp_path / "current" / "ros-discovery"
@@ -418,7 +433,9 @@ def test_containers_use_owner_only_current_session_files(tmp_path, middleware, v
     generated = discovery.configure(RosSetting(middleware, 42, "this_host"), {}, directory)
     client = {
         "RMW_IMPLEMENTATION": RMW[middleware], "ROS_DOMAIN_ID": "42",
-        "ROS_AUTOMATIC_DISCOVERY_RANGE": "SYSTEM_DEFAULT", variable: mount_value,
+        "ROS_AUTOMATIC_DISCOVERY_RANGE": "SYSTEM_DEFAULT",
+        # Zenoh's setting is a value, the same in every process; the DDS ones name a mounted file.
+        variable: mount_value or generated.environment[variable],
     }
     assert _json(directory / "environment.json") == client
     components = _json(directory / "component-environment.json")
@@ -429,7 +446,8 @@ def test_containers_use_owner_only_current_session_files(tmp_path, middleware, v
         assert components == client
     assert set(components) <= set(discovery.CONTAINER_VARIABLES)
     assert all(path.stat().st_mode & 0o777 == 0o400 for path in directory.iterdir() if path.is_file())
-    assert str(directory) in generated.environment[variable]
+    if mount_value:
+        assert str(directory) in generated.environment[variable]
     assert str(tmp_path) not in json.dumps(components)
 
 
@@ -515,7 +533,7 @@ def test_generated_profiles_request_4_mib_socket_buffers(tmp_path):
 
 
 @pytest.mark.parametrize("middleware, rmem, wmem, noted", [
-    ("fast_dds", 212992, 4194304, True), ("cyclone_dds", 4194304, 212992, True),
+    ("fast_dds", 212992, 4194304, True), ("cyclone_dds", 212992, 4194304, True), ("cyclone_dds", 4194304, 212992, False),
     ("fast_dds", 4194304, 8388608, False), ("zenoh", 212992, 212992, False)])
 def test_small_host_udp_buffers_are_noted_at_start_up(tmp_path, middleware, rmem, wmem, noted):
     limits = tmp_path / "net-core"
@@ -526,7 +544,8 @@ def test_small_host_udp_buffers_are_noted_at_start_up(tmp_path, middleware, rmem
         result = discovery.configure(RosSetting(middleware, 5, choice), {}, tmp_path / choice, host_limits=limits)
         assert ("Host UDP buffers are small" in result.summary()) == noted
     if noted:
-        assert f"net.core.rmem_max={rmem}" in result.summary() or f"net.core.wmem_max={wmem}" in result.summary()
+        assert (f"net.core.rmem_max={rmem}" in result.summary()) == (rmem < 4194304)
+        assert (f"net.core.wmem_max={wmem}" in result.summary()) == (wmem < 4194304 and middleware == "fast_dds")
         assert "DEVELOPMENT_WORKBENCH.md#host-udp-buffers" in result.summary()
     absent = discovery.configure(RosSetting(), {}, tmp_path / "x", host_limits=tmp_path / "missing")
     assert "Host UDP buffers" not in absent.summary()

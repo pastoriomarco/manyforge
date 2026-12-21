@@ -1,9 +1,9 @@
 {
   "component": "manyforge.program_runner",
-  "event_id": "event-6996a454600b0a4e0e7cefd19c2ce2de",
+  "event_id": "event-3a5ba410962bde6538fb3733e6474674",
   "event_type": "program_node_counts",
-  "occurred_at_ns": "105700000000",
-  "occurred_at_wall": "2026-11-18T11:08:25.700000000Z",
+  "occurred_at_ns": "105800000000",
+  "occurred_at_wall": "2026-11-18T11:08:25.800000000Z",
   "payload": {
     "application_start_id": "3f9a0000000000a1",
     "clock_owner": "program_runner:3f9a0000000000a1",
@@ -11,23 +11,23 @@
     "nodes": [
       {
         "failed": 1,
-        "first_finished_ns": "100200000000",
-        "first_finished_wall": "2026-11-18T11:08:20.200000000Z",
-        "last_finished_ns": "100700000000",
-        "last_finished_wall": "2026-11-18T11:08:20.700000000Z",
+        "first_finished_ns": "100400000000",
+        "first_finished_wall": "2026-11-18T11:08:20.400000000Z",
+        "last_finished_ns": "100800000000",
+        "last_finished_wall": "2026-11-18T11:08:20.800000000Z",
         "node_id": "logic.check_condition",
         "node_instance_id": "check_ready",
-        "succeeded": 3
+        "succeeded": 2
       },
       {
         "failed": 0,
-        "first_finished_ns": "100100000000",
-        "first_finished_wall": "2026-11-18T11:08:20.100000000Z",
+        "first_finished_ns": "100300000000",
+        "first_finished_wall": "2026-11-18T11:08:20.300000000Z",
         "last_finished_ns": "100500000000",
         "last_finished_wall": "2026-11-18T11:08:20.500000000Z",
         "node_id": "logic.set_value",
         "node_instance_id": "count_up",
-        "succeeded": 3
+        "succeeded": 2
       }
     ],
     "part": 1,
@@ -37,13 +37,13 @@
     "schema_version": "manyforge.program_node_counts.v1",
     "totals": {
       "failed": 1,
-      "succeeded": 6
+      "succeeded": 4
     },
     "window": {
       "from_ns": "100000000000",
       "from_wall": "2026-11-18T11:08:20.000000000Z",
-      "to_ns": "105700000000",
-      "to_wall": "2026-11-18T11:08:25.700000000Z"
+      "to_ns": "105800000000",
+      "to_wall": "2026-11-18T11:08:25.800000000Z"
     }
   },
   "schema_version": "manyforge.historian_event.v3",

@@ -41,14 +41,14 @@ MANUAL_VARIABLES = (
 # Manual variables whose value is the setting itself (no file on this host):
 # they reach the component containers unchanged.
 MANUAL_VALUES = ("ROS_AUTOMATIC_DISCOVERY_RANGE", "ROS_STATIC_PEERS",
-                 "ROS_DISCOVERY_SERVER", "ROS_SUPER_CLIENT")
+                 "ROS_DISCOVERY_SERVER", "ROS_SUPER_CLIENT", "ZENOH_CONFIG_OVERRIDE")
 # The ROS settings a container gets; the container starter applies only these
 # (manyforge_container_starter.starter.ROS_ENVIRONMENT, kept equal).
 CONTAINER_VARIABLES = ("RMW_IMPLEMENTATION", "ROS_DOMAIN_ID", *MANUAL_VALUES,
-                       "FASTDDS_DEFAULT_PROFILES_FILE", "CYCLONEDDS_URI", "ZENOH_SESSION_CONFIG_URI")
+                       "FASTDDS_DEFAULT_PROFILES_FILE", "CYCLONEDDS_URI")
 # The container variables that name a file of the session's folder; a container mounts just those files (read-only)
 # under MOUNT (manyforge_container_starter.starter.ROS_FILES, kept equal).
-CONTAINER_FILES = ("FASTDDS_DEFAULT_PROFILES_FILE", "CYCLONEDDS_URI", "ZENOH_SESSION_CONFIG_URI")
+CONTAINER_FILES = ("FASTDDS_DEFAULT_PROFILES_FILE", "CYCLONEDDS_URI")
 MOUNT = Path("/tmp/manyforge-discovery")
 # The session's folder in the runtime state's current session (created by start preparation).
 FOLDER = "ros-discovery"
@@ -255,34 +255,20 @@ def router_listening(pid: int) -> bool:
     return False
 
 
-def _zenoh(directory: Path, local: tuple[str, ...], peers: tuple[str, ...],
-           interface: str | None) -> dict[str, str]:
-    """The router listens on IPv4 loopback (where the clients connect) and on `local`'s other addresses."""
-    common = {
-        "scouting": {"multicast": {"enabled": False}},
-        "transport": {"shared_memory": {"enabled": False}},
+def _zenoh(local: tuple[str, ...], peers: tuple[str, ...], interface: str | None) -> tuple[str, str]:
+    """ZENOH_CONFIG_OVERRIDE for the router and for the sessions: only these keys change rmw_zenoh's own default
+    configurations, which keep what ROS needs (timestamping for transient_local, query timeouts). The router
+    listens on IPv4 loopback (where the clients connect) and on `local`'s other addresses."""
+    common = {"scouting/multicast/enabled": False, "transport/shared_memory/enabled": False}
+    router = {
+        **common, "mode": "router",
+        "listen/endpoints": [_tcp(address, ZENOH_PORT) for address in dict.fromkeys((LOOPBACK[4], *local))],
+        "connect/endpoints": [_tcp(address, ZENOH_PORT) + (f"#iface={interface}" if interface else "")
+                              for address in peers],
     }
-    configs = {
-        "ZENOH_ROUTER_CONFIG_URI": {
-            **common, "mode": "router",
-            "listen": {"endpoints": [_tcp(address, ZENOH_PORT) for address in dict.fromkeys((LOOPBACK[4], *local))]},
-            "connect": {"endpoints": [
-                _tcp(address, ZENOH_PORT) + (f"#iface={interface}" if interface else "")
-                for address in peers
-            ]},
-        },
-        "ZENOH_SESSION_CONFIG_URI": {
-            **common, "mode": "client",
-            "connect": {"endpoints": [_tcp(LOOPBACK[4], ZENOH_PORT)]},
-        },
-    }
-    result = {}
-    for key, config in configs.items():
-        path = directory / f"{config['mode']}.json"
-        path.write_text(json.dumps(config), encoding="utf-8")
-        path.chmod(0o400)
-        result[key] = str(path)
-    return result
+    session = {**common, "mode": "client", "connect/endpoints": [_tcp(LOOPBACK[4], ZENOH_PORT)]}
+    return tuple(";".join(f"{key}={json.dumps(value, separators=(',', ':'))}" for key, value in config.items())
+                 for config in (router, session))
 
 
 def _write(path: Path, text: str) -> str:
@@ -326,6 +312,7 @@ class Discovery:
     starts_router: bool = False
     shipped_default: bool = False
     host_note: str = ""
+    router_override: str = ""
 
     def summary(self) -> str:
         status = self.status
@@ -355,11 +342,12 @@ class Discovery:
 
 
 def host_buffer_note(rmw: str, limits: Path = Path("/proc/sys/net/core")) -> str:
-    """A start-up note when the host's UDP socket buffer limits are below SOCKET_BUFFER (DDS only)."""
+    """A start-up note when the host's UDP socket buffer limits are below SOCKET_BUFFER (DDS only; Cyclone: receive limit only)."""
     if rmw == "rmw_zenoh_cpp":
         return ""
     small = []
-    for name in ("rmem_max", "wmem_max"):
+    # Cyclone sets only a receive buffer; Fast DDS sets both.
+    for name in ("rmem_max",) if rmw == "rmw_cyclonedds_cpp" else ("rmem_max", "wmem_max"):
         try:
             value = int((limits / name).read_text(encoding="ascii"))
         except (OSError, ValueError):
@@ -413,12 +401,11 @@ def _peer_kit(directory: Path, host: str, rmw: str, domain: str, own: tuple[str,
         files["CYCLONEDDS_URI"] = "cyclonedds.xml"
         router = ""
     else:
-        _zenoh(directory, own, seeds, None)
-        files.update(ZENOH_ROUTER_CONFIG_URI="router.json", ZENOH_SESSION_CONFIG_URI="client.json")
+        router_override, session_override = _zenoh(own, seeds, None)
         router = ("# Zenoh: run this machine's router once (it connects to the cell's router):\n"
-                  "#   ros2 run rmw_zenoh_cpp rmw_zenohd\n")
+                  f"#   ZENOH_CONFIG_OVERRIDE={shlex.quote(router_override)} ros2 run rmw_zenoh_cpp rmw_zenohd\n")
     lines = [
-        f"# ManyForge ROS peer kit for {host}, written when the cell started (OD-672).",
+        f"# ManyForge ROS peer kit for {host}, written when the cell started.",
         "# Copy this folder to that machine and, in every ROS shell there, after the ROS setup:",
         "#   source <folder>/ros.env.sh",
         "# It is valid until the cell restarts with another middleware, domain or host list.",
@@ -428,6 +415,7 @@ def _peer_kit(directory: Path, host: str, rmw: str, domain: str, own: tuple[str,
         f"export RMW_IMPLEMENTATION={rmw}",
         f"export ROS_DOMAIN_ID={domain}",
         "export ROS_AUTOMATIC_DISCOVERY_RANGE=SYSTEM_DEFAULT",
+        *([f"export ZENOH_CONFIG_OVERRIDE={shlex.quote(session_override)}"] if rmw == "rmw_zenoh_cpp" else []),
         *(f'export {name}="{"file://" if name == "CYCLONEDDS_URI" else ""}$kit/{file}"'
           for name, file in files.items()),
         "unset kit",
@@ -454,8 +442,8 @@ def _session_files(discovery: Discovery) -> None:
     if discovery.starts_router:
         router = {name: environment[name] for name in
                   ("RMW_IMPLEMENTATION", "ROS_DOMAIN_ID", "ROS_AUTOMATIC_DISCOVERY_RANGE") if name in environment}
-        if "ZENOH_ROUTER_CONFIG_URI" in environment:
-            router["ZENOH_ROUTER_CONFIG_URI"] = str(MOUNT / "router.json")
+        if discovery.router_override:
+            router["ZENOH_CONFIG_OVERRIDE"] = discovery.router_override
         _write(directory / "router.env", "".join(f"{name}={value}\n" for name, value in router.items()))
 
 
@@ -557,6 +545,7 @@ def configure(
     seeds = (loopback, *peers)
     variables["ROS_AUTOMATIC_DISCOVERY_RANGE"] = "SYSTEM_DEFAULT"
     starts_router = False
+    router_override = ""
     if rmw == FAST_DDS:
         variables["FASTDDS_DEFAULT_PROFILES_FILE"] = _write_xml(directory / "fastdds.xml", _fast_dds(local, seeds))
         _write_xml(directory / "fastdds-components.xml", _fast_dds(local, seeds, shared_memory=True))
@@ -567,13 +556,14 @@ def configure(
         _write_xml(path, _cyclone(own or (loopback,), peers, family))
         variables["CYCLONEDDS_URI"] = path.as_uri()
     else:
-        variables.update(_zenoh(directory, own, peers, interface))
+        router_override, variables["ZENOH_CONFIG_OVERRIDE"] = _zenoh(own, peers, interface)
         starts_router = True
     for name, addresses in resolved.items():
         others = tuple(address for address in peers if address not in addresses)
         kit = _kit_name(name)
         _peer_kit(directory / PEER_KITS / kit, name, rmw, domain, addresses, (*own, *others))
         status["peer_kits"].append(kit)
-    discovery = Discovery(status, variables, directory, starts_router=starts_router, host_note=host_note)
+    discovery = Discovery(status, variables, directory, starts_router=starts_router, host_note=host_note,
+                          router_override=router_override)
     _session_files(discovery)
     return discovery

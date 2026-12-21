@@ -11,7 +11,7 @@
   "vectors": [
     {
       "file": "manyforge_link_schema/test/fixtures/history/history-event.program-node-counts.json",
-      "sha256": "sha256:58c82b1cd7d52833359bbdca51d85fe3d77c0dad2223df0ff934c7f2f04d579f",
+      "sha256": "sha256:4be3eaca3c06c6c76556a8a56c1e0be409346b2d87f70c6d9af83844b5797aaf",
       "producer": "manyforge_headless/src/history_records.cpp ProgramNodeCountsEvent (via generate_program_history_fixtures)",
       "manifest": "manyforge_composer/tests/fixtures/program_history_producer_manifest.json",
       "arm": "node_counts_v5",
@@ -19,7 +19,7 @@
     },
     {
       "file": "manyforge_link_schema/test/fixtures/history/history-event.program-flight-recorder.json",
-      "sha256": "sha256:7a0eec0fa9f57d7f4879cea623ae0818b78e7f1f2a0746e3248a307d5b5ef89f",
+      "sha256": "sha256:1367b5d34f12401bd1d60412e16a6d89b924dd1bdfc0f65eb87eb9c1171394d8",
       "producer": "manyforge_headless/src/history_records.cpp ProgramFlightRecorderEvent (via generate_program_history_fixtures)",
       "manifest": "manyforge_composer/tests/fixtures/program_history_producer_manifest.json",
       "arm": "flight_recorder_v5",

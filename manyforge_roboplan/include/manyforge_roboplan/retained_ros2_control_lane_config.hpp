@@ -97,7 +97,15 @@ retained_ros2_control_armless_robot_controllers(
 
 /// Shared JTC wiring and Stop policy of every ros2_control lane (Mock,
 /// Isaac, Real). Lane builders still own their validation, cancellation
-/// bounds and gripper configuration.
+/// bounds and gripper configuration. The controllers' manager stays unnamed
+/// here: the execution host names it after the started launch occurrence
+/// (`bind_started_controller_manager`).
+/// Bind a configuration's arm and gripper controllers to the controller
+/// manager of the started launch occurrence
+/// (`ControllerLaunchProcess::controller_manager`), the one source of its name.
+void bind_started_controller_manager(RetainedRos2ControlBackendConfig &config,
+                                     const std::string &controller_manager);
+
 [[nodiscard]] RetainedRos2ControlBackendConfig make_ros2_control_jtc_config(
     const std::string &runtime_namespace, std::string_view arm_controller_name,
     std::string_view hardware_component_name,
@@ -138,7 +146,6 @@ void configure_retained_mock_gripper_action(
     const ModelLaneRow& row,
     const ControllerLaunchArtifacts& artifacts,
     std::string_view runtime_namespace,
-    const std::string& controller_manager,
     std::size_t controller_index = 0U);
 
 /// The ROS execution configuration of a Mock component from its model lane

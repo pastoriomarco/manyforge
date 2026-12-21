@@ -16,6 +16,7 @@
 #include <thread>
 #include <vector>
 #include <controller_manager_msgs/msg/controller_manager_activity.hpp>
+#include <controller_manager_msgs/srv/switch_controller.hpp>
 
 #include <manyforge_core/component_stream_health.hpp>
 #include <manyforge_core/configured_robot_measured_state.hpp>
@@ -76,7 +77,8 @@ struct RetainedRos2ControlSwitchResult final {
 /// profile facts).
 struct RetainedRos2ControlArmController final {
   /// Absolute controller-manager node name: its `switch_controller` service
-  /// and `~/activity` topic.
+  /// and `~/activity` topic. The started launch occurrence's
+  /// (`ControllerLaunchProcess::controller_manager`, `.../controller_manager_g<N>`).
   std::string controller_manager;
   /// The trajectory controller's name inside that controller manager.
   std::string controller_name;
@@ -635,11 +637,26 @@ public:
                                std::chrono::steady_clock::duration span,
                                std::shared_ptr<core::IScheduler> scheduler);
   /// Driver restart: the restarted occurrence's `load` state, started at
-  /// `started_at`, within the installed span. Its load starts only after a
-  /// controller-manager report newer than `started_at` (OD-620 (5)). Nothing
-  /// without an installed launch.
+  /// `started_at`, within the installed span, and its own
+  /// `controller_manager` (`ControllerLaunchProcess::controller_manager`):
+  /// every controller-manager client and subscription of this handle binds to
+  /// it, so the stopped manager is never taken for it. The new endpoints and
+  /// the occurrence are published together; its load starts only after an
+  /// activity report received on the new manager's `/activity` (OD-620 (5)).
+  /// Nothing without an installed launch. A load this handle began for the
+  /// stopped occurrence ends `ros2_control_handle_retired`. When the endpoints
+  /// cannot be created (owner closing or faulted: its typed error; a ROS
+  /// creation error: `component_driver_restart_failed` with its text) the
+  /// occurrence is published without endpoints, its load already ended with
+  /// that error, which is then thrown as a TypedError.
   void ReplaceControllerLaunch(std::shared_ptr<ControllerLoadState> load,
-                               std::chrono::steady_clock::time_point started_at);
+                               std::chrono::steady_clock::time_point started_at,
+                               const std::string &controller_manager);
+  /// The `switch_controller` client of the controller manager this handle is
+  /// bound to (its launch's running occurrence); null before `StartBackend`.
+  /// A vendor adapter's own controller switch sends on it.
+  [[nodiscard]] rclcpp::Client<controller_manager_msgs::srv::SwitchController>::SharedPtr
+  ControllerSwitchClient() const;
   /// The installed launch's exit watch: the host registers it on the
   /// launch process (`ControllerLaunchProcess::watch_exit`) at install and
   /// at each restart; the exit then ends a pending or running load at once.
@@ -831,6 +848,29 @@ private:
   void ActivateStagedMachineOwner(const std::shared_ptr<StagedMachineOwner> &stage);
   struct GripperOnlyState;
   class ArmPort;
+  struct ControllerManagerEndpoints;
+  /// The endpoints of one controller-manager occurrence (`occurrence`: their
+  /// callbacks count only while it is `controller_manager_occurrence_`), each
+  /// entity an owner borrow (`retain_entity`). Before start or on the owner.
+  [[nodiscard]] ControllerManagerEndpoints MakeArmControllerManagerEndpoints(
+      ros2_control_execution::Ros2TransportResources &owner, std::uint64_t occurrence,
+      const RetainedRos2ControlArmController &controller,
+      const std::optional<RetainedRos2ControlArmController> &gripper_controller,
+      const std::optional<MockResetPositionTarget> &reset_target,
+      const std::shared_ptr<ros2_control_execution::SelectedRosEndpointFacts> &endpoint_facts,
+      double update_rate_hz);
+  [[nodiscard]] ControllerManagerEndpoints MakeGripperOnlyControllerManagerEndpoints(
+      ros2_control_execution::Ros2TransportResources &owner, std::uint64_t occurrence,
+      const std::string &manager,
+      const std::shared_ptr<ros2_control_execution::SelectedRosEndpointFacts> &endpoint);
+  void SwapControllerManagerEndpointsLocked(ControllerManagerEndpoints &endpoints);
+  /// A callback of the endpoints of `occurrence` counts only while it is the
+  /// bound one (lock-free).
+  [[nodiscard]] bool ControllerManagerOccurrenceCurrent(std::uint64_t occurrence) const noexcept;
+  /// OD-620 (5): an activity message received from `occurrence`'s manager
+  /// (never a matched count or a reset): a relaunched load may start. False
+  /// when `occurrence` is no longer the bound one (the message is ignored).
+  [[nodiscard]] bool NoteControllerManagerReport(std::uint64_t occurrence);
 
   // Test access to the current epoch owner, without exposing it publicly.
   std::shared_ptr<ros2_control_execution::Ros2TransportResources>
@@ -857,7 +897,8 @@ private:
   void ObserveActivity(
       RetainedRos2ControlArmActivity activity,
       std::optional<RetainedRos2ControlArmActivity> gripper_activity = {},
-      const controller_manager_msgs::msg::ControllerManagerActivity *tool_sample = nullptr);
+      const controller_manager_msgs::msg::ControllerManagerActivity *tool_sample = nullptr,
+      std::optional<std::uint64_t> occurrence = std::nullopt);
   [[nodiscard]] core::Result<std::shared_ptr<void>> EnterTransportEffect() const;
   /// Graph refresh stays on the existing NRT Observe/observer path; health
   /// only consumes the maintained endpoint facts.
@@ -897,6 +938,9 @@ private:
   /// readiness is published. The activity report confirms them later.
   void ApplySwitchReply(const std::vector<std::string> &activate,
                         const std::vector<std::string> &deactivate);
+  /// ApplySwitchReply's state change, `mutex_` held (no notification).
+  void ApplySwitchReplyLocked(const std::vector<std::string> &activate,
+                              const std::vector<std::string> &deactivate);
   /// OD-620: one run of the launch load's stepper, on the Lifecycle lane
   /// (`launch_load_wake_`): memory work and at most one non-blocking send.
   void StepControllerLoad();
@@ -910,9 +954,6 @@ private:
   /// The observed state may have changed (activity report, graph event,
   /// a reply): wakes every `WaitObserved` (lock-free).
   void NotifyObservation() const noexcept;
-  /// The controller manager's load, configure and switch services are
-  /// discovered by this handle's clients.
-  [[nodiscard]] bool ControllerLoadServicesReady() const;
   /// OD-644 (removable when the RMW raises an event on a client match): a
   /// pending load, or a lifecycle switch step, waits on a controller-manager
   /// service that is listed in the graph but not ready (not yet matched).
@@ -1119,12 +1160,15 @@ private:
     std::function<void()> remove;
   };
   std::optional<LaunchLoadCall> launch_in_flight_;
-  /// OD-620 (5): a relaunched occurrence (its start) loads only after a
-  /// controller-manager report (sample or matched event) newer than it.
-  std::optional<std::chrono::steady_clock::time_point> launch_relaunched_at_;
-  std::chrono::steady_clock::time_point launch_report_at_{};
   /// This handle began the current occurrence's load (its close awaits it).
   bool launch_claimed_{false};
+  /// OD-620 (5): a relaunched occurrence loads only after an activity report
+  /// received on its own manager's `/activity` (`NoteControllerManagerReport`).
+  bool launch_awaits_report_{false};
+  /// The controller-manager occurrence whose endpoints are (being) bound:
+  /// callbacks of any other occurrence's endpoints are ignored. Written under
+  /// `mutex_`; read lock-free by those callbacks.
+  std::atomic<std::uint64_t> controller_manager_occurrence_{0};
   std::function<void(const core::ExecutionControllerSampleDTO &)>
       sample_observer_;
   /// OD-499 (58) F12: the arm's sample consumer (with a sample observer) and

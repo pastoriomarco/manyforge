@@ -51,7 +51,7 @@ def _remappings(text: str) -> list[tuple[str, str]]:
     return pairs
 
 
-def _controller_parameter_files(controllers_path: Path) -> dict[str, str]:
+def _controller_parameter_files(controllers_path: Path, manager_name: str) -> dict[str, str]:
     """`<controller>.params_file` for every controller the manager block declares.
 
     The controller manager reads it when the host loads that controller; its
@@ -60,10 +60,10 @@ def _controller_parameter_files(controllers_path: Path) -> dict[str, str]:
     document = yaml.safe_load(controllers_path.read_text(encoding="utf-8"))
     managers = [
         block for selector, block in (document or {}).items()
-        if isinstance(selector, str) and selector.rsplit("/", 1)[-1] == "controller_manager"
+        if isinstance(selector, str) and selector.rsplit("/", 1)[-1] == manager_name
     ]
     if len(managers) != 1:
-        raise ValueError("the controllers file must have one controller_manager block")
+        raise ValueError(f"the controllers file must have one {manager_name} block")
     parameters = (managers[0] or {}).get("ros__parameters") or {}
     return {
         f"{name}.params_file": str(controllers_path)
@@ -115,12 +115,15 @@ def launch_setup(context, *args, **kwargs):
             namespace=namespace,
             parameters=[
                 str(controllers_path), *driver_parameters,
-                {"use_sim_time": False, **_controller_parameter_files(controllers_path)},
+                {"use_sim_time": False,
+                 **_controller_parameter_files(controllers_path, manager_name)},
             ],
             remappings=[("~/robot_description", "robot_description"), *remappings],
             output="screen",
             # Name only the manager node: a process-wide name would also rename
-            # a hardware plugin's own nodes (the xArm `ufactory_driver`).
+            # a hardware plugin's own nodes (the xArm `ufactory_driver`). Each
+            # start has its own name (`controller_manager_g<N>`), the name of
+            # its block in the controllers file.
             ros_arguments=[
                 "--disable-external-lib-logs", "-r", f"controller_manager:__node:={manager_name}",
             ],
@@ -136,7 +139,7 @@ def generate_launch_description() -> LaunchDescription:
             DeclareLaunchArgument("robot_description_file"),
             DeclareLaunchArgument("controllers_file"),
             DeclareLaunchArgument("runtime_namespace"),
-            DeclareLaunchArgument("controller_manager_name", default_value="controller_manager"),
+            DeclareLaunchArgument("controller_manager_name"),
             DeclareLaunchArgument("frame_prefix", default_value=""),
             DeclareLaunchArgument("publish_tf", default_value="true"),
             DeclareLaunchArgument("hardware_plugin"),

@@ -290,9 +290,19 @@ W=manyforge-development-workbench   # ./manyforge run: W=manyforge
 ros() { docker exec $W docker-entrypoint.ros-jazzy-full.sh bash -c \
   '. /tmp/manyforge-state/current/ros-discovery/cell.env.sh && exec "$@"' ros "$@"; }
 ros ros2 topic list
-ros ros2 control list_controllers
+ros ros2 node list | grep controller_manager
+ros ros2 control list_controllers -c /manyforge/<component>/controller_manager_g<N>
 ros ros2 action list
 ```
+
+Each start of a component's controller launch (an Apply that starts or
+restarts it, a driver restart) runs its controller manager under a name of its
+own, `/manyforge/<component>/controller_manager_g<N>`, N counting the
+component's starts since the execution host started. The current name is in
+the execution host's log: `manyforge_controller_launch_start ...
+controller_manager=...`. A manager that ended abruptly can still be listed by
+`ros2 node list` for a while (until its DDS lease expires); the highest N is
+the running one.
 
 **Common causes**:
 
@@ -312,13 +322,14 @@ ros ros2 action list
 component's `controller_manager` log says `Waiting for data on robot_description`
 although the description is published.
 
-**Cause**: with Fast DDS or Cyclone DDS, a starting component's discovery burst
-overflows the host's UDP receive buffer (Linux default `net.core.rmem_max`
-212992); the lost announcement is recovered only by the next heartbeat, about
-1 s later. The start-up `ROS:` line notes "Host UDP buffers are small".
+**Likely cause** (consistent with the evidence, not proven): with Fast DDS, a
+starting component's discovery burst overflows the host's UDP receive buffer
+(Linux default `net.core.rmem_max` 212992); the lost endpoint-discovery sample
+is re-sent on Fast DDS's 1 s heartbeat, which fits a wait of about 1.1 s. The
+start-up `ROS:` line notes "Host UDP buffers are small".
 
 **Check**: `nstat -az UdpRcvbufErrors` on the host, before and after a few Applies;
-a growing count confirms it. `sysctl net.core.rmem_max net.core.wmem_max` shows
+a count that grows while components start fits it (it counts the whole host). `sysctl net.core.rmem_max net.core.wmem_max` shows
 the limits.
 
 **Fix**: raise the limits on the host
@@ -430,7 +441,11 @@ by Recover: power-cycle the robot.
 `ExecutorNotifyWaitable::is_ready: Internal error, got index out of range`
 identifies a race in rclcpp 32.0.x during shutdown. ManyForge records no
 fault for this shutdown error. The upstream fix is in rclcpp 33.1.0
-([ros2/rclcpp #3174](https://github.com/ros2/rclcpp/pull/3174)).
+([ros2/rclcpp #3174](https://github.com/ros2/rclcpp/pull/3174)). The next
+start of the component's launch is not affected: its controller manager has
+a name of its own (`controller_manager_g<N>`), so the crashed one, which can
+stay on the ROS graph until its DDS lease expires, never receives its
+requests.
 
 ### I/O device senders gone
 
@@ -513,8 +528,8 @@ overrides it.
 
 ### Everything goes stale for seconds at a time (Jetson NVMe stalls)
 
-**Symptom**: on a Jetson host (seen on an Orin with an NVMe SSD), every
-component, the Manager and the Program state go stale together for several
+**Symptom**: on a Jetson host (seen on an Orin with an NVMe SSD),
+components, the Manager and the Program state can go stale for several
 seconds up to about 30 s; New or Load may be refused meanwhile
 (`manager_projection_unavailable`). The host's kernel log shows
 `nvme nvme0: I/O tag … timeout, completion polled`.
@@ -526,19 +541,21 @@ sent to the controller keeps executing; ManyForge's supervision may be delayed
 while it waits on the disk. The execution host's actions and
 Stops never wait for its operation journal; during a stall its rows, and
 History, appear late. A stall long enough to fill the journal's queue drops
-records: the alarm "Operation records are being lost" shows, History and the
-previous-session report have gaps, and motion is not affected. The alarm
+records: the alarm "Operation records are being lost" shows, and History and
+the previous-session report have gaps. The alarm
 clears by itself when the journal writes again. History's own queue fills the same way: a cell
 that records steadily (for example about 90 records/s) fills it in about
-11 s, and ManyForge then stops operation because the disk is not taking
+11 s, and ManyForge then halts operation because the disk is not taking
 records (`historian_queue_overflow`).
 
 **Steps**:
 
-1. Disable NVMe power saving: add `nvme_core.default_ps_max_latency_us=0` to the
+1. Candidate workaround (NVMe completion timeouts are confirmed; that power
+   saving (APST) causes them is not yet proven): disable NVMe power saving. Add `nvme_core.default_ps_max_latency_us=0` to the
    kernel command line (Jetson: `/boot/extlinux/extlinux.conf`, `APPEND` line)
    and reboot; check with `cat /sys/module/nvme_core/parameters/default_ps_max_latency_us`
-   (it prints `0`) and that `journalctl -k | grep nvme` shows no new timeouts.
+   (it prints `0`) and verify over time that `journalctl -k | grep nvme` shows no new timeouts
+   and the drive's temperature stays acceptable.
    The SSD then stays in its working power states instead of its deep sleep
    states: a few tenths of a watt more at idle and a slightly warmer drive,
    with no effect on its wear (wear comes from writes). The drive throttles

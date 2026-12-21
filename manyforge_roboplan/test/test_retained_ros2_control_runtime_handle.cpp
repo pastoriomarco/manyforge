@@ -96,6 +96,10 @@ public:
   static void RefreshEndpointFacts(RetainedRos2ControlRuntimeHandle &handle) {
     handle.RefreshEndpointFacts();
   }
+  /// One run of the launch load's stepper, as a graph wake posts it.
+  static void StepControllerLoad(RetainedRos2ControlRuntimeHandle &handle) {
+    handle.StepControllerLoad();
+  }
   /// OD-620: the generation of the wake every observed-state wait reads.
   [[nodiscard]] static core::WakeGeneration ObservationGeneration(
       const RetainedRos2ControlRuntimeHandle &handle) {
@@ -2082,7 +2086,8 @@ TEST(RetainedRos2ControlRuntimeHandle, AProcessOnlyOwnersLaunchIsSettlingWithinI
   EXPECT_TRUE(handle->ControllerLaunchSettling());
   // A driver restart re-points it to the restarted launch's own load.
   const auto restarted = std::make_shared<ControllerLoadState>();
-  handle->ReplaceControllerLaunch(restarted, std::chrono::steady_clock::now());
+  handle->ReplaceControllerLaunch(restarted, std::chrono::steady_clock::now(),
+                                  prefix + "/controller_manager_g2");
   EXPECT_TRUE(handle->ControllerLaunchSettling());
   restarted->Finish(false);  // ended: never loaded again
   EXPECT_FALSE(handle->ControllerLaunchSettling());
@@ -4997,7 +5002,9 @@ TEST(Ros2ControlDriverRestartAdapterTest, RecoverReplacesTheLaunchAfterBroadcast
       world.handle, [&](std::stop_token) {
         ++restarts;
         world.manager.SetBroadcasterActive(false);  // also its report, after the replacement
-        world.handle->ReplaceControllerLaunch(replacement, std::chrono::steady_clock::now());
+        // The fake restart keeps its controller manager (and its name).
+        world.handle->ReplaceControllerLaunch(replacement, std::chrono::steady_clock::now(),
+                                              world.prefix + "/controller_manager");
         world.manager.SetActivityPublicationEnabled(true);  // publishes its report
         return core::Result<void>::Ok();
       });
@@ -5324,39 +5331,254 @@ TEST(RetainedRos2ControlRuntimeHandle, TheLaunchExitEndsItsLoadAtOnce) {
   EXPECT_EQ(world.manager.load_history(), std::vector<std::string>{"load:joint_state_broadcaster"});
 }
 
-// OD-620 (5): a relaunched occurrence loads only after a controller-manager
-// report newer than its start, though the services are already discovered.
-TEST(Ros2ControlComponentAdapterTest, ARelaunchLoadsOnlyAfterAFreshControllerManagerReport) {
+// Each start of a launch runs its controller manager under its own name
+// (`controller_manager_g<N>`). A restarted occurrence binds every client and
+// the activity subscription to its new manager: the stopped one, still on the
+// ROS graph with its services listed and its last report latched (as one that
+// ended abruptly stays until its DDS lease expires), never receives its load
+// and never counts as its manager.
+TEST(Ros2ControlComponentAdapterTest, ARestartedLaunchLoadsIntoItsOwnControllerManagerOnly) {
   ArmWorld world;
   const auto first = std::make_shared<ControllerLoadState>();
   InstallArmLaunch(world, first);
   world.handle->StartBackend();
   ASSERT_TRUE(AwaitLoadState(*first, ControllerLoad::kLoaded));
-  world.manager.SetActivityPublicationEnabled(false);
+  const auto first_loads = world.manager.load_history();
+  ASSERT_FALSE(first_loads.empty());
+  ASSERT_TRUE(fake::WaitUntil([&] { return world.handle->arm_activity().observed; }));
+  const auto restarted = std::make_shared<ControllerLoadState>();
+  const auto started_name = world.prefix + "/controller_manager_g2";
+  world.handle->ReplaceControllerLaunch(restarted, std::chrono::steady_clock::now(),
+                                        started_name);
+  // The stopped manager's report no longer holds.
+  EXPECT_FALSE(world.handle->arm_activity().controller_manager_present);
+  EXPECT_FALSE(world.handle->arm_activity().observed);
+  ASSERT_NE(world.handle->ControllerSwitchClient(), nullptr);
+  EXPECT_EQ(std::string(world.handle->ControllerSwitchClient()->get_service_name()),
+            started_name + "/switch_controller");
+  // While the restarted manager is not up, nothing is sent (the stopped one
+  // still answers on its own name).
+  EXPECT_TRUE(LoadStaysFor(*restarted, std::chrono::milliseconds(300)));
+  EXPECT_EQ(restarted->load(), ControllerLoad::kPending);
+  EXPECT_EQ(world.manager.load_history(), first_loads);
+  fake::FakeControllerManager started(started_name, "arm_controller", "TestSystem", &world.jtc);
+  ASSERT_TRUE(AwaitLoadState(*restarted, ControllerLoad::kLoaded));
+  EXPECT_EQ(started.load_history(), first_loads);
+  EXPECT_EQ(world.manager.load_history(), first_loads);
+  EXPECT_TRUE(fake::WaitUntil([&] {
+    const auto activity = world.handle->arm_activity();
+    return activity.controller_manager_present && activity.observed;
+  }));
+  EXPECT_EQ(started.load_history(), first_loads);
+}
+
+// OD-620 (5): a relaunched occurrence loads only after an activity report
+// received on its own manager's `/activity`, though its services are already
+// discovered and its subscription matched; a report of the stopped manager
+// never opens it.
+TEST(Ros2ControlComponentAdapterTest, ARelaunchLoadsOnlyAfterItsOwnControllerManagersReport) {
+  ArmWorld world;
+  const auto first = std::make_shared<ControllerLoadState>();
+  InstallArmLaunch(world, first);
+  world.handle->StartBackend();
+  ASSERT_TRUE(AwaitLoadState(*first, ControllerLoad::kLoaded));
+  const auto first_loads = world.manager.load_history();
   const auto relaunched = std::make_shared<ControllerLoadState>();
-  // The relaunched controller manager starts with its broadcaster inactive
-  // (its strict activation is the occurrence's last load call); not
-  // published while the reports are off.
-  world.manager.SetBroadcasterActive(false);
-  world.handle->ReplaceControllerLaunch(relaunched, std::chrono::steady_clock::now());
+  const auto started_name = world.prefix + "/controller_manager_g2";
+  world.handle->ReplaceControllerLaunch(relaunched, std::chrono::steady_clock::now(),
+                                        started_name);
+  // Services up, no report yet.
+  fake::FakeControllerManager started(started_name, "arm_controller", "TestSystem", &world.jtc,
+                                      {}, false);
   EXPECT_TRUE(LoadStaysFor(*relaunched, std::chrono::milliseconds(300)));
   EXPECT_EQ(relaunched->load(), ControllerLoad::kPending);
-  EXPECT_EQ(world.manager.load_history().size(), 4U);
-  world.manager.SetActivityPublicationEnabled(true);  // publishes its report
+  EXPECT_TRUE(started.load_history().empty());
+  // The stopped manager's report is not the new one's.
+  world.manager.SetBroadcasterActive(false);
+  world.manager.SetActivityPublicationEnabled(true);
+  EXPECT_TRUE(LoadStaysFor(*relaunched, std::chrono::milliseconds(300)));
+  EXPECT_EQ(relaunched->load(), ControllerLoad::kPending);
+  EXPECT_TRUE(started.load_history().empty());
+  started.SetActivityPublicationEnabled(true);  // its first report
   ASSERT_TRUE(AwaitLoadState(*relaunched, ControllerLoad::kLoaded));
-  EXPECT_EQ(world.manager.load_history().size(), 8U);
-  // L1: a report newer than the occurrence's start opens the gate even when
-  // it arrived before the Replace.
+  EXPECT_EQ(started.load_history(), first_loads);
+  EXPECT_EQ(world.manager.load_history(), first_loads);
+}
+
+// A graph wake while a replacement is being bound (its endpoints created on
+// the owner) steps nothing: the new occurrence becomes eligible only with its
+// own endpoints, published together with it, and sends to them only.
+TEST(Ros2ControlComponentAdapterTest, AGraphWakeDuringAReplacementSendsNothingToTheStoppedManager) {
+  using namespace std::chrono_literals;
+  ArmWorld world;
+  const auto first = std::make_shared<ControllerLoadState>();
+  InstallArmLaunch(world, first);
+  world.handle->StartBackend();
+  ASSERT_TRUE(AwaitLoadState(*first, ControllerLoad::kLoaded));
+  ASSERT_TRUE(fake::WaitUntil([&] {
+    return world.handle->arm_activity().controller_manager_present;
+  }));
+  const auto first_loads = world.manager.load_history();
+  const auto owner = RetainedRos2ControlRuntimeHandleTestAccess::MachineOwner(*world.handle);
+  ASSERT_NE(owner, nullptr);
+  ros2_control_execution::Ros2TransportOwnerTestPeer::set_wait_bound(*owner, 50ms);
+  std::promise<void> entered;
+  std::promise<void> release;
+  auto release_signal = release.get_future().share();
+  auto busy = std::async(std::launch::async, [&] {
+    owner->invoke([&] { entered.set_value(); release_signal.wait(); });
+  });
+  entered.get_future().wait();
+  const auto restarted = std::make_shared<ControllerLoadState>();
+  const auto started_name = world.prefix + "/controller_manager_g2";
+  auto replace = std::async(std::launch::async, [&] {
+    world.handle->ReplaceControllerLaunch(restarted, std::chrono::steady_clock::now(),
+                                          started_name);
+  });
+  // The replacement has begun (the stopped manager's report dropped) and now
+  // waits for its endpoints' creation on the busy owner.
+  const bool begun = fake::WaitUntil([&] {
+    return !world.handle->arm_activity().controller_manager_present;
+  });
+  if (begun) {
+    for (int wake = 0; wake < 3; ++wake)
+      RetainedRos2ControlRuntimeHandleTestAccess::StepControllerLoad(*world.handle);
+  }
+  EXPECT_NE(replace.wait_for(0ms), std::future_status::ready);
+  release.set_value();
+  busy.wait();
+  replace.get();
+  ASSERT_TRUE(begun);
+  EXPECT_EQ(restarted->load(), ControllerLoad::kPending);
+  EXPECT_EQ(world.manager.load_history(), first_loads);
+  fake::FakeControllerManager started(started_name, "arm_controller", "TestSystem", &world.jtc);
+  ASSERT_TRUE(AwaitLoadState(*restarted, ControllerLoad::kLoaded));
+  EXPECT_EQ(started.load_history(), first_loads);
+  EXPECT_EQ(world.manager.load_history(), first_loads);
+}
+
+// The stopped occurrence's activation answered after the replacement is
+// never applied: the handle's known controller states are the new manager's.
+TEST(Ros2ControlComponentAdapterTest, AStaleActivationReplyIsNotApplied) {
+  ArmWorld world;
+  const auto first = std::make_shared<ControllerLoadState>();
+  // The broadcaster's strict activation is held unanswered; no report shows it.
   world.manager.SetActivityPublicationEnabled(false);
-  const auto started = std::chrono::steady_clock::now() - std::chrono::milliseconds(1);
-  auto present = world.handle->arm_activity();
-  present.controller_manager_present = true;
-  RetainedRos2ControlRuntimeHandleTestAccess::ObserveActivity(*world.handle, present);
-  const auto third = std::make_shared<ControllerLoadState>();
-  world.manager.SetBroadcasterActive(false);  // as above: a fresh manager
-  world.handle->ReplaceControllerLaunch(third, started);
-  ASSERT_TRUE(AwaitLoadState(*third, ControllerLoad::kLoaded));
-  EXPECT_EQ(world.manager.load_history().size(), 12U);
+  world.manager.SetSwitchRepliesPaused(true);
+  InstallArmLaunch(world, first);
+  world.handle->StartBackend();
+  ASSERT_TRUE(fake::WaitUntil([&] { return world.manager.switch_requests() > 0U; }));
+  EXPECT_FALSE(world.handle->arm_activity().broadcaster_active);
+  const auto restarted = std::make_shared<ControllerLoadState>();
+  const auto started_name = world.prefix + "/controller_manager_g2";
+  world.handle->ReplaceControllerLaunch(restarted, std::chrono::steady_clock::now(),
+                                        started_name);
+  world.manager.SetSwitchRepliesPaused(false);  // the stale ok reply
+  EXPECT_TRUE(LoadStaysFor(*restarted, std::chrono::milliseconds(300)));
+  EXPECT_FALSE(world.handle->arm_activity().broadcaster_active);
+  EXPECT_NE(first->load(), ControllerLoad::kLoaded);
+  EXPECT_EQ(world.manager.switch_requests(), 1U);
+  // The new manager's own activation is the one applied.
+  fake::FakeControllerManager started(started_name, "arm_controller", "TestSystem", &world.jtc);
+  ASSERT_TRUE(AwaitLoadState(*restarted, ControllerLoad::kLoaded));
+  EXPECT_TRUE(world.handle->arm_activity().broadcaster_active);
+  EXPECT_EQ(started.switch_requests(), 1U);
+  EXPECT_EQ(world.manager.switch_requests(), 1U);
+}
+
+// The restarted occurrence's endpoints cannot be created (its owner
+// faulted): the occurrence is still published, without any client of the
+// stopped manager, and its load ends with the owner's typed error, so the
+// next Prepare or Recover sees an ended load and restarts again.
+TEST(Ros2ControlComponentAdapterTest, AReplacementOnAFaultedOwnerEndsItsLoadTyped) {
+  using namespace std::chrono_literals;
+  ArmWorld world;
+  const auto first = std::make_shared<ControllerLoadState>();
+  InstallArmLaunch(world, first);
+  const auto owner = RetainedRos2ControlRuntimeHandleTestAccess::MachineOwner(*world.handle);
+  ASSERT_NE(owner, nullptr);
+  std::atomic<bool> inject{false};
+  auto timer = owner->node()->create_wall_timer(1ms, [&inject] {
+    if (inject.load()) throw std::runtime_error("injected owner fault");
+  });
+  struct JoinBeforeFlagDestruction final {
+    std::shared_ptr<ros2_control_execution::Ros2TransportResources> owner;
+    ~JoinBeforeFlagDestruction() {
+      if (!owner->quiesce_until(std::chrono::steady_clock::now() + std::chrono::seconds(30)))
+        std::fprintf(stderr, "fixture owner did not quiesce after failure\n");
+    }
+  } join{owner};
+  world.handle->StartBackend();
+  ASSERT_TRUE(AwaitLoadState(*first, ControllerLoad::kLoaded));
+  const auto first_loads = world.manager.load_history();
+  inject.store(true);
+  ASSERT_TRUE(fake::WaitUntil([&] { return owner->executor_fault().has_value(); }));
+  const auto restarted = std::make_shared<ControllerLoadState>();
+  std::optional<core::ErrorDTO> thrown;
+  try {
+    world.handle->ReplaceControllerLaunch(restarted, std::chrono::steady_clock::now(),
+                                          world.prefix + "/controller_manager_g2");
+  } catch (const core::TypedError &error) {
+    thrown.emplace(error.error());
+  }
+  ASSERT_TRUE(thrown.has_value());
+  EXPECT_EQ(restarted->load(), ControllerLoad::kEnded);
+  ASSERT_NE(restarted->cause(), nullptr);
+  EXPECT_EQ(core::ErrorJson(*restarted->cause()), core::ErrorJson(*thrown));
+  EXPECT_TRUE(world.handle->ControllerLoadEnded());
+  EXPECT_EQ(world.handle->ControllerSwitchClient(), nullptr);
+  EXPECT_EQ(world.manager.load_history(), first_loads);
+}
+
+// A ROS error thrown while the restarted occurrence's endpoints are created
+// (here rclcpp refusing the manager's name) is the typed restart failure, its
+// text as outside text: the occurrence is published ended with exactly that
+// error, without any client of the stopped manager.
+TEST(Ros2ControlComponentAdapterTest, ARosCreationErrorEndsTheReplacementsLoadTyped) {
+  ArmWorld world;
+  const auto first = std::make_shared<ControllerLoadState>();
+  InstallArmLaunch(world, first);
+  world.handle->StartBackend();
+  ASSERT_TRUE(AwaitLoadState(*first, ControllerLoad::kLoaded));
+  const auto first_loads = world.manager.load_history();
+  const auto restarted = std::make_shared<ControllerLoadState>();
+  std::optional<core::ErrorDTO> thrown;
+  try {
+    // Not a valid ROS name: create_subscription throws inside the creation.
+    world.handle->ReplaceControllerLaunch(restarted, std::chrono::steady_clock::now(),
+                                          world.prefix + "/controller manager g2");
+  } catch (const core::TypedError &error) {
+    thrown.emplace(error.error());
+  }
+  ASSERT_TRUE(thrown.has_value());
+  EXPECT_EQ(thrown->code, "component_driver_restart_failed");
+  EXPECT_NE(thrown->external_text, nullptr);
+  EXPECT_EQ(restarted->load(), ControllerLoad::kEnded);
+  ASSERT_NE(restarted->cause(), nullptr);
+  EXPECT_EQ(core::ErrorJson(*restarted->cause()), core::ErrorJson(*thrown));
+  EXPECT_TRUE(world.handle->ControllerLoadEnded());
+  EXPECT_EQ(world.handle->ControllerSwitchClient(), nullptr);
+  EXPECT_EQ(world.manager.load_history(), first_loads);
+}
+
+// A load this handle began for the stopped occurrence ends when a restart
+// replaces it (its answer would never be read).
+TEST(Ros2ControlComponentAdapterTest, AReplacementSettlesTheStoppedOccurrencesLoad) {
+  ArmWorld world;
+  const auto first = std::make_shared<ControllerLoadState>();
+  world.manager.SetLoadRepliesPaused(true);
+  InstallArmLaunch(world, first);
+  world.handle->StartBackend();
+  ASSERT_TRUE(AwaitLoadState(*first, ControllerLoad::kLoading));
+  ASSERT_TRUE(fake::WaitUntil([&] { return !world.manager.load_history().empty(); }));
+  const auto restarted = std::make_shared<ControllerLoadState>();
+  world.handle->ReplaceControllerLaunch(restarted, std::chrono::steady_clock::now(),
+                                        world.prefix + "/controller_manager_g2");
+  EXPECT_EQ(first->load(), ControllerLoad::kEnded);
+  world.manager.SetLoadRepliesPaused(false);  // the stale answer
+  EXPECT_TRUE(LoadStaysFor(*restarted, std::chrono::milliseconds(300)));
+  EXPECT_EQ(restarted->load(), ControllerLoad::kPending);
+  EXPECT_EQ(world.manager.load_history().size(), 1U);
 }
 
 // OD-620: discovery is woken by the graph event (no poll exists): the
@@ -5413,9 +5635,11 @@ TEST(Ros2ControlComponentAdapterTest, PrepareLoadsTheRestartedLaunchAfterADriver
   world.handle->StartBackend();
   EXPECT_FALSE(world.handle->ControllerLaunchSettling());  // past its bound
   const auto restarted = std::make_shared<ControllerLoadState>();
-  world.handle->ReplaceControllerLaunch(restarted, std::chrono::steady_clock::now());
+  // The fake restart keeps its controller manager (and its name).
+  world.handle->ReplaceControllerLaunch(restarted, std::chrono::steady_clock::now(),
+                                        world.prefix + "/controller_manager");
   EXPECT_TRUE(world.handle->ControllerLaunchSettling());
-  // The restarted controller manager's first report (OD-620 (5)).
+  // The restarted controller manager's first report.
   world.manager.SetActivityPublicationEnabled(true);
   Ros2ControlComponentAdapter adapter(world.handle, std::chrono::seconds(30));
   EXPECT_EQ(adapter.Run(core::ComponentAction::kPrepare, {}).outcome,

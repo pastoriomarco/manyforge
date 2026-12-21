@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import sys
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -68,22 +69,41 @@ def cuts(pair):
     return True
 
 
-def evaluate(get, *, max_rows=1024, prior=None):
-    checks, hashes = {}, {}
-    result = {"checks": checks, "hashes": hashes}
+def evaluate(get, *, application_start_id=None, program_run_id=None, max_rows=1024, prior=None):
+    # A row's hash leaves out `wall_clock_regressed`: History may set it later
+    # (a late predecessor proves the row's wall time uncertain), so the flagged
+    # sequences are kept apart and may only go from false to true.
+    checks, hashes, regressed = {}, {}, []
+    result = {"checks": checks, "hashes": hashes, "regressed": regressed}
 
     def check(name, passed):
         checks[name] = "UNJUDGED" if passed is None else "PASS" if passed else "FAIL"
 
     try:
+        if prior is not None:
+            program = prior["program"]
+            if ((application_start_id is not None and application_start_id != program["application_start_id"])
+                    or (program_run_id is not None and program_run_id != program["program_run_id"])):
+                raise InvalidEvidence("program_identity")
+            application_start_id = program["application_start_id"]
+            program_run_id = program["program_run_id"]
+        if (not isinstance(application_start_id, str)
+                or not re.fullmatch(r"[0-9a-f]{16}", application_start_id)
+                or application_start_id == "0" * 16
+                or type(program_run_id) is not int or not 1 <= program_run_id < (1 << 53)):
+            raise InvalidEvidence("program_identity")
+        result["program"] = {"application_start_id": application_start_id, "program_run_id": program_run_id}
+
         # The first export itself appends an audit record. Anchor summaries before it.
+        # Keep the walk unfiltered for the global hash chain and retention
+        # counters. Scope only the Program evidence to the selected run.
         summary = get(HISTORY, {"limit": 32})
         first = get(export.EXPORT_ROUTE, {"limit": 32})
         summaries = rows(get, HISTORY, summary, max_rows)
         chain = export.ChainCheck()
         pair = []
         reports = {}
-        losses = attempts = 0
+        losses = attempts = count_rows = 0
         start = None
         complete = True
         matches = True
@@ -103,24 +123,34 @@ def evaluate(get, *, max_rows=1024, prior=None):
             if seq == 1 and row["chain_previous"] != export.CHAIN_START:
                 raise InvalidEvidence("chain_origin")
             chain.observe(row)
-            hashes[str(seq)] = hashlib.sha256(encoded(row)).hexdigest()
+            hashes[str(seq)] = hashlib.sha256(
+                encoded({k: v for k, v in row.items() if k != "wall_clock_regressed"})).hexdigest()
+            if row["wall_clock_regressed"] is True:
+                regressed.append(str(seq))
+            elif row["wall_clock_regressed"] is not False:
+                raise InvalidEvidence("wall_clock_regressed")
             if len(pair) < 2:
                 pair.append(row)
             kind = event["event_type"]
-            if kind == "program_node_attempt_finished":
-                attempts += 1
+            if row["application_start_id"] == application_start_id:
+                if kind == "program_node_attempt_finished":
+                    attempts += event["payload"]["attempt"]["program_run_id"] == program_run_id
+                elif kind == "program_node_counts" and event["payload"]["program_run_id"] == program_run_id:
+                    totals = event["payload"]["totals"]
+                    count_rows += totals["succeeded"] > 0 or totals["failed"] > 0
             if kind == "application_started" and start is None:
                 start = row["application_start_id"]
             if kind == "previous_session_report":
-                reports.setdefault(row["application_start_id"], seq)
-            if kind == "historian_records_lost":
-                count = int(event["payload"]["lost_count"])
-                if count <= 0:
+                reports.setdefault(row["application_start_id"], (seq, event["payload"].get("shutdown")))
+            if kind in {"historian_records_lost", "records_lost"}:
+                payload = event["payload"]
+                loss = payload.get("records_lost", payload)
+                count = loss["lost_count"]
+                if type(count) is not int or count <= 0:
                     raise InvalidEvidence("loss_marker")
                 losses += count
 
-        result["attempts"] = attempts
-        check("program_evidence", True if attempts else None)
+        result.update(attempts=attempts, count_rows=count_rows)
         check("complete", True if complete and hashes else None)
         check("summaries", matches and (not complete or next(summaries, None) is None) if hashes else None)
         check("published_events", details if hashes else None)
@@ -133,6 +163,9 @@ def evaluate(get, *, max_rows=1024, prior=None):
         holes = chain.newest - chain.rows if complete and hashes else None
         known = retention["prior_pruning_known"] and not any(
             p.get("loss_counter_saturated") for p in parts)
+        check("program_evidence", True if attempts or (count_rows and known and pruned == 0) else None)
+        if prior is None:
+            check("program_start", start == application_start_id if complete and start else None)
         check("retention", bool(parts) and holes == pruned and first["oldest_kept_sequence"] == chain.oldest
               if holes is not None and known else None)
         result.update(chain=chain.report(), start=start, pruned=pruned, holes=holes, lost_records=losses)
@@ -142,13 +175,23 @@ def evaluate(get, *, max_rows=1024, prior=None):
             check("audit", len(ids) == 1 and ids[0] > chain.newest and not audit["truncated"] if ids else None)
         if prior is not None:
             old = prior["hashes"]
+            if not isinstance(prior.get("regressed"), list):
+                raise InvalidEvidence("prior_regressed")
+            flagged = set(prior["regressed"])
             shared = old.keys() & hashes.keys()
             removed = len(old) - len(shared)
             result["removed"] = removed
             if complete and prior["verdict"] == "PASS" and old and start and prior["start"]:
-                check("restart", start != prior["start"] and
-                      reports.get(prior["start"], 0) > prior["chain"]["newest_sequence"])
-                check("retained_rows", all(old[k] == hashes[k] for k in shared) if shared else None)
+                filed, shutdown = reports.get(prior["start"], (0, None))
+                ordered = start != prior["start"] and filed > prior["chain"]["newest_sequence"]
+                # Only a report that says the previous session ended cleanly
+                # supports a clean restart; "unknown" or no field cannot.
+                clean = None if shutdown in (None, "unknown") else shutdown == "clean"
+                check("restart", clean if ordered else False)
+                # Same row, and a regression flag never cleared.
+                now = set(regressed)
+                check("retained_rows", all(old[k] == hashes[k] and (k not in flagged or k in now)
+                                           for k in shared) if shared else None)
                 check("pruning_delta", 0 <= removed <= pruned - prior["pruned"])
             else:
                 check("restart", None)
@@ -166,10 +209,14 @@ def main():
     parser.add_argument("--base", default=export.DEFAULT_HEADLESS_API_URL)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--prior", type=Path)
+    parser.add_argument("--application-start-id")
+    parser.add_argument("--program-run-id", type=int)
     parser.add_argument("--max-rows", type=int, default=1024)
     args = parser.parse_args()
     if not 1 <= args.max_rows <= 10000:
         parser.error("--max-rows must be 1..10000")
+    if args.prior is None and (args.application_start_id is None or args.program_run_id is None):
+        parser.error("--application-start-id and --program-run-id are required without --prior")
 
     def get(path, params):
         url = args.base.rstrip("/") + path
@@ -178,7 +225,8 @@ def main():
 
     prior = json.loads(args.prior.read_text()) if args.prior else None
     args.out.mkdir(parents=True, exist_ok=False)
-    result = evaluate(get, max_rows=args.max_rows, prior=prior)
+    result = evaluate(get, application_start_id=args.application_start_id,
+                      program_run_id=args.program_run_id, max_rows=args.max_rows, prior=prior)
     text = "\n".join([f"History export {result['verdict']}",
                       f"Rows {len(result['hashes'])}, losses {result.get('lost_records')}, pruned {result.get('pruned')}",
                       *(f"{name} {value}" for name, value in result["checks"].items())]) + "\n"
