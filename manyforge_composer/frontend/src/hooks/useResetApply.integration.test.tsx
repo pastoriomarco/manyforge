@@ -515,6 +515,27 @@ describe('A refused stale Deployment fence', () => {
   });
 });
 
+describe('A Deployment edit that overtakes a workspace read', () => {
+  it('ends the loading state of the read it replaced and keeps its own result', async () => {
+    await mount({ ...HELD, hold: 'operator_stop' });
+    let answer: (value: DeploymentWorkspaceResponse) => void = () => undefined;
+    apiMock.deploymentWorkspace.get.mockImplementationOnce(() => new Promise((resolve) => {
+      answer = resolve;
+    }));
+    await act(async () => { void hooks!.deployment.refresh(); });
+    expect(hooks!.deployment.loading).toBe(true);
+    const edited = deploymentWorkspace({ ...HELD, deploymentRevision: 2, deploymentContent: digest('e') });
+    apiMock.deploymentWorkspace.mutate.mockResolvedValueOnce(edited);
+    await act(async () => { await hooks!.deployment.mutate(['tick'], 'set', 1); });
+    expect(hooks!.deployment.loading).toBe(false);
+    expect(hooks!.deployment.workspace).toEqual(edited);
+    // The late answer changes nothing.
+    await act(async () => { answer(deploymentWorkspace(HELD)); });
+    expect(hooks!.deployment.loading).toBe(false);
+    expect(hooks!.deployment.workspace).toEqual(edited);
+  });
+});
+
 describe('Deployment Apply through the server', () => {
   const preview = applyPreviewFixture([
     { component_id: 'arm', disposition: 'replace', reasons: ['mount'], restarts: true },

@@ -42,7 +42,7 @@ lanes:
       # Built from the product's Dockerfile.perception-isaac-ros (Isaac ROS 5.1,
       # OD-319); the repository is one the container starter allows for the
       # perception template.
-      image: isaac-ros-perception-slim:0.4.2
+      image: isaac-ros-perception-slim:0.5.0
       launch:
         package: manyforge_perception_provider
         launch_file: isaac_ros_provider.launch.py
@@ -70,7 +70,7 @@ lanes:
     adapter: perception
     container:
       template: perception
-      image: isaac-ros-perception-slim:0.4.2
+      image: isaac-ros-perception-slim:0.5.0
       launch:
         package: manyforge_perception_provider
         launch_file: isaac_ros_provider.launch.py

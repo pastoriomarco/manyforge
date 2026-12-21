@@ -741,7 +741,7 @@ def test_receipt_names_the_formed_key_and_the_runner_row() -> None:
     )
     digest = "sha256:" + "a" * 64
     run = {
-        "scenario_id": "cell.demo",
+        "scenario_id": "cell-demo",
         "source_document_digest": digest,
         "expected_applied_record_digest": digest,
         "draft_program_revision": digest,
@@ -871,7 +871,7 @@ def test_an_ordinary_command_reads_the_program_status_once_without_a_limit() -> 
 
     digest = "sha256:" + "a" * 64
     run = {
-        "scenario_id": "cell.demo",
+        "scenario_id": "cell-demo",
         "source_document_digest": digest,
         "expected_applied_record_digest": digest,
         "draft_program_revision": digest,
@@ -1008,7 +1008,7 @@ def test_a_hold_releasing_command_keeps_its_caller_bounded() -> None:
                 kind="program_run",
                 client_sequence=20,
                 payload={
-                    "scenario_id": "cell.demo",
+                    "scenario_id": "cell-demo",
                     "source_document_digest": digest,
                     "expected_applied_record_digest": digest,
                     "draft_program_revision": digest,

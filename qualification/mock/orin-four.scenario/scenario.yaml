@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:1096452865f1b906bf4b1276e9fe5840c8708c57394c23c86d3cb67b5d061d77",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.2"
+    "manyforge_version": "0.5.0"
   },
   "scenario_id": "orin-four",
   "source_snapshot": {

@@ -238,7 +238,9 @@ export function useDeploymentWorkspace(
         }
         // A read that started before this mutation may still be in flight and
         // must not replace the newer owner-issued post-image when it arrives.
+        // That superseded read no longer ends its own loading state.
         refreshSequence.current += 1;
+        setLoading(false);
         setWorkspace(next);
         setFeedback(message);
         if (action === 'discard' || command === 'open_draft') {

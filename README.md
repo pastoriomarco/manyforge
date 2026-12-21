@@ -131,7 +131,7 @@ The [workbench guide](docs/operations/DEVELOPMENT_WORKBENCH.md#install) has
 each option in full: what to check after the first start, how to update to a
 new version and how to fall back.
 
-- Omit `--project` to start with an empty workspace.
+- Omit `--project` to start with the empty Untitled Scenario open.
   `./scripts/compose-dev.sh status` inspects the workbench and
   `./scripts/compose-dev.sh stop` stops it. Starting the workbench does not run
   its test suite or authorize robot motion.
@@ -174,8 +174,9 @@ referenced assets.
 
 - **Save** persists authored changes; **Apply** makes the selected
   configuration available to the runtime.
-- **New** empties the cell and opens the read-only "Untitled" Scenario:
-  compose and Apply at once, then **Save As** to name and place it.
+- After a start the read-only "Untitled" Scenario is open: compose and Apply
+  at once, then **Save As** to name and place it. **New** empties the cell and
+  replaces what is open with Untitled.
 - **Load** is New, then Apply of the chosen Scenario; its components come up
   prepared, not enabled.
 - **Execute** starts the Program (**Activate and execute** prepares and
@@ -228,11 +229,11 @@ stop the runtime.
 - **Version:** [VERSION](VERSION) (SemVer). Every package declares the same
   version; `./scripts/ci/verify-version-sync.sh` checks it.
 - **Release notes:** [CHANGELOG.md](CHANGELOG.md). Releases are `vX.Y.Z` tags
-  on `main`: `v0.1.0`, `v0.2.0`, `v0.2.1`, `v0.3.0`, `v0.3.1`, `v0.4.0`, `v0.4.1`, then `v0.4.2`.
+  on `main`: `v0.1.0`, `v0.2.0`, `v0.2.1`, `v0.3.0`, `v0.3.1`, `v0.4.0`, `v0.4.1`, `v0.4.2`, then `v0.5.0`.
 - **Pinned companions:** a release builds the UFACTORY xArm driver from the
   fork `pastoriomarco/xarm_ros2`, branch `lyrical-no-gazebo`, at the commit in
   `Dockerfile.ros-lyrical-full` (`XARM_SOURCE_COMMIT`) and
-  `manyforge_xarm_control/vendor/driver.yaml`; for `v0.4.2` that is
+  `manyforge_xarm_control/vendor/driver.yaml`; for `v0.5.0` that is
   `3654c9afef9c51c3bd6723d65ccecca166bc38b0`. The release procedure is in
   [CONTRIBUTING.md](CONTRIBUTING.md#releases).
 - **Reference image:** each release publishes the workbench's ROS image as

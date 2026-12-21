@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(manyforge_link_schema VERSION 0.4.2 LANGUAGES CXX)
+project(manyforge_link_schema VERSION 0.5.0 LANGUAGES CXX)
 
 # One machine-readable, versioned schema per interface (C7, OD-470): every
 # link between ManyForge processes, in FlatBuffers v25.12.19 (schema/*.fbs).

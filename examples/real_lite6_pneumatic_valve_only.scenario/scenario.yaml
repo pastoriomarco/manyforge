@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:f5ad6343e30b44bbaaecee72abcf95cc6552b14a9760363e7344dc03f079c001",
     "last_known_status": "ready",
-    "manyforge_version": "0.4.2"
+    "manyforge_version": "0.5.0"
   },
   "scenario_id": "real_lite6_pneumatic_valve_only",
   "source_snapshot": {

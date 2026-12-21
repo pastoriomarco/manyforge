@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:a36c490811380d8e87a66dea2f804763243d16412ec18c52364246c2d3868c1d",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.2"
+    "manyforge_version": "0.5.0"
   },
   "scenario_id": "mock_lite6_light_curtain_rule",
   "source_snapshot": {

@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:2dcda4e7aaebb1aa8d32507eee7986e70c56268b73d1f98982d38637f05d6fbb",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.2"
+    "manyforge_version": "0.5.0"
   },
   "scenario_id": "blend-key",
   "source_snapshot": {

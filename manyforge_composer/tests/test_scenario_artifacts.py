@@ -280,6 +280,7 @@ def _applied_views(
 
     monkeypatch.setattr(routes_scenario_documents, "program_workspace", lambda s: {
         "hasUnappliedChanges": program_unapplied,
+        "applied": {"unavailableReason": None},
         "authoringWorkspace": s.authoring_workspace.identity().as_dict(),
     })
     monkeypatch.setattr(routes_scenario_documents, "deployment_workspace", lambda s: {
@@ -396,6 +397,78 @@ def test_scenario_save_records_ready_only_for_the_applied_content(
     assert response.json()["last_known_status"] == expected
     disk, _ = load_scenario_artifact(str(target), allowed_roots=[str(tmp_path)])
     assert disk["saved_status"]["last_known_status"] == expected
+
+
+class _NothingApplied:
+    """A Manager that has applied no Scenario since it started."""
+
+    def _refuse(self) -> dict:
+        raise HeadlessClientError(
+            "program_applied_selection_not_found", "No Scenario loaded", status_code=404
+        )
+
+    program_applied = program_applied_status = _refuse
+
+
+def _started_state(tmp_path: Path) -> ComposerState:
+    state = ComposerState(
+        application_start_id=0x3F9A0000000000A1,
+        allowed_fs_roots=[str(tmp_path)],
+        headless_client=_NothingApplied(),  # type: ignore[arg-type]
+    )
+    state.authoring_admission = _PassThroughAdmission()  # type: ignore[assignment]
+    routes_scenario_documents.open_untitled_drafts(state)
+    return state
+
+
+def test_save_as_of_the_untouched_start_writes_an_empty_scenario_that_loads(
+    tmp_path: Path,
+) -> None:
+    state = _started_state(tmp_path)
+    target = tmp_path / "Empty_Cell.scenario"
+    saved = _scenario_client(state).post("/api/scenario-documents/save", json={
+        **_fence(state), **_save_target(target), "description": "", "confirmOverwrite": False,
+    })
+    assert saved.status_code == 200, saved.text
+    disk, _ = load_scenario_artifact(str(target), allowed_roots=[str(tmp_path)])
+    assert disk["scenario_id"] == "Empty_Cell"
+    assert disk["program_draft"]["forest"] == []
+    assert disk["deployment_draft"]["components"] == []
+    assert routes_scenario_documents._capture_scenario_drafts(state, str(target)).program is None
+
+
+def test_save_as_before_the_first_apply_leaves_unapplied_edits_out(tmp_path: Path) -> None:
+    """The cell is still empty: an edited Draft is saved only after Apply."""
+
+    state = _started_state(tmp_path)
+    draft = state.deployment_draft_session.retained_state()
+    edited = _deployment_intent()
+    state.deployment_draft_session.install_prepared_replacement(
+        state.deployment_draft_session.prepare_load_replacement(
+            {**draft, "document": edited, "draft_revision": draft["draft_revision"] + 1},
+            source_project_root=str(tmp_path),
+        )
+    )
+    target = tmp_path / "Early_Save.scenario"
+    client = _scenario_client(state)
+    body = {**_fence(state), **_save_target(target), "description": "", "confirmOverwrite": False}
+
+    refused = client.post("/api/scenario-documents/save", json=body)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"]["code"] == "scenario_save_unapplied_edits"
+    assert not target.exists()
+
+    saved = client.post("/api/scenario-documents/save", json={**body, "confirmUnappliedExcluded": True})
+    assert saved.status_code == 200, saved.text
+    disk, _ = load_scenario_artifact(str(target), allowed_roots=[str(tmp_path)])
+    assert disk["deployment_draft"]["components"] == []
+    # The Draft keeps the edit, still shown as not saved.
+    kept = state.authoring_workspace.snapshot().as_dict()["deployment"]
+    [component] = kept["document"]["components"]
+    assert component["component_id"] == "fixture_robot"
+    # Rebased with the project, so it still names the same file.
+    assert component["model_source"]["urdf"] == {"project_path": "../../model.urdf"}
+    assert kept["differsFromSaved"] is True
 
 
 @pytest.fixture(autouse=True)
@@ -1200,7 +1273,8 @@ def test_scenario_load_uses_one_claim_for_workspace_commit_and_activation(
     monkeypatch.setattr(
         routes_scenario_documents,
         "program_workspace",
-        lambda _state: {"authoringWorkspace": {"workspaceEpoch": "test"}},
+        lambda _state: {"applied": {"unavailableReason": None},
+                                        "authoringWorkspace": {"workspaceEpoch": "test"}},
     )
     refused_startup = {"path": "/p/other.scenario", "code": "scenario_load_failed", "reason": None}
     state.startup_scenario_notice = refused_startup
@@ -1401,7 +1475,8 @@ def test_new_after_a_failed_apply_with_a_lost_answer_works_end_to_end(
     state.headless_client = cell  # type: ignore[assignment]
     monkeypatch.setattr(state, "_manager_current", lambda _status, **_kw: ("bundle", "graph"))
     monkeypatch.setattr(routes_scenario_documents, "program_workspace",
-                        lambda _state: {"authoringWorkspace": {"workspaceEpoch": "test"}})
+                        lambda _state: {"applied": {"unavailableReason": None},
+                                        "authoringWorkspace": {"workspaceEpoch": "test"}})
 
     def submit_through_manager(intent_key: str, claim: dict) -> dict:
         accepted = state.apply_manager_deployment_candidate(
@@ -1579,7 +1654,7 @@ def test_untitled_scenario_resource_is_the_canonical_empty_project(tmp_path: Pat
     document = build_scenario_document(
         scenario_id="Untitled", name="Untitled", description="",
         program_draft=authoring, deployment_draft=deepcopy(_UNTITLED_DEPLOYMENT),
-        manyforge_version="0.4.2", last_known_status="incomplete",
+        manyforge_version="0.5.0", last_known_status="incomplete",
     )
     members, manifest = scenario_artifacts._project_payload(document, source_snapshot={
         "schema_version": scenario_artifacts.SCENARIO_SOURCE_SNAPSHOT_VERSION, "entries": [],
@@ -1611,7 +1686,8 @@ def test_new_loads_the_read_only_untitled_scenario_and_save_as_places_it(
     state.headless_client = _ManagerStub()  # type: ignore[assignment]
     monkeypatch.setattr(state, "_manager_current", lambda _status, **_kw: ("bundle", "graph"))
     monkeypatch.setattr(routes_scenario_documents, "program_workspace",
-                        lambda _state: {"authoringWorkspace": {"workspaceEpoch": "test"}})
+                        lambda _state: {"applied": {"unavailableReason": None},
+                                        "authoringWorkspace": {"workspaceEpoch": "test"}})
     intents: list[dict] = []
 
     def prepare_or_apply(
@@ -1681,7 +1757,8 @@ def test_save_as_moves_the_deployment_source_folder_to_the_saved_project(
     state.headless_client = _ManagerStub()  # type: ignore[assignment]
     monkeypatch.setattr(state, "_manager_current", lambda _status, **_kw: ("bundle", "graph"))
     monkeypatch.setattr(routes_scenario_documents, "program_workspace",
-                        lambda _state: {"authoringWorkspace": {"workspaceEpoch": "test"}})
+                        lambda _state: {"applied": {"unavailableReason": None},
+                                        "authoringWorkspace": {"workspaceEpoch": "test"}})
 
     def prepare_or_apply(
         intent, claim, *, apply, prepared=None, prepare_only=False, confirmed=False,
@@ -1776,7 +1853,8 @@ def test_save_as_into_another_folder_rebases_program_scene_mesh_paths(
     state.headless_client = _ManagerStub()  # type: ignore[assignment]
     monkeypatch.setattr(state, "_manager_current", lambda _status, **_kw: ("bundle", "graph"))
     monkeypatch.setattr(routes_scenario_documents, "program_workspace",
-                        lambda _state: {"authoringWorkspace": {"workspaceEpoch": "test"}})
+                        lambda _state: {"applied": {"unavailableReason": None},
+                                        "authoringWorkspace": {"workspaceEpoch": "test"}})
 
     def prepare_or_apply(
         intent, claim, *, apply, prepared=None, prepare_only=False, confirmed=False,
@@ -2020,7 +2098,8 @@ def _runner_kernel_client(
     state.headless_client = cell  # type: ignore[assignment]
     monkeypatch.setattr(state, "published_scenario", lambda: {"published_scenario": None})
     monkeypatch.setattr(routes_scenario_documents, "program_workspace",
-                        lambda _state: {"authoringWorkspace": {"workspaceEpoch": "test"}})
+                        lambda _state: {"applied": {"unavailableReason": None},
+                                        "authoringWorkspace": {"workspaceEpoch": "test"}})
     from manyforge_composer.backend.routes_deployment_draft import HeadlessApplyPorts
 
     monkeypatch.setattr(HeadlessApplyPorts, "_POLL_SECONDS", 0.0)
@@ -2129,7 +2208,8 @@ def test_load_failed_before_any_effect_restores_the_previous_drafts(
     state.headless_client = cell  # type: ignore[assignment]
     monkeypatch.setattr(state, "published_scenario", lambda: {"published_scenario": None})
     monkeypatch.setattr(routes_scenario_documents, "program_workspace",
-                        lambda _state: {"authoringWorkspace": {"workspaceEpoch": "test"}})
+                        lambda _state: {"applied": {"unavailableReason": None},
+                                        "authoringWorkspace": {"workspaceEpoch": "test"}})
     from manyforge_composer.backend.routes_deployment_draft import HeadlessApplyPorts
 
     monkeypatch.setattr(HeadlessApplyPorts, "_POLL_SECONDS", 0.0)
@@ -3682,3 +3762,188 @@ def test_grasp_confirmed_example_requires_confirmation_on_its_mounted_tool() -> 
     assert "required_inputs" not in close
     (base_close,) = _gripper_closes(base["program_draft"]["forest"])
     assert base_close["required_inputs"] == [{"input": "workpiece_grasped", "value": True}]
+
+
+class _PublishingCell(_RunnerKernelCell):
+    """A cell that publishes each Applied activation."""
+
+    def __init__(self) -> None:
+        super().__init__("idle_after_reset")
+        self.requests: list[dict] = []
+        self.apply_initializations: list[str] = []
+        self.publication: dict | None = None
+
+    def prepare_activation(self, request: dict) -> dict:
+        self.requests.append(deepcopy(request))
+        return super().prepare_activation(request)
+
+    def manager_apply(self, body: dict) -> dict:
+        activation = self.prepared_activations[
+            self.requests[-1]["captured_input_digest"]]["prepared_activation"]
+        self.publication = {
+            **{name: activation[name] for name in (
+                "deployment_revision", "retained_bundle_id", "graph_revision",
+                "program_revision", "program_outcome")},
+            "scenario_id": activation["origin"]["scenario_id"],
+            "source_document_digest": activation["origin"]["source_document_digest"],
+        }
+        self.apply_initializations.append(body.get("scene_initialization", "preserve"))
+        reply = super().manager_apply(body)
+        self.current = {name: activation[name]
+                        for name in ("retained_bundle_id", "graph_revision")}
+        if (self.apply_initializations[-1] == "initialize"
+                and activation["program_revision"] is None):
+            self.cycle["scene_clear"] = {
+                "apply_id": reply["apply_id"], "apply_generation": 1, "state": "succeeded"}
+            reply["replay_status"] = "accepted_new"
+        return reply
+
+    def program_applied(self) -> dict:
+        outcome = (self.publication or {}).get("program_outcome")
+        code = ("program_not_selected" if outcome == {"kind": "no_program"}
+                else "program_applied_selection_not_found")
+        raise HeadlessClientError(code, "no Applied Program selection", status_code=409)
+
+
+def _empty_program_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[_PublishingCell, _CommandClient]:
+    from manyforge_composer.backend import routes_draft
+    from manyforge_composer.backend.routes_deployment_draft import (
+        HeadlessApplyPorts,
+        create_deployment_draft_router,
+    )
+
+    cell = _PublishingCell()
+    state = ComposerState(application_start_id=0x3F9A0000000000A1, allowed_fs_roots=[str(tmp_path), str(UNTITLED_SCENARIO_PATH.parent)])
+    state.authoring_admission = AuthoringAdmissionCoordinator(cell, 0x3F9A0000000000A1)  # type: ignore[arg-type]
+    state.headless_client = cell  # type: ignore[assignment]
+    monkeypatch.setattr(state, "published_scenario",
+                        lambda: {"published_scenario": deepcopy(cell.publication)})
+    monkeypatch.setattr(routes_scenario_documents, "program_workspace", routes_draft._workspace)
+    monkeypatch.setattr(routes_draft, "_active_catalog", lambda state: state.node_catalog)
+    monkeypatch.setattr(HeadlessApplyPorts, "_POLL_SECONDS", 0.0)
+    app = FastAPI()
+    for factory in (create_scenario_document_router, create_deployment_draft_router,
+                    routes_draft.create_draft_router):
+        app.include_router(factory(state))
+    return cell, _CommandClient(app, state)
+
+
+def _program_body(client: _CommandClient, cell: _PublishingCell) -> dict:
+    state = client.state
+    identity = state.authoring_workspace.identity()
+    return {
+        "draftId": state.draft_session.draft_id,
+        "expectedDraftRevision": state.draft_session.revision,
+        "expectedAdmissionGeneration": cell.generation,
+        "applicationStartId": _fence(state)["applicationStartId"],
+        "expectedWorkspaceEpoch": identity.workspace_epoch,
+        "expectedWorkspaceRevision": identity.workspace_revision,
+    }
+
+
+def _add_robot(client: _CommandClient) -> None:
+    session = client.state.deployment_draft_session
+    retained = session.retained_state()
+    session.commit_compiled(
+        session.preview_source(json.dumps(_deployment_intent())),
+        draft_id=retained["draft_id"], expected_revision=retained["draft_revision"],
+    )
+
+
+def test_a_robot_applies_saves_and_loads_with_an_empty_program(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cell, client = _empty_program_client(tmp_path, monkeypatch)
+    # An empty cell (as after New, in a folder the robot's model sits next to).
+    empty = save_scenario_artifact(
+        build_scenario_document(
+            scenario_id="empty_cell", name="empty_cell", description="",
+            program_draft=empty_authoring(client.state.node_catalog),
+            deployment_draft=deepcopy(_UNTITLED_DEPLOYMENT),
+            manyforge_version="1.0.0", last_known_status="unknown"),
+        str(tmp_path / "empty_cell.scenario"), allowed_roots=[str(tmp_path)],
+        overwrite=False)
+    (tmp_path / "model.urdf").write_text('<robot name="fixture"/>\n', encoding="utf-8")
+    response, row = client.command(
+        "/api/scenario/load", {"path": empty, "discard_unsaved": True})
+    assert row["end"]["outcome"] == "succeeded", response.text
+    _add_robot(client)
+
+    response, row = client.command("/api/deployment/apply", {})
+    assert response.status_code == 200, response.text
+    assert row["end"]["outcome"] == "succeeded", row
+    assert cell.requests[-1]["program"] is None
+    assert cell.requests[-1]["deployment"]["components"]
+    # The Manager Apply empties the Scene, through the existing no_program path.
+    assert cell.apply_initializations[-1] == "initialize"
+    program = client.get("/api/program/workspace").json()
+    assert program["applicability"]["applyReady"] is True
+    assert program["applied"]["matchesDraft"] is True
+    assert cell.publication["program_outcome"] == {"kind": "no_program"}
+
+    applies = len(cell.applies)
+    response, row = client.command("/api/deployment/apply", {})
+    assert "deployment_apply_nothing_to_apply" in (response.text + json.dumps(row))
+    assert len(cell.applies) == applies
+
+    target = tmp_path / "robot_only.scenario"
+    saved = client.post("/api/scenario-documents/save", json={
+        **_fence(client.state), **_save_target(target), "description": "",
+        "confirmOverwrite": False})
+    assert saved.status_code == 200, saved.text
+    written, _path, _digest = capture_scenario_artifact(str(target), allowed_roots=[str(tmp_path)])
+    assert written["program_draft"]["forest"] == []
+    assert written["deployment_draft"]["components"]
+
+    response, row = client.command(
+        "/api/scenario/load", {"path": str(target), "discard_unsaved": True})
+    assert row["end"]["outcome"] == "succeeded", response.text
+    assert cell.requests[-1]["program"] is None
+
+
+def test_an_empty_program_replaces_the_applied_one_and_a_partial_one_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cell, client = _empty_program_client(tmp_path, monkeypatch)
+    target = save_scenario_artifact(
+        _document("loaded-project"), str(tmp_path / "loaded-project.scenario"),
+        allowed_roots=[str(tmp_path)], overwrite=False)
+    _response, row = client.command(
+        "/api/scenario/load", {"path": target, "discard_unsaved": True})
+    assert row["end"]["outcome"] == "succeeded", row
+    assert cell.publication["program_outcome"]["kind"] == "bound"
+
+    session = client.state.draft_session
+    session.install_prepared_replacement(
+        session.prepare_new_replacement(client.state.node_catalog))
+    response, row = client.command("/api/program/apply", _program_body(client, cell))
+    assert response.status_code == 200, response.text
+    assert row["end"]["outcome"] == "succeeded", row
+    assert cell.requests[-1]["program"] is None
+    assert cell.publication["program_outcome"] == {"kind": "no_program"}
+    # A Program-only Apply keeps the Scene.
+    assert cell.apply_initializations[-1] == "preserve"
+    applies = len(cell.applies)
+    response, row = client.command("/api/program/apply", _program_body(client, cell))
+    assert "program_apply_nothing_to_apply" in (response.text + json.dumps(row))
+
+    # Scene content without nodes does not form a Program.
+    retained = session.retained_state()
+    retained["authoring"]["scene"] = deepcopy(_PROGRAM_FIXTURE["scene"])
+    retained["draft_revision"] += 1
+    program, diagnostics = derive_candidate(
+        deepcopy(retained["authoring"]), client.state.node_catalog)
+    assert program is None
+    retained["diagnostics"] = diagnostics
+    session.restore_retained_state(retained, client.state.node_catalog)
+    assert client.get("/api/program/workspace").json()["applicability"]["applyReady"] is False
+    for path, body, code in (
+        ("/api/deployment/apply", {}, "activation_input_incomplete"),
+        ("/api/program/apply", _program_body(client, cell),
+         "composer_authoring_draft_incomplete"),
+    ):
+        response, row = client.command(path, body)
+        assert code in (response.text + json.dumps(row)), (path, response.text, row)
+    assert len(cell.applies) == applies

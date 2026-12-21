@@ -657,7 +657,8 @@ used alike by the GUI, REST and MCP:
   `disable` fails is stopped the same way, and the failure shows on its
   row. Affected components end `prepared`, not enabled, on every lane;
 - `POST /api/scenario/new` empties the cell (Apply of the built-in Untitled
-  Scenario); it always works;
+  Scenario); it always works. At start Composer opens only the Drafts of that
+  Scenario, without an Apply, unless a Scenario is applied or a Draft is open;
 - `POST /api/scenario/load` applies the differences from the current cell once.
   It disables enabled components first and refuses installation if a kept
   component fails to disable or remains enabled. A fault alone does not

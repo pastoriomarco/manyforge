@@ -131,11 +131,12 @@ without explicit authorization.
 3. Check the companion pins: the xArm driver fork commit
    (`XARM_SOURCE_COMMIT` in `Dockerfile.ros-lyrical-full`, the same commit in
    `manyforge_xarm_control/vendor/driver.yaml`) is on the fork's
-   `lyrical-no-gazebo` branch. For `v0.4.2`:
+   `lyrical-no-gazebo` branch. For `v0.5.0`:
    `3654c9afef9c51c3bd6723d65ccecca166bc38b0`.
 4. Build a release candidate and run the gates on it (below), then squash-merge
    `dev` into `main` and tag
-   `vX.Y.Z` (for this release `v0.4.2`; `v0.4.1` is `main` at `15609ff5`,
+   `vX.Y.Z` (for this release `v0.5.0`; `v0.4.2` is `main` at `c901004b`,
+   `v0.4.1` is `main` at `15609ff5`,
    `v0.4.0` is `main` at `805df228`,
    `v0.3.1` is `main` at `9e7f528f`,
    `v0.3.0` is `main` at `3fc751bc`,

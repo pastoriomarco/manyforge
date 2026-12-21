@@ -255,7 +255,10 @@ export const ScenarioDocumentCommands = memo(function ScenarioDocumentCommands({
   const hasUnsavedChanges = workspace?.hasUnsavedChanges === true || deploymentDirty;
   // Save writes the applied state (OD-365): unapplied edits are left out,
   // which the operator confirms.
-  const unappliedEdits = workspace?.hasUnappliedChanges === true || deploymentUnapplied;
+  // Before the first Apply the cell is empty, so every edit is unapplied.
+  const nothingApplied = workspace?.applied.unavailableReason?.code === 'program_applied_selection_not_found';
+  const unappliedEdits = workspace?.hasUnappliedChanges === true || deploymentUnapplied
+    || (nothingApplied && hasUnsavedChanges);
   const saveNote = unappliedEdits ? SAVE_UNAPPLIED_NOTE : null;
   const draftDiscarded = workspace?.hasUnsavedChanges === true
     || workspace?.hasUnappliedChanges === true

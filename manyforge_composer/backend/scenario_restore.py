@@ -18,7 +18,7 @@ from manyforge_behavior.program import Program
 from .authoring_forest import derive_candidate, from_program
 from .authoring_workspace import AuthoringWorkspaceIdentity
 from .deployment_defaults import with_defaults
-from .draft_session import DraftSessionError
+from .draft_session import DraftSessionError, is_empty_program
 from .state import ComposerState
 
 
@@ -46,8 +46,7 @@ def saved_program_restore(
             "Composer has no retained Saved Program",
             status_code=404,
         )
-    saved_empty = saved_document.get("forest") == [] and not saved_document.get("scene")
-    saved_program = None if saved_empty else Program.from_dict(
+    saved_program = None if is_empty_program(saved_document) else Program.from_dict(
         saved_document, catalog, path="<composer-program-revert-saved>")
     replacement_state = deepcopy(retained)
     restored_program = saved_program.to_dict() if saved_program is not None else None

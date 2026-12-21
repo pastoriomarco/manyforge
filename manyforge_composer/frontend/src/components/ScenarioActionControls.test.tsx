@@ -1,7 +1,7 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
 
-import { ReloadInitialSceneOption, ResetsRunWarning } from './ScenarioActionControls';
+import { EmptyProgramWarning, ReloadInitialSceneOption, ResetsRunWarning } from './ScenarioActionControls';
 
 function option(patch: Partial<Parameters<typeof ReloadInitialSceneOption>[0]> = {}) {
   return renderToStaticMarkup(
@@ -40,5 +40,22 @@ describe('Reload initial scene in the Apply and Revert confirmation', () => {
     expect(renderToStaticMarkup(<ResetsRunWarning action="revert" />))
       .toContain('Reverting Resets the current run.');
     expect(renderToStaticMarkup(<ResetsRunWarning />)).toContain('exactly this Draft is Applied.');
+  });
+});
+
+describe('empty Program warning', () => {
+  it('names the removed Program and, for a Deployment Apply, the Scene and attached parts', () => {
+    const markup = renderToStaticMarkup(
+      <EmptyProgramWarning clearsScene carriedParts={[{ sceneResourceId: 'part_1', componentId: 'arm' }]} />,
+    );
+    expect(markup).toContain('the applied Program is removed');
+    expect(markup).toContain('Every object is removed from the Scene.');
+    expect(markup).toContain('part_1 (on arm)');
+  });
+
+  it('keeps the Scene for a Program-only Apply', () => {
+    const markup = renderToStaticMarkup(<EmptyProgramWarning />);
+    expect(markup).toContain('The Scene does not change.');
+    expect(markup).not.toContain('Attached parts');
   });
 });

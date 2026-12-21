@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:ab1242417f3d0fd13c285b858a743dccc4ae8d5995517e8573b787d8ef12229e",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.2"
+    "manyforge_version": "0.5.0"
   },
   "scenario_id": "mock_ur5_semantic_object_pick",
   "source_snapshot": {

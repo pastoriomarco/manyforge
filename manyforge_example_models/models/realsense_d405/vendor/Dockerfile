@@ -10,7 +10,7 @@
 #   docker build -t manyforge-realsense:2.59.2 \
 #     -f manyforge_example_models/models/realsense_d405/vendor/Dockerfile \
 #     manyforge_example_models/models
-ARG BASE_IMAGE=ghcr.io/pastoriomarco/manyforge-ros:0.4.2
+ARG BASE_IMAGE=ghcr.io/pastoriomarco/manyforge-ros:0.5.0
 FROM ${BASE_IMAGE}
 USER root
 SHELL ["/bin/bash", "-c"]

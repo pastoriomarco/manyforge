@@ -2557,6 +2557,19 @@ def test_runner_requests_forward_the_formed_key_and_never_a():
             model.model_validate({**_caller(), **fields, "program_run_id": "run.1"})
 
 
+@pytest.mark.parametrize("name", ["Untitled", "D6", "Giotto_Line2", "2nd-cell", "lite6"])
+def test_a_run_starts_under_every_name_save_accepts(name):
+    from manyforge_headless_api.models import ProgramRunStartRequest
+
+    digest = "sha256:" + "0" * 64
+    fields = {**_caller(), "application_start_id": _A, "source_document_digest": digest,
+              "expected_applied_record_digest": digest, "draft_program_revision": digest}
+    assert ProgramRunStartRequest.model_validate({**fields, "scenario_id": name}).scenario_id == name
+    for refused in ("", "_cell", "my cell", "a.b", "a" * 129):
+        with pytest.raises(ValidationError):
+            ProgramRunStartRequest.model_validate({**fields, "scenario_id": refused})
+
+
 def test_recovery_action_names_an_offered_action_or_an_operator_choice_option():
     """OD-342: the action is an identifier the runner checks against the
     offer: a recovery action or the option id answering an operator question."""

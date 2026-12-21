@@ -258,6 +258,21 @@ class PreparedProgramSave:
 
 
 
+def is_empty_program(authoring: Any) -> bool:
+    """An empty Program: no nodes and no scene content.
+
+    It has no Program candidate, yet Apply, Save and Load accept it: the cell
+    then runs without a Program. Anything else without a candidate is
+    incomplete and is refused.
+    """
+
+    return (
+        isinstance(authoring, Mapping)
+        and authoring.get("forest") == []
+        and not authoring.get("scene")
+    )
+
+
 def _source_root(path: str) -> str:
     """The parameter a value-source path belongs to (the validator owns the grammar)."""
 
@@ -1123,10 +1138,7 @@ class ComposerDraftSession:
         saved_revision = state["saved_program_revision"]
         saved_document = state["saved_document"]
         saved_empty_authoring = (
-            isinstance(saved_document, dict)
-            and saved_document.get("forest") == []
-            and not saved_document.get("scene")
-            and saved_revision is None
+            is_empty_program(saved_document) and saved_revision is None
         )
         if (
             state["schema_version"] != _RETAINED_STATE_API_VERSION
@@ -1316,7 +1328,7 @@ class ComposerDraftSession:
         program_document = program.to_dict() if program is not None else None
         applicability = (
             {"applyReady": True, "unavailableReason": None}
-            if program_document is not None
+            if program_document is not None or is_empty_program(self._authoring)
             else {
                 "applyReady": False,
                 "unavailableReason": {
@@ -1598,7 +1610,7 @@ class ComposerDraftSession:
         """Prepare one Discard-to-Applied replacement that preserves Saved."""
 
         if isinstance(applied, dict):
-            if catalog is None or applied.get("forest") != [] or applied.get("scene"):
+            if catalog is None or not is_empty_program(applied):
                 raise ValueError("Discard without a Program requires verified empty authoring")
             program, diagnostics = derive_candidate(deepcopy(applied), catalog)
             authoring = deepcopy(applied)

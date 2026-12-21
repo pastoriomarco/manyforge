@@ -23,6 +23,14 @@ import re
 import stat
 from typing import Iterable, Literal
 
+# One Scenario name: the project folder name without its ``.scenario``
+# suffix, which Save also writes as the scenario_id and manifest name.
+# Letters, digits, "_" and "-", starting with a letter or digit; no dots or
+# spaces. Save and Execute use this one rule. The frontend twin is
+# ``SCENARIO_NAME_PATTERN`` in ``frontend/src/state/newScenario.ts``.
+SCENARIO_NAME_MAX = 128
+SCENARIO_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
+
 _URI_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
 
 

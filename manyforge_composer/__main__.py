@@ -79,12 +79,12 @@ def _removed_runtime_option(argv: Sequence[str]) -> str | None:
 def _open_startup_scenario_document(
     state: ComposerState, headless_client: Any, project_path: str
 ) -> None:
-    """Open the startup project through the one Load path, or start empty.
+    """Open the startup project through the one Load path.
 
     Any refusal (for example a Scenario still applied in Manager) logs one
     warning and records the notice the GUI shows; Composer still starts
-    serving. A refusal before the workspace commit leaves it empty. There is
-    no retry; it runs once the headless API listens.
+    serving. A refusal before the workspace commit leaves no Draft open. There
+    is no retry; it runs once the headless API listens.
     """
 
     try:
@@ -113,6 +113,21 @@ def _open_startup_scenario_document(
             "code": code if isinstance(code, str) else "startup_scenario_load_failed",
             "reason": reason if isinstance(reason, str) else None,
         }
+
+
+def _open_start_workspace(
+    state: ComposerState, headless_client: Any, startup_project: str | None
+) -> None:
+    """Load the startup project, if one is given; without an open Draft after
+    that, open the Drafts of the built-in Untitled Scenario."""
+
+    if startup_project is not None:
+        _open_startup_scenario_document(state, headless_client, startup_project)
+    from manyforge_composer.backend.routes_scenario_documents import (
+        open_untitled_drafts,
+    )
+
+    open_untitled_drafts(state)
 
 
 def _wait_for_headless_listening(headless_client: Any) -> None:
@@ -237,12 +252,10 @@ def main() -> None:
             enable_mcp=args.mcp_http,
             settings_store=ComposerSettingsStore(settings_dir),
         )
-        if args.startup_scenario_document is not None:
-            if headless_client is None:
-                parser.error("--startup-scenario-document requires --headless-api-url")
-            _open_startup_scenario_document(
-                state, headless_client, args.startup_scenario_document
-            )
+        if headless_client is not None:
+            _open_start_workspace(state, headless_client, args.startup_scenario_document)
+        elif args.startup_scenario_document is not None:
+            parser.error("--startup-scenario-document requires --headless-api-url")
         # The application middleware already emits bounded structured access
         # records. Uvicorn's per-request duplicate is unbounded hot-path I/O
         # and can delay the control WebSocket under read-heavy workloads.

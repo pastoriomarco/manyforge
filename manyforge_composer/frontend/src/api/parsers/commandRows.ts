@@ -63,7 +63,8 @@ const APPLY_STEPS = [
 
 /** Each Apply-level kind's closed list of steps. */
 export const APPLY_COMMAND_STEPS: Readonly<Record<ApplyCommandRowKind, readonly string[]>> = {
-  deployment_apply: APPLY_STEPS,
+  // An Apply without a Program clears the Scene, as New does.
+  deployment_apply: [...APPLY_STEPS, 'clearing_scene'],
   deployment_revert: APPLY_STEPS,
   program_apply: APPLY_STEPS,
   program_revert: APPLY_STEPS,

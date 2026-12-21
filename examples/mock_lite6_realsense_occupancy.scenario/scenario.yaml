@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:be52ce9d0f881a742c6cff3e7ffbaa952b3e4e3efecaf9cd2b25edcd365844af",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.2"
+    "manyforge_version": "0.5.0"
   },
   "scenario_id": "mock_lite6_realsense_occupancy",
   "source_snapshot": {

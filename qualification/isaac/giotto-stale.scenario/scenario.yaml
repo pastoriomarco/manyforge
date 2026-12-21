@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:30617e409658e2eb10595622d5aa44ede0b15a3991968e3a7a13173291153e30",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.2"
+    "manyforge_version": "0.5.0"
   },
   "scenario_id": "giotto-stale",
   "source_snapshot": {

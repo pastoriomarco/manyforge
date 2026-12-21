@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:315b3f3ab87528afd490af0855351c72bb24d184de9202193903d66eeef65337",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.2"
+    "manyforge_version": "0.5.0"
   },
   "scenario_id": "mock_stop_matrix_cell",
   "source_snapshot": {

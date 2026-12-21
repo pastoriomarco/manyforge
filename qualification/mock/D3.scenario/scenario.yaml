@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:88c0c5b923ac903b15ddba4888e4729ffbce382d9608b1f2c142a700432c5e75",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.2"
+    "manyforge_version": "0.5.0"
   },
   "scenario_id": "D3",
   "source_snapshot": {

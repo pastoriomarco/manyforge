@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.14)
-project(manyforge_roboplan VERSION 0.4.2 LANGUAGES CXX)
+project(manyforge_roboplan VERSION 0.5.0 LANGUAGES CXX)
 
 # The package version is checked against the release VERSION by CI.
 set_property(SOURCE src/camera_component_adapter.cpp test/test_camera_component_adapter.cpp

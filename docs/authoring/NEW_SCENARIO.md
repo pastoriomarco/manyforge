@@ -7,9 +7,12 @@ example from `examples/` and changing it is the other way to start.
 
 ## Steps
 
-1. **New** (top bar). The cell is emptied and the built-in Untitled Scenario
-   is open: no components, an empty Program, an empty Scene. Save is disabled
-   for Untitled; you save it in step 5.
+1. **Start from Untitled.** When ManyForge starts without a Scenario, the
+   built-in Untitled Scenario is already open as your Draft: no components, an
+   empty Program, an empty Scene. Go on with step 2. If another Scenario is
+   open or applied, press **New** (top bar): it empties the cell and replaces
+   what is open with Untitled. Save is disabled for Untitled; you save it in
+   step 5.
 2. **Add the components** (Components, **Add component**). Pick the kind and
    the entry, check the component id, then **Add to Draft**. Every arm is
    under **Robots**, by vendor. An arm with its own robot controller (a Lite
@@ -25,9 +28,14 @@ example from `examples/` and changing it is the other way to start.
      before you apply.
    - An I/O bank on the Real lane needs its PLC side running
      ([I/O banks](IO_BANKS.md)).
+   You can **Apply** and save now, before writing a Program: an empty
+   Program (no nodes and no Scene content) is accepted, the components come
+   up, and Execute stays unavailable until a Program is applied. Such a
+   Deployment Apply empties the Scene, as New does.
 3. **Write the Program** (Program). Drag a node from the **Nodes** palette onto
    the canvas. A Program has exactly one root: to run several steps, start
-   with a **Sequence** node and add the steps under it. Until the Program has a root,
+   with a **Sequence** node and add the steps under it. While the Program is
+   unfinished (nodes or Scene content that do not yet form a valid Program),
    Apply stays disabled; hovering over it shows the reason.
    - What the Program needs is checked against the cell at Apply: every
      component, target and model it refers to must be in the Deployment, and

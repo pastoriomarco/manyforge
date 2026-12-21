@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:5807aa629129b102986f058449d102f195d2e4fb23323a45e288a318ad0f2b6d",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.2"
+    "manyforge_version": "0.5.0"
   },
   "scenario_id": "blend-stop",
   "source_snapshot": {

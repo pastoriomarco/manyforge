@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Before 1.0, a minor release (0.x.0) may change public interfaces and file
 formats; such changes are listed explicitly.
 
-## 0.5.0 – Unreleased
+## 0.5.0 – 2026-12-22
 
 ### Upgrading from 0.4.x
 
@@ -61,6 +61,19 @@ formats; such changes are listed explicitly.
 
 ### Behaviour changes
 
+- ManyForge starts with the built-in Untitled Scenario open as an editable
+  Draft, so nodes and components can be added without pressing New first.
+  Nothing is applied at start. New still empties the cell and replaces what is
+  open.
+  Save As before the first Apply saves the empty Scenario and, as after New,
+  asks first when the Drafts hold unapplied edits.
+- Apply (Deployment and Program) and Save accept an empty Program (no nodes,
+  no Scene content), so a robot can be added and applied before any node is
+  written. Applying an empty Program removes the applied Program; Execute
+  stays unavailable until one is applied. A Deployment Apply with an empty
+  Program also empties the Scene, as New does, and its confirmation names
+  attached parts; a Program-only Apply keeps the Scene. An unfinished
+  Program is still refused.
 - A component's start could wait about a second for ROS discovery on a host
   with default UDP buffer limits (seen once in 60 Applies: host-wide
   `UdpRcvbufErrors`, and a 1.136 s wait that matches one lost endpoint-discovery
@@ -348,6 +361,8 @@ formats; such changes are listed explicitly.
 
 ### Changed
 
+- The Program tree places nodes stacked in the same branch closer together,
+  so more of it fits on screen. Nodes placed by hand keep their position.
 - With Zenoh and the `this_host` or `listed_hosts` discovery, the cell and
   its peer kits set only the mode, the router addresses, multicast scouting
   and shared memory, through `ZENOH_CONFIG_OVERRIDE` (`ros_default` uses
@@ -588,6 +603,13 @@ formats; such changes are listed explicitly.
 
 ### Fixed
 
+- A cell without a robot no longer reports errors about planning, the
+  execution target, motion Stop, Preview and Execute.
+- Execute accepts every Scenario name that Save accepts. Names with a capital
+  letter or a leading digit, "Untitled" included, were refused with "An
+  internal check failed".
+- Deployment controls no longer stay locked when an edit, such as adding a
+  component, finishes while the Deployment is still being read.
 - With Zenoh selected, the cell starts again: its router container starts
   directly with ROS instead of stopping at the image's build-directory check,
   and the robot controllers no longer abort at start-up, because the cell

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.15)
-project(manyforge_occupancy_map VERSION 0.4.2 LANGUAGES CXX)
+project(manyforge_occupancy_map VERSION 0.5.0 LANGUAGES CXX)
 
 option(BUILD_TESTING "Build unit tests" ON)
 find_package(Eigen3 REQUIRED)

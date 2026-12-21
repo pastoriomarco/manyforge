@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:af164bf6c7c5fcd90b9c5a9fadeba4db55afc15ab68a002a48a4c0c41ace2f93",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.2"
+    "manyforge_version": "0.5.0"
   },
   "scenario_id": "mock_uf850_xarm_gripper",
   "source_snapshot": {

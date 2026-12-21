@@ -99,7 +99,7 @@ runs like the operator mode: Composer serves the GUI and its API at
 one Scenario project at start through the ordinary Load, as `start --project`
 does: a bundled `examples/<name>.scenario`, or the absolute host path of a
 project inside one of the [project folders](#project-folders). Without it the
-workspace starts empty. The bundled `examples/` are read-only in the image:
+empty Untitled Scenario is open. The bundled `examples/` are read-only in the image:
 your Scenarios live, and are saved, in the host folders listed under
 `project_folders` in the [site settings](#site-settings) file. `status` prints
 the JSON of every owner (with `--project`, also the Scenario), `logs` passes
@@ -731,7 +731,7 @@ Startup builds the ROS execution host and shared candidate worker in the existin
 ROS graph and stages the Manager-owned installed targets. Starting without a
 project uses the canonical-empty ROS producer. `--project` requests ordinary
 startup Load/Apply; `--bootstrap-project` derives an empty predecessor from the
-intended Scenario and opens an empty workspace. The two project options remain
+intended Scenario and opens the empty Untitled Scenario. The two project options remain
 mutually exclusive. Either accepts a Scenario with at least one ros2_control
 execution component; I/O provider, pose source and AI model components may sit
 next to it. Startup refuses any other component kind.
@@ -819,9 +819,10 @@ is left `Exited`; run the start command again, which removes the stale
 container on its own. Durable journals, incidents and runtime files remain on
 the host as evidence. Every full development workbench restart creates a fresh
 empty cell; previous runtime state is never adopted or replayed. An explicitly
-supplied `--project` still uses the ordinary startup Load path. Without it, Load
-the Saved Scenario in Composer when ready, or press New for an empty Untitled
-Scenario; no Activate, Execute or Reset is submitted automatically. An opt-in
+supplied `--project` still uses the ordinary startup Load path. Without it, the
+built-in Untitled Scenario is open as an editable Draft: compose at once, or Load
+a Saved Scenario; no Apply, Activate, Execute or Reset is submitted
+automatically. An opt-in
 automatic start after a reboot is described in
 [Start after a host reboot](START_AFTER_REBOOT.md).
 
@@ -1191,6 +1192,11 @@ exported references. Do not use Save As as an asset-collection operation.
   repeat New or Load. Save is disabled for
   Untitled; Save Scenario as writes it to a project folder and continues
   there. Unsaved Untitled changes are not recovered after a Composer restart.
+  Untitled is also what is open after a start: only its Drafts are opened,
+  nothing is applied. If the `--project` Load is refused, a notice names the
+  reason and Untitled is open instead. If Composer alone is started again
+  while a Scenario is applied, or what is applied cannot be read, no Draft is
+  open: use Load or New.
   Step by step: [Build a Scenario from scratch](../authoring/NEW_SCENARIO.md).
 - **Load Scenario** applies the differences from the current cell once.
   It keeps unchanged live components, including faulted ones. A kept Mock
@@ -1213,12 +1219,20 @@ exported references. Do not use Save As as an asset-collection operation.
 - **Apply** (Deployment) makes the Draft the running configuration. Replaced
   and removed components are disabled and stopped first; affected components
   come back prepared. Apply is refused while a Program run is in progress.
+- **Empty Program.** Apply and Save accept a Program with no nodes and no
+  Scene content, for example to bring up a robot before writing any step.
+  Applying it removes the applied Program from the cell; Execute stays
+  unavailable until a Program is applied. When the Deployment is applied with
+  an empty Program, the Scene is emptied as by New (the confirmation names
+  attached parts); a Program-only Apply keeps the Scene. An unfinished Program (nodes or
+  Scene content that do not form a valid Program) is refused by Apply.
 - **Revert** is offered while the Saved Scenario differs from the Applied
   one. After New, the empty Program has nothing to revert until you edit it;
   then Revert is offered and does the same as Discard (both return to the
   empty Program).
 - **Apply** and **Revert**, of the Program or the Deployment, keep the live
-  Scene: objects stay where they are; only Load and New initialize it. The
+  Scene: objects stay where they are; only Load, New and a Deployment Apply
+  with an empty Program initialize it. The
   confirmation offers **Reload initial scene** (off by default) on every
   Deployment Apply and Revert, and on a Program Apply or Revert when the
   Program's initial scene changes. Once the Apply or Revert is Applied, a

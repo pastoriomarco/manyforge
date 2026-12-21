@@ -34,7 +34,11 @@ from manyforge_behavior.model_source_capture import (
     program_scene_mesh_shapes,
     read_scene_mesh,
 )
-from manyforge_behavior.project_paths import ProjectPathRule
+from manyforge_behavior.project_paths import (
+    SCENARIO_NAME_MAX,
+    SCENARIO_NAME_PATTERN,
+    ProjectPathRule,
+)
 from .security import (
     SCENARIO_PROJECT_READ_ONLY_MESSAGE,
     UNTITLED_SCENARIO_PATH,
@@ -97,13 +101,6 @@ SCENARIO_SAVE_MARKER = ".manyforge-save-pending.json"
 # Save failed after it created the project or published a file in it.
 SCENARIO_SAVE_INCOMPLETE = "scenario_artifact_save_incomplete"
 SCENARIO_SOURCE_SNAPSHOT_VERSION = "manyforge.scenario.source_snapshot.v1"
-# One Scenario name: the project folder name without its ``.scenario``
-# suffix, which Save also writes as the scenario_id and manifest name.
-# Letters, digits, "_" and "-", starting with a letter or digit; no dots or
-# spaces. The frontend twin is ``SCENARIO_NAME_PATTERN`` in
-# ``frontend/src/state/newScenario.ts``.
-SCENARIO_NAME_MAX = 128
-SCENARIO_NAME_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
 SCENARIO_PROJECT_SUFFIX = ".scenario"
 _SCENARIO_NAME = re.compile(SCENARIO_NAME_PATTERN)
 # Folders Upgrade and load leaves next to a project (scenario_upgrade): the

@@ -118,7 +118,7 @@ def test_scenario_compatibility_labels_are_removed(tmp_path: Path, capsys) -> No
     document = build_scenario_document(
         scenario_id="labelled_cell", name="labelled_cell", description="",
         program_draft=empty_authoring(catalog), deployment_draft=None,
-        manyforge_version="0.4.2", last_known_status="ready")
+        manyforge_version="0.5.0", last_known_status="ready")
     project = Path(save_scenario_artifact(document, str(tmp_path / "labelled_cell.scenario"),
                                           allowed_roots=[str(tmp_path)], overwrite=False))
     member = project / "program.yaml"

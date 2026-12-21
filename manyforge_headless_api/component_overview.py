@@ -350,6 +350,38 @@ def _current_empty_physical_graph(
     )
 
 
+_NO_ROBOT_DETAIL = "No robot in this Scenario"
+
+
+def _applied_cell_has_no_robot(
+    runtime: Mapping[str, Any],
+    manager_source: Mapping[str, Any],
+    active: Mapping[str, Any],
+) -> bool:
+    """Whether the applied Deployment positively has no robot.
+
+    A robot (arm or motion component) has a controller control domain and
+    control bindings; a cell of I/O devices, sensors and other components, or
+    an empty cell, has only provider domains and no binding. A graph that
+    cannot be read or isn't the active one proves nothing.
+    """
+
+    graph = _mapping(active.get("cell_graph"))
+    revision = active.get("graph_revision")
+    domains = graph.get("control_domains")
+    return (
+        manager_source.get("available") is True
+        and isinstance(revision, str)
+        and bool(revision)
+        and runtime.get("active_graph_revision") == revision
+        and graph.get("graph_revision") == revision
+        and isinstance(graph.get("controllable_components"), list)
+        and graph.get("control_bindings") == []
+        and isinstance(domains, list)
+        and all(_mapping(domain).get("kind") == "provider" for domain in domains)
+    )
+
+
 def build_component_overview(
     *,
     runtime: Mapping[str, Any] | None,
@@ -882,6 +914,23 @@ def build_component_overview(
         )
     )
 
+    # A robot-less cell has no planner, motion target or motion Stop: those
+    # rows are not applicable, not faults. A failed owner read, or a host that
+    # doesn't report the cell Stop as available, stays an error.
+    no_robot = _applied_cell_has_no_robot(runtime, manager_section, active)
+    if no_robot:
+        absent = {"planner_collision"}
+        if not targets_error and not commandable_rows:
+            absent.add("execution_target")
+        if not control_error and cell_stop_action.get("available") is True:
+            absent.add("stop_capability")
+        for component in components:
+            if component["id"] in absent:
+                component.update(
+                    required=False, status=_NOT_APPLICABLE,
+                    detail=_NO_ROBOT_DETAIL, reason_code=None,
+                )
+
     # A verified zero-physical graph has no equipment prerequisites.
     # Keep the ordinary reduction intact if any actual source/owner fault is
     # present; in particular, no missing or unexpected error proves absence.
@@ -943,7 +992,7 @@ def build_component_overview(
                     status=(_NOT_APPLICABLE if component["id"] in {
                         "execution_target", "planner_collision", "stop_capability"
                     } else _OFFLINE),
-                    detail=("No robot in this Scenario" if component["id"] in {
+                    detail=(_NO_ROBOT_DETAIL if component["id"] in {
                         "execution_target", "planner_collision", "stop_capability"
                     } else "No components"), reason_code=empty_reason,
                 )
@@ -984,9 +1033,12 @@ def build_component_overview(
     scope_components: list[dict[str, Any]] = []
     for tile_id, label, contributors in scopes:
         empty_scope = quiet_empty and tile_id in {"plan_preview", "execute_control"}
+        # Plan / Preview moves a robot; Execute / Control still runs a Program.
+        absent_scope = no_robot and tile_id == "plan_preview" and not empty_scope
         status = (
             _NOT_APPLICABLE if empty_scope and tile_id == "execute_control"
             else _OFFLINE if empty_scope
+            else _NOT_APPLICABLE if absent_scope
             else _scope_status(components_by_id, contributors)
         )
         scope_components.append(
@@ -995,19 +1047,22 @@ def build_component_overview(
                 label,
                 status,
                 (
-                    "No robot in this Scenario"
+                    _NO_ROBOT_DETAIL
                     if empty_scope and tile_id == "execute_control"
                     else "No components"
                     if empty_scope
+                    else _NO_ROBOT_DETAIL
+                    if absent_scope
                     else f"{label} prerequisites are current"
                     if status == _HEALTHY
                     else f"one or more {label} prerequisites are not current"
                 ),
-                required=not empty_scope,
+                required=not (empty_scope or absent_scope),
                 required_for=(label,),
                 reason_code=(
                     empty_reason if empty_scope else
-                    None if status == _HEALTHY else f"{tile_id}_unavailable"
+                    None if status == _HEALTHY or absent_scope
+                    else f"{tile_id}_unavailable"
                 ),
                 scope="functional_scope",
                 contributor_ids=contributors,
@@ -1017,7 +1072,7 @@ def build_component_overview(
     if quiet_empty:
         components_by_id["viewer_model"].update(
             required=False, status=_NOT_APPLICABLE,
-            detail="No robot in this Scenario", reason_code=empty_reason,
+            detail=_NO_ROBOT_DETAIL, reason_code=empty_reason,
         )
 
     functional_statuses = [

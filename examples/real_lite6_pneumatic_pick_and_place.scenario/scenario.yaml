@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:2a6eb2c654bfe35aabaefdfe30a7d8d39aa2a595728e92fad42cf5a79e0c9468",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.2"
+    "manyforge_version": "0.5.0"
   },
   "scenario_id": "real_lite6_pneumatic_pick_and_place",
   "source_snapshot": {

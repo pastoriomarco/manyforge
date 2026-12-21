@@ -28,6 +28,7 @@ from manyforge_behavior.failure_details import (
     MAX_FAILURE_ORIGIN_TEXT_BYTES,
     require_failure_details,
 )
+from manyforge_behavior.project_paths import SCENARIO_NAME_MAX, SCENARIO_NAME_PATTERN
 from manyforge_behavior.json_scalars import (
     MAXIMUM_INT64,
     MAXIMUM_SAFE_INTEGER,
@@ -756,8 +757,7 @@ class ProgramRunStartRequest(CallerAttributionRequest):
     """Start exactly the Applied Program selected by these immutable facts."""
 
     scenario_id: Annotated[
-        str,
-        Field(min_length=1, max_length=128, pattern=r"^[a-z][a-z0-9_.-]*$"),
+        str, Field(min_length=1, max_length=SCENARIO_NAME_MAX, pattern=SCENARIO_NAME_PATTERN)
     ]
     source_document_digest: Annotated[str, Field(pattern=SHA256_PATTERN)]
     expected_applied_record_digest: Annotated[

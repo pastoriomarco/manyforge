@@ -66,7 +66,7 @@ from .deployment_intent import (
     DEPLOYMENT_INTENT_API_VERSION,
     effective_machine_lanes,
 )
-from .draft_session import DraftSessionError
+from .draft_session import DraftSessionError, is_empty_program
 from .apply_orchestration import (
     ApplyRefused,
     ApplyStepFailed,
@@ -1508,12 +1508,16 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
                     status_code=404,
                 )
             )
-        program = state.draft_session.retained_state().get("program")
+        program_state = state.draft_session.retained_state()
+        program = program_state.get("program")
+        authoring = program_state.get("authoring")
+        # An empty Program applies as "no Program", as New and Load do.
+        no_program = program is None and is_empty_program(authoring)
         source_document_digest = state.scenario_source_document_digest
         scenario_id = state.scenario_document_id
         project_path = state.scenario_project_path
         if (
-            not isinstance(program, dict)
+            not (isinstance(program, dict) or no_program)
             or not isinstance(source_document_digest, str)
             or not isinstance(scenario_id, str)
             or not isinstance(project_path, str)
@@ -1542,9 +1546,19 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
                 if isinstance(publication, dict)
                 else None
             )
-            program_revision = (
-                program.get("program_revision") if isinstance(program, dict) else None
-            )
+            if applied_context is None:
+                program_applied = False
+            elif no_program:
+                program_applied = (
+                    publication.get("program_outcome") == {"kind": "no_program"}
+                    and applied_context.get("program_authoring") == authoring
+                )
+            else:
+                program_revision = program.get("program_revision")
+                program_applied = (
+                    isinstance(program_revision, str)
+                    and _applied_program_revision(state) == program_revision
+                )
             if (
                 applied_context is not None
                 and applied_context.get("deployment") == deployment
@@ -1553,8 +1567,7 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
                 and applied_context.get("source_document_digest") == source_document_digest
                 and applied_context.get("scenario_id") == scenario_id
                 and applied_context.get("scenario_project_path") == project_path
-                and isinstance(program_revision, str)
-                and _applied_program_revision(state) == program_revision
+                and program_applied
             ):
                 raise refused_before_effect(
                     409,
@@ -1605,7 +1618,8 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
                 "graph_revision": current_graph,
             },
             "expected_admission_generation": body.expected_admission_generation,
-            "scene_initialization": "preserve",
+            # An Apply without a Program empties the Scene, as New does.
+            "scene_initialization": "initialize" if no_program else "preserve",
             "application_start_id": body.application_start_id,
             "request_key": new_request_key().hex(),
             "confirmation_token": None,
@@ -1615,6 +1629,8 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
             "draft_revision": body.expected_draft_revision,
             "post_state": pre_state,
         }
+        if no_program:
+            intent["program_authoring"] = deepcopy(authoring)
 
         prepared: dict[str, Any] = {}
 
@@ -1629,8 +1645,10 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
                     status_code=409,
                 )
             latest_bundle, latest_graph = manager_current()
+            latest_program = state.draft_session.retained_state()
             if (
-                state.draft_session.retained_state().get("program") != program
+                latest_program.get("program") != program
+                or (no_program and latest_program.get("authoring") != authoring)
                 or state.scenario_source_document_digest != source_document_digest
                 or (
                     _claim is not None
@@ -2121,4 +2139,8 @@ class _DraftApplyPorts(HeadlessApplyPorts):
         generation = self._client.authoring_admission().get("admission_generation")
         body = self._body.model_copy(update={"expected_admission_generation": generation})
         response = self._authored_candidate(body, apply=True)
-        self.wait_for_manager_apply(response["result"])
+        result = response["result"]
+        self.wait_for_manager_apply(result)
+        activation = result.get("prepared_activation") or {}
+        if activation.get("program_outcome") == {"kind": "no_program"}:
+            self.wait_for_scene_clear(result)

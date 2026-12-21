@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:ad4c04acbc69d4b19ab0ef482d029c9907a0c6fa1c27402a8840f251bca811ee",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.2"
+    "manyforge_version": "0.5.0"
   },
   "scenario_id": "sim_lite6_pick_and_place",
   "source_snapshot": {

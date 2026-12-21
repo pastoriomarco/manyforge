@@ -611,7 +611,8 @@ def test_warm_empty_requires_current_matching_fault_free_owner_projections(path,
     overview = build_component_overview(**facts)
     assert overview == _without_empty_rule(facts)
     assert overview["summary_label"] != "No components"
-    assert _by_id(overview)["plan_preview"]["required"] is True
+    # The applied graph is still empty: nothing needs a robot.
+    assert _by_id(overview)["plan_preview"]["status"] == "not_applicable"
 
 
 def test_loaded_owner_not_ready_remains_a_required_fault() -> None:
@@ -702,3 +703,156 @@ def test_overview_codes_and_fallback_reasons_have_catalog_rows() -> None:
         "canonical_empty", "no_physical_components",
     ):
         assert code in ERROR_TEXT, code
+
+
+_ROBOT_ROWS = (
+    "plan_preview", "execute_control", "execution_target", "planner_collision",
+    "stop_capability",
+)
+
+
+def _robot_less_facts(*, provider_io: bool) -> dict[str, Any]:
+    """An applied Program on a cell without a robot, its owners answering."""
+
+    facts = _facts()
+    runtime = facts["runtime"]
+    active = runtime["sections"]["manager"]["payload"]["active"]
+    runtime["active_graph_revision"] = active["graph_revision"]
+    runtime["active_retained_bundle_id"] = active["retained_bundle_id"]
+    active["cell_graph"] = {
+        "cell_id": "cell-a",
+        "graph_revision": active["graph_revision"],
+        "model_instances": [],
+        "controllable_components": (
+            [{"controllable_component_id": "io-a", "runtime_unit_ids": ["io.unit"]}]
+            if provider_io else []
+        ),
+        "control_bindings": [],
+        "control_domains": (
+            [{"control_domain_id": "io-a.signals", "kind": "provider"}]
+            if provider_io else []
+        ),
+    }
+    facts["component_model"] = _model(*([_component("io-a")] if provider_io else []))
+    facts["execution_targets_response"]["targets"]["components"] = []
+    return facts
+
+
+def _faulted(overview: dict[str, Any]) -> set[str]:
+    return {
+        row["id"] for row in overview["components"]
+        if row["required"] and row["status"] in {"fault", "offline"}
+    }
+
+
+@pytest.mark.parametrize("provider_io", [True, False])
+def test_robot_less_cell_reports_no_robot_errors(provider_io) -> None:
+    overview = build_component_overview(**_robot_less_facts(provider_io=provider_io))
+    rows = _by_id(overview)
+    assert _faulted(overview) == set()
+    assert overview["readiness"] == "ready"
+    assert rows["execute_control"]["status"] == "healthy"
+    for key in ("plan_preview", "execution_target", "planner_collision", "stop_capability"):
+        assert rows[key]["status"] == "not_applicable"
+        assert rows[key]["required"] is False
+        assert rows[key]["reason_code"] is None
+
+
+@pytest.mark.parametrize(("fact", "row"), [
+    ("execution_targets", "execution_target"),
+    ("execution_control", "stop_capability"),
+])
+def test_robot_less_cell_keeps_failed_owner_reads(fact, row) -> None:
+    facts = _robot_less_facts(provider_io=True)
+    facts[f"{fact}_response"] = None
+    facts["errors"][fact] = {"code": "execution_owner_unavailable"}
+    overview = build_component_overview(**facts)
+    assert {row, "execute_control"} <= _faulted(overview)
+
+
+def test_robot_less_cell_keeps_its_own_component_fault() -> None:
+    facts = _robot_less_facts(provider_io=True)
+    facts["component_model"] = _model(_component("io-a", "fault", fault={
+        "code": "fault_communication", "clearable": True,
+        "operator_action": "recover", "since_ns": 1, "since_utc_ns": 2}))
+    overview = build_component_overview(**facts)
+    assert _faulted(overview) == {"component:io-a", "execute_control"}
+    assert overview["readiness"] == "fault"
+
+
+def _robot_cell_facts() -> dict[str, Any]:
+    """A robot cell whose planner, targets and Stop are not offered."""
+
+    facts = _robot_less_facts(provider_io=False)
+    graph = facts["runtime"]["sections"]["manager"]["payload"]["active"]["cell_graph"]
+    graph["controllable_components"] = [
+        {"controllable_component_id": "robot-a", "runtime_unit_ids": ["robot.native"]}
+    ]
+    graph["control_domains"] = [
+        {"control_domain_id": "robot-a.arm", "controller_topology_id": "arm"}
+    ]
+    return facts
+
+
+@pytest.mark.parametrize("bindings", [
+    [], [{"capability_id": "execution.trajectory.execute"}],
+])
+def test_robot_cell_still_reports_every_missing_contract(bindings) -> None:
+    facts = _robot_cell_facts()
+    graph = facts["runtime"]["sections"]["manager"]["payload"]["active"]["cell_graph"]
+    graph["control_bindings"] = bindings
+    overview = build_component_overview(**facts)
+    assert set(_ROBOT_ROWS) <= _faulted(overview)
+
+
+@pytest.mark.parametrize(("path", "value"), [
+    (("available",), False),
+    (("payload", "active", "cell_graph"), None),
+    (("payload", "active", "cell_graph", "control_bindings"), None),
+    (("payload", "active", "cell_graph", "control_domains"), None),
+    (("payload", "active", "cell_graph", "controllable_components"), None),
+    (("payload", "active", "cell_graph", "graph_revision"), "another-graph"),
+])
+def test_unreadable_deployment_never_proves_there_is_no_robot(path, value) -> None:
+    facts = _robot_less_facts(provider_io=False)
+    target = facts["runtime"]["sections"]["manager"]
+    for part in path[:-1]:
+        target = target[part]
+    target[path[-1]] = value
+    assert set(_ROBOT_ROWS) <= _faulted(build_component_overview(**facts))
+
+
+def test_robot_less_cell_keeps_a_cell_stop_the_host_does_not_offer() -> None:
+    facts = _robot_less_facts(provider_io=True)
+    facts["execution_control_response"]["control_state"]["cell_stop_action"]["available"] = False
+    overview = build_component_overview(**facts)
+    assert {"stop_capability", "execute_control"} <= _faulted(overview)
+
+
+def test_robot_less_cell_keeps_a_stopped_component_visible() -> None:
+    facts = _robot_less_facts(provider_io=True)
+    stop = {"code": "estop", "since_ns": 1, "since_utc_ns": 2}
+    facts["component_model"] = _model(_component("io-a", "prepared", stop=stop))
+    tile = _by_id(build_component_overview(**facts))["component:io-a"]
+    assert (tile["required"], tile["status"], tile["reason_code"]) == (True, "waiting", "estop")
+
+
+@pytest.mark.parametrize("stop_offered", [True, False])
+def test_gripper_without_an_arm_keeps_its_stop_and_faults(stop_offered) -> None:
+    facts = _robot_cell_facts()
+    graph = facts["runtime"]["sections"]["manager"]["payload"]["active"]["cell_graph"]
+    graph["control_bindings"] = [
+        {"capability_id": "execution.stop.soft" if stop_offered else "tool.gripper.open"}
+    ]
+    facts["execution_targets_response"]["targets"]["components"] = [{
+        "controllable_component_id": "gripper-a",
+        "targets": [{"command_target_id": "gripper", "presentation": "gripper",
+                     "command": {}}],
+    }]
+    facts["component_model"] = _model(_component("gripper-a", "fault", fault={
+        "code": "fault_communication", "clearable": True,
+        "operator_action": "recover", "since_ns": 1, "since_utc_ns": 2}))
+    rows = _by_id(build_component_overview(**facts))
+    assert rows["component:gripper-a"]["status"] == "fault"
+    assert rows["stop_capability"]["required"] is True
+    assert rows["stop_capability"]["status"] == ("healthy" if stop_offered else "offline")

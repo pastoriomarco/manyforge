@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <package format="3">
   <name>manyforge_data_interfaces</name>
-  <version>0.4.2</version>
+  <version>0.5.0</version>
   <description>Vendor-neutral data exchange action and device descriptions.</description>
   <maintainer email="pastoriomarco@gmail.com">Marco Pastorio</maintainer>
   <license>Apache-2.0</license>

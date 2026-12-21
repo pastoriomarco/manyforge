@@ -180,7 +180,7 @@ describe('Apply-level command rows (OD-214)', () => {
   it('refuses a step of another kind or a status that does not carry the step', () => {
     for (const row of [
       applyRow({ kind: 'scenario_load', step: 'emptying', step_source: null }),
-      applyRow({ kind: 'deployment_apply', step: 'clearing_scene', step_source: null }),
+      applyRow({ kind: 'program_apply', step: 'clearing_scene', step_source: null }),
       applyRow({ step: 'disabling', step_source: { status: 'manager_apply', apply_id: 4, apply_generation: 2 } }),
       applyRow({ step_source: { status: 'manager_apply', apply_id: 4 } }),
       applyRow({ kind: 'scenario_open' }),

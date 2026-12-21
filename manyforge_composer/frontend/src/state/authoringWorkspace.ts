@@ -85,7 +85,7 @@ export function programActionUnavailableReason(
         || (workspace.saved.matchesDraft && workspace.applied.matchesDraft === true))
         ? 'Nothing to revert: the Saved Program matches Applied.' : null;
   }
-  return !workspace.draft.program || !workspace.applicability.applyReady
+  return !workspace.applicability.applyReady
     ? 'Complete the Draft before Apply.'
     : workspace.applied.matchesDraft === true ? 'Nothing to apply: the Program Draft matches Applied.' : null;
 }

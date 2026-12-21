@@ -13,7 +13,7 @@
   "saved_status": {
     "checked_content_digest": "sha256:313d5422ee157adea5ebbc472aac1ad9bb3277e71a7d6ca7906bd9bcf005221f",
     "last_known_status": "unknown",
-    "manyforge_version": "0.4.2"
+    "manyforge_version": "0.5.0"
   },
   "scenario_id": "D3-place",
   "source_snapshot": {

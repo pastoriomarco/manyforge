@@ -372,8 +372,8 @@ Run between that check and the Scene commit.
 Open `http://<advertised-host>:9000/` once `start` or `status` reports
 `ready`. The Composer flow is the same as with the workbench:
 
-1. **Load Scenario** to open a Scenario, or **New** to open the empty
-   Untitled Scenario. New empties the cell (Apply of the empty Untitled
+1. After a start the empty Untitled Scenario is open, ready to edit. **Load
+   Scenario** opens a saved Scenario instead; **New** returns to Untitled. New empties the cell (Apply of the empty Untitled
    Scenario). Load applies the differences from the current cell. Check the
    component rows before enabling. A fault alone does not restart a component.
    Correct the cause and use the offered recovery action. If controller

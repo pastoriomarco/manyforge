@@ -22,7 +22,7 @@ SERIAL = "130322270001"
 LAUNCH = {"package": "manyforge_perception_provider", "launch_file": "isaac_perception.launch.py"}
 PER_CONTAINER = {"template": "perception", "image": PER_IMAGE, "launch": LAUNCH}
 CAM_CONTAINER = {"template": "realsense_driver", "image": CAM_IMAGE}
-HANDEYE_CONTAINER = {"template": "handeye", "image": "manyforge-handeye:0.4.2"}
+HANDEYE_CONTAINER = {"template": "handeye", "image": "manyforge-handeye:0.5.0"}
 COLOR_IMAGE = "/manyforge/wrist_camera/camera/color/image_raw"
 COLOR_INFO = "/manyforge/wrist_camera/camera/color/camera_info"
 CONFIGURATION = '{"workpiece_model":{"model_id":"giotto_marker"}}'
@@ -240,7 +240,7 @@ def test_handeye_uses_only_the_color_stream_and_cpu(tmp_path):
     assert [event["event"] for event in rig.events] == ["started", "handeye_ready", "exited"]
     assert rig.events[1]["service_port"] == 12345
     body = rig.docker.bodies["manyforge-handeye"]
-    assert body["Image"] == "manyforge-handeye:0.4.2"
+    assert body["Image"] == "manyforge-handeye:0.5.0"
     assert body["Cmd"] == ["python3", "-m", "manyforge_handeye", "--ros-args",
                            "-p", f"image_topic:={COLOR_IMAGE}", "-p", f"camera_info_topic:={COLOR_INFO}"]
     host = body["HostConfig"]

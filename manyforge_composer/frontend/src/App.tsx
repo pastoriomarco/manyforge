@@ -576,12 +576,21 @@ export default function App() {
   const programSceneIds = useMemo(() => (programDraftAuthoring === null ? null
     : (programDraftAuthoring.scene ?? []).map((resource) => resource.scene_resource_id)),
   [programDraftAuthoring]);
-  const sceneResourceIds = useMemo(() => {
+  const liveScene = useMemo(() => {
     const section = headlessSnapshot?.runtime.sections.logicalScene;
-    if (!section?.available || section.freshness !== 'fresh' || section.payload === null) return [];
-    try { return parseLogicalSceneProjection(section.payload).snapshot?.objects.map((item) => item.scene_resource_id) ?? []; }
-    catch { return []; }
+    if (!section?.available || section.freshness !== 'fresh' || section.payload === null) return null;
+    try { return parseLogicalSceneProjection(section.payload).snapshot; }
+    catch { return null; }
   }, [headlessSnapshot]);
+  const sceneResourceIds = useMemo(
+    () => liveScene?.objects.map((item) => item.scene_resource_id) ?? [],
+    [liveScene]);
+  const carriedParts = useMemo(
+    () => liveScene?.carried_object_attachments.map((item) => ({
+      sceneResourceId: item.scene_resource_id,
+      componentId: item.controllable_component_id,
+    })) ?? [],
+    [liveScene]);
   const deploymentStates = deploymentDocumentStates(deploymentController.workspace);
   const cellState = useCellState(headlessStateSource);
   const changedOutside = useMemo(() => new Set((referenceValidation.selectorFacts?.signals ?? [])
@@ -1521,6 +1530,7 @@ export default function App() {
       initialScene={initialSceneReload}
       resetApply={resetApply}
       localInvalidEdit={programInvalidEdit}
+      carriedParts={carriedParts}
     />
   );
 

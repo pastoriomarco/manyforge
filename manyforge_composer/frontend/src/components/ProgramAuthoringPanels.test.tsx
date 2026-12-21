@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
+import { parseProgramWorkspaceResponse } from '../api/parsers/workspace';
 import { statusFixture } from '../testFixtures/robotControl';
 
 import type { ProgramRuntimeController } from '../hooks/useProgramRuntime';
@@ -1703,21 +1704,22 @@ describe('Program authoring panels', () => {
       cellLatch: null,
       applicationStartId: null,
     } satisfies ProgramRuntimeController;
+    const catalog = {
+      status: 'ready' as const,
+      data: {
+        apiVersion: 'manyforge.node_catalog.v4' as const,
+        contentVersion: 'v2',
+        catalogId: 'test-catalog',
+        entries: [sequence, timer],
+        catalogDigest: 'sha256:catalog',
+        environmentDigest: environment.environmentDigest,
+      },
+    };
     const markup = renderToStaticMarkup(
       <ProgramWorkspace
         controller={controller}
         runtime={runtime}
-        catalog={{
-          status: 'ready',
-          data: {
-            apiVersion: 'manyforge.node_catalog.v4',
-            contentVersion: 'v2',
-            catalogId: 'test-catalog',
-            entries: [sequence, timer],
-            catalogDigest: 'sha256:catalog',
-            environmentDigest: environment.environmentDigest,
-          },
-        }}
+        catalog={catalog}
         environment={{ status: 'ready', data: environment }}
         sourceModel={{ status: 'loading' }}
         onRetryCatalog={vi.fn()}
@@ -1733,6 +1735,61 @@ describe('Program authoring panels', () => {
     expect(markup).not.toContain('Resize Program inspector pane');
     expect(markup).not.toContain('Program actions ·');
     expect(markup).not.toContain('program-tree-node');
+
+    // The Drafts ManyForge starts with: Untitled is open and unchanged while
+    // nothing is applied, so the palette works without New.
+    const started = parseProgramWorkspaceResponse({
+      schemaVersion: 'manyforge.composer_program_workspace.v2',
+      authoringWorkspace: {
+        workspaceEpoch: 'workspace.epoch.1', workspaceRevision: 2,
+        programDraftId: 'untitled-draft', programDraftRevision: 1,
+        deploymentDraftId: 'deployment-draft-1', deploymentDraftRevision: 1,
+      },
+      draft: {
+        draftId: 'untitled-draft', draftRevision: 1, programLoaded: true,
+        authoring: {
+          schema_version: 'manyforge.composer_authoring_forest.v2',
+          api_version: 'manyforge.program.v5', program_profile: 'manyforge-cell-v1',
+          catalog: { api_version: 'manyforge.node_catalog.v4', content_version: 'fixture' },
+          forest: [], positions: {},
+        },
+        candidateAvailable: false, programRevision: null, program: null,
+        diagnostics: [{
+          code: 'program_root_count_invalid', message: 'Program requires exactly one root; found 0.',
+          path: 'forest',
+        }],
+        formulaReferences: { computedKeys: {}, nodes: {} },
+      },
+      applicability: {
+        applyReady: false,
+        unavailableReason: { code: 'composer_authoring_draft_incomplete', message: 'No root.' },
+      },
+      saved: {
+        available: true, matchesDraft: true,
+        path: '/opt/manyforge/resources/Untitled.scenario/program.yaml', programRevision: null,
+      },
+      applied: {
+        available: false, matchesDraft: null, programRevision: null,
+        unavailableReason: { code: 'program_applied_selection_not_found', message: 'No Program is applied.' },
+      },
+      hasUnsavedChanges: false,
+      hasUnappliedChanges: null,
+    });
+    const opened = renderToStaticMarkup(
+      <ProgramWorkspace
+        controller={{ ...controller, state: { ...controller.state, workspace: started } }}
+        runtime={runtime}
+        catalog={catalog}
+        environment={{ status: 'ready', data: environment }}
+        sourceModel={{ status: 'loading' }}
+        onRetryCatalog={vi.fn()}
+        onRetryEnvironment={vi.fn()}
+      />,
+    );
+    expect(opened).not.toContain('Open a Draft to use the palette');
+    expect(opened).not.toContain('No Program Draft is open');
+    expect(opened).toContain('placeholder="Find a node"');
+    expect(opened).toContain('Expand Control Flow nodes');
   });
 
   it('keeps editing available and gates the final Apply on the owner applicability reason', () => {

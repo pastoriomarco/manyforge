@@ -79,13 +79,16 @@ async function mount(documentUnavailableReason: string | null = null, motionActi
   documentPath = '/projects/current.scenario', readOnly = false, hasChanges = true,
   cellComponents: readonly string[] | null = [], scenarioReplacementUnavailableReason: string | null = null,
   busyOperation: BusyOperation | null = null, authoringAdmissionAllowed: boolean | null = null,
-  stopActive = false, unapplied = false) {
+  stopActive = false, unapplied: boolean | null = false) {
   const dom = mountedHost();
   const controller = {
     busyOperation,
     documentUnavailableReason, scenarioReplacementUnavailableReason, state: { status: 'ready',
       pendingAction: busyOperation === null ? null : 'save_scenario_document', error: null, workspace: {
       authoringWorkspace: { revision: 1 }, draft: { authoring: null }, hasUnsavedChanges: hasChanges,
+      // Null: nothing was applied since the start.
+      applied: { unavailableReason: unapplied === null
+        ? { code: 'program_applied_selection_not_found', message: 'No Scenario loaded' } : null },
       hasUnappliedChanges: unapplied } }, scenarioDocumentPath: documentPath,
     scenarioDocument: { id: readOnly ? 'Untitled' : 'current', name: 'Current', description: '', readOnly },
     saveScenarioDocument: vi.fn(), exportScenarioDocument: vi.fn(),
@@ -389,6 +392,14 @@ it('with unapplied edits Save and Save As show the note and ask before saving th
   await test.click(test.primary('Save applied state'));
   expect(test.controller.saveScenarioDocument).toHaveBeenCalledTimes(2);
   expect(test.controller.saveScenarioDocument).toHaveBeenLastCalledWith(confirmed);
+});
+
+it('before the first Apply, Save As asks only when the open Untitled was edited', async () => {
+  const label = 'Save Scenario as';
+  const untouched = await mount(null, false, '/pkg/Untitled.scenario', true, false, [], null, null, null, false, null);
+  expect(untouched.find((p) => p['aria-label'] === label)['data-tooltip']).toBe(label);
+  const edited = await mount(null, false, '/pkg/Untitled.scenario', true, true, [], null, null, null, false, null);
+  expect(edited.find((p) => p['aria-label'] === label)['data-tooltip']).toBe(`${label}: ${SAVE_UNAPPLIED_NOTE}`);
 });
 
 it('without unapplied edits Save shows no note and saves at once', async () => {
