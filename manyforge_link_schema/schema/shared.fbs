@@ -1770,6 +1770,10 @@ table ProgramExecutionScope {
   frozen:RunFrozenLevel (edge_member: "3", edge_element: "none");
   frozen_by:ulong = null (nullable);
   all_groups_held:bool;
+  /// The nodes of `stopping_node_indices` no Stop holds, whose move is only
+  /// ending normally (on its own signal, or giving way to another motion):
+  /// shown as running. Present when there is at least one.
+  ending_node_indices:[ulong] (omittable, capacity: "runtime:nodes");  // captured node indices, each at most once
 }
 
 /// A succeeded output write's details: `superseded` (a newer write to the same

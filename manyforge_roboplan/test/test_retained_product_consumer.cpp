@@ -5360,8 +5360,8 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
     invalid_frames.retained_prefix->tcp_frame.clear();
     EXPECT_FALSE(validate(seam_trajectory, invalid_frames).valid);
 
-    // A blend's approach half (cut 0.5 to corner middle 0.75) keeps A's TCP
-    // cap, its departure half B's (OD-655 (3)).
+    // On a blend's corner (cut 0.5, rejoin 0.75) the TCP cap passes from A's
+    // to B's: a segment keeps the larger mixed cap of its two ends.
     auto blend_path = seam_trajectory;
     blend_path.waypoints.insert(blend_path.waypoints.begin() + 2,
                                 blend_path.waypoints[1]);
@@ -5375,7 +5375,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
     ASSERT_TRUE(under_b_cap.error);
     EXPECT_TRUE(core::HasReason(
         *under_b_cap.error, core::ErrorReason::tcp_linear_speed_limit_exceeded));
-    approach_options.retained_prefix->cap_end_time_s = 0.75;
+    approach_options.retained_prefix->successor_share = {0.0, 1.0};
     const auto under_a_cap = validate(blend_path, approach_options);
     ASSERT_TRUE(under_a_cap.valid && under_a_cap.moving_replacement)
         << (under_a_cap.error ? core::ErrorJson(*under_a_cap.error) : "");
@@ -5388,6 +5388,7 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
     auto approach_too_fast = approach_options;
     approach_too_fast.retained_prefix->max_tcp_linear_speed_mps = 1e-6;
     approach_too_fast.max_tcp_linear_speed_mps = 1.0;
+    approach_too_fast.retained_prefix->successor_share = {0.0, 0.0};
     const auto over_a_cap = validate(blend_path, approach_too_fast);
     ASSERT_FALSE(over_a_cap.valid);
     ASSERT_TRUE(over_a_cap.error);
@@ -5396,14 +5397,33 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
     ASSERT_NE(over, nullptr);
     EXPECT_EQ(over->segment_index, 1U);
     EXPECT_DOUBLE_EQ(*over->limit, 1e-6);
-    // Past the switch B's cap holds again.
+    // A share that has already passed to B leaves B's cap.
+    auto passed = approach_options;
+    passed.retained_prefix->successor_share = {1.0, 1.0};
+    EXPECT_FALSE(validate(blend_path, passed).valid);
+    // Half way, the mean of the two caps.
+    const double corner_speed =
+        *under_a_cap.moving_replacement->changed_future.peak_tcp_linear_speed_mps;
+    auto mixed = approach_options;
+    mixed.max_tcp_linear_speed_mps = 0.2 * corner_speed;
+    mixed.retained_prefix->max_tcp_linear_speed_mps = 1.9 * corner_speed;
+    mixed.retained_prefix->successor_share = {0.5, 1.0};
+    EXPECT_TRUE(validate(blend_path, mixed).valid);
+    mixed.retained_prefix->max_tcp_linear_speed_mps = 1.7 * corner_speed;
+    const auto over_mixed = validate(blend_path, mixed);
+    ASSERT_FALSE(over_mixed.valid);
+    ASSERT_TRUE(over_mixed.error);
+    EXPECT_NEAR(*core::DetailsOf<link::ErrorDetailsTrajectoryLimitsT>(*over_mixed.error)->limit,
+                0.95 * corner_speed, 1e-12);
+    // Past the rejoin B's cap holds.
     auto departure = blend_path;
     departure.waypoints[3].positions_rad[0] = 0.02;
     EXPECT_FALSE(validate(departure, approach_options).valid);
-    for (const double switch_s :
-         {0.5, 1.0, std::numeric_limits<double>::quiet_NaN()}) {
+    for (const auto &shares : std::vector<std::vector<double>>{
+             {0.0}, {0.0, 1.5}, {0.0, std::numeric_limits<double>::quiet_NaN()},
+             std::vector<double>(blend_path.waypoints.size() + 1U, 1.0)}) {
       auto invalid = approach_options;
-      invalid.retained_prefix->cap_end_time_s = switch_s;
+      invalid.retained_prefix->successor_share = shares;
       EXPECT_FALSE(validate(blend_path, invalid).valid);
     }
     return;

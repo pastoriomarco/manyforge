@@ -140,6 +140,8 @@ struct StopScope {
   std::optional<std::uint64_t> hold_revision;
   std::set<std::string, std::less<>> held_nodes;
   std::set<std::string, std::less<>> stopping_nodes;
+  /// The stopping nodes whose move is only ending normally: shown as running.
+  std::set<std::string, std::less<>> ending_nodes;
   std::set<std::string, std::less<>> faulted_nodes;
   std::set<std::string, std::less<>> ready_nodes;
   friend bool operator==(const StopScope &, const StopScope &) = default;

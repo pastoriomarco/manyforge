@@ -106,9 +106,13 @@ limits require it. Joint acceleration limits and tool speed caps always
 hold, and a jerk limit applies only if the robot defines one. A reversal
 turns around inside the zone instead of reaching the exact point; use zone 0
 to reach it. If a corner cannot be made, the first move stops at its target
-and Runtime and History show the reason. The first move's limits, its TCP
-speed limit included, hold up to the middle of the corner, the next move's
-after it. Collision and contact
+and Runtime and History show the reason. Over the corner the speed and
+acceleration limits, the TCP speed limit included, pass from the first
+move's to the next move's along the same smooth curve as the position: the
+first move's at the start of the corner, the next move's at its end, a mix
+in between. So after a slow move the robot already speeds up inside the
+corner, and may exceed the slow move's limits there; to keep a motion slow
+up to its target, make the zone smaller or use zone 0. Collision and contact
 rules switch at the hand-over: the first move's rules hold until the
 controller accepts the joined path, and the next move's rules hold for the
 whole joined path from then on. A contact window such as "from 0.8 of the
@@ -156,6 +160,18 @@ first move's priority applies if the controller refused it. Admission of
 the competing motion alone does not establish which move wins. The motion
 node's `preempted_result` controls whether preemption or a priority refusal
 is treated as success or failure.
+
+A motion refused for its lower priority changes nothing: the running move
+continues and still blends into its next move. An accepted one takes over the
+running move, and that move's blend is withdrawn.
+
+A take-over joins the new motion while the robot is still moving. When no
+join within the limits exists, for example into a motion that reverses the
+robot's direction at speed, the running move is stopped with its configured
+Stop. If that Stop completes as `spring_back_hold`, the new motion then starts
+from rest. After any other mode, a fallback mode included, the new motion
+fails. To let a motion of higher priority take over in every direction, use
+`spring_back_hold` with a deceleration time the robot can keep at that speed.
 
 Apply checks the configured lane and Stop settings even before the
 controller connects. It cannot confirm live controller readiness.

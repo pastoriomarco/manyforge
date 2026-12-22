@@ -2254,11 +2254,11 @@ TEST_F(Bench, ASecondBlendMissNamesTheImmediatePredecessor) {
   EXPECT_EQ(host.prepared_after.load(), 101U);
   Route(14U, Row::target_arm, Robot(), ArmPrepared(14U, 12U, 13U), "c");
   Expect(14U, Frame::kAccepted);
-  host.blend_disposition.store(core::BlendDisposition::kScaleChanged);
+  host.blend_disposition.store(core::BlendDisposition::kRejected);
   ASSERT_TRUE(PumpUntilEnded());
   EXPECT_EQ(MotionOutcome(14U, link::L1Result::target_arm), link::MotionOutcome::not_started);
   EXPECT_GE(log.At("blend exact node b"), 0);
-  EXPECT_GE(log.At("blend reason speed_changed_before_commit"), 0);
+  EXPECT_GE(log.At("blend reason controller_rejected"), 0);
   EXPECT_GE(log.At("blend miss node b"), 0);
   EXPECT_EQ(log.At("blend miss node a"), -1);
   EXPECT_EQ(log.At("blend miss node c"), -1);
@@ -2430,11 +2430,6 @@ TEST_F(Bench, AnArmWhoseConfirmItemCannotBeBoundIsRefused) {
   Route(12U, Row::target_arm, Robot(), ArmConfirmed(12U, 10U, 11U, "gate"), "b");
   Expect(12U, Frame::kRefusal);
   EXPECT_FALSE(host.arm_dispatch);
-}
-
-TEST_F(Bench, APreSendScaleChangeReportsMissBeforeBNotStarted) {
-  CheckExactStopAfterMiss(core::BlendDisposition::kScaleChanged);
-  EXPECT_GE(log.At("blend reason speed_changed_before_commit"), 0);
 }
 
 // OD-652: a refusal at B's send names its check's class, never a generic
@@ -3966,8 +3961,9 @@ TEST_F(Bench, RunScopeOpenCloseAndTodaysRunCommands) {
   const auto closed = Expect(195U, Frame::kResult);
   EXPECT_NE(closed.Result<link::CloseRunResult>(link::L1Result::run_close_run), nullptr);
   // R4: the run's frame slots are removed after its close result is queued.
-  const auto removed = log.At("remove_frame_slots " + std::to_string(engine_facts::RunFrameSlots(kRouteCapacity)));
-  ASSERT_GE(removed, 0);
+  const std::string removal = "remove_frame_slots " + std::to_string(engine_facts::RunFrameSlots(kRouteCapacity));
+  ASSERT_TRUE(WaitFor([&] { return log.At(removal) >= 0; }));
+  const auto removed = log.At(removal);
   EXPECT_GT(removed, log.At("frame 195"));
   EXPECT_EQ(host.released_run_rule_watches, std::vector<std::uint64_t>{kRun});
   {

@@ -1,8 +1,8 @@
 {
   "fixtures": {
-    "closed/history-event.program-flight-recorder.json": "sha256:1367b5d34f12401bd1d60412e16a6d89b924dd1bdfc0f65eb87eb9c1171394d8",
+    "closed/history-event.program-flight-recorder.json": "sha256:cdd30fe4767e44ba098693eef843f1bdab58b297dedc1ee7f77d33383cd09506",
     "closed/history-event.program-node-counts.json": "sha256:4be3eaca3c06c6c76556a8a56c1e0be409346b2d87f70c6d9af83844b5797aaf",
-    "history-event.program-flight-recorder.json": "sha256:bcff1301e22f9d0ce8e69aef100f96e591a17a08c979d8f343137c1ed9495fd8",
+    "history-event.program-flight-recorder.json": "sha256:581fac8f895587489cd8ffa63ace20c343c5e15b479cbcd0e0e4e04507eee4d9",
     "history-event.program-node-counts.json": "sha256:71a029dc2d298c32944ffa00bae5748f90da8edb8a01b6df7ef9807d84eb6343"
   },
   "producer": "generate_program_history_fixtures",

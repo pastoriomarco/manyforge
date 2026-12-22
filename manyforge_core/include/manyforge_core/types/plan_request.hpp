@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <manyforge_core/ports/iexecution_port.hpp>
@@ -188,17 +189,28 @@ struct PlanRequestDTO final {
   std::optional<BlendInputDTO> blend{};
 };
 
-/// Where a qualified joined trajectory leaves A (`cut_s`, source-path time)
-/// and where its corner middle switches from A's limits to B's (`switch_s`,
-/// time on the joined trajectory; after the cut). The planner times each side
-/// against its own move's limits (OD-655 (3)) and final validation applies
-/// the same split from this one value.
+/// Where a qualified joined trajectory leaves A (`cut_s`, source-path time),
+/// where it rejoins B's own knots (`rejoin_s`, time on the joined trajectory:
+/// a later blend's corner starts after it), and how the speed limits pass from
+/// A's to B's in between: B's share, from 0 to 1, at each joined knot from the
+/// cut to the rejoin, both included. The planner times the corner against
+/// these mixed limits, and final validation applies the same shares.
 struct BlendSplitDTO {
   double cut_s{};
-  double switch_s{};
-  /// Where the joined path rejoins B's own knots (time on the joined
-  /// trajectory; after `switch_s`): a later blend's corner starts after it.
   double rejoin_s{};
+  std::vector<double> b_share{};
+
+  [[nodiscard]] bool valid() const noexcept {
+    if (!std::isfinite(cut_s) || !(cut_s > 0.0) || !std::isfinite(rejoin_s) ||
+        !(rejoin_s > cut_s) || b_share.size() < 2U || b_share.back() != 1.0)
+      return false;
+    double previous = 0.0;
+    for (const double share : b_share) {
+      if (!(share >= previous && share <= 1.0)) return false;
+      previous = share;
+    }
+    return true;
+  }
 };
 
 /// Planning result
@@ -210,7 +222,7 @@ struct PlanResultDTO {
   ProjectionRevisionDTO projection_revision;
   bool target_qualified{false};
   std::optional<ControlledStateDTO> qualified_target{};
-  /// Cut and side switch of a qualified joined trajectory.
+  /// Cut, rejoin and limit shares of a qualified joined trajectory.
   std::optional<BlendSplitDTO> blend_split{};
   /// Revision of the occupancy map the planner checked this plan against
   /// (OD-649), when the planner answered and its scene held one. Absent for a

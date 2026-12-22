@@ -1663,7 +1663,6 @@ Result<PreparedJoinResult> ResourceAddressedExecutionKernel::prepare_motion(
     slot->run = intent.program_run_id;
     slot->predecessor = predecessor;
     slot->request = prepare_request_id;
-    slot->scale_changed = false;
     slot->ready = false;
     ++slot->borrows;
   }

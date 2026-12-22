@@ -392,7 +392,9 @@ formats; such changes are listed explicitly.
 - A blend corner is now a smooth curve inside the zone that uses at most half
   of each move. The robot never moves backwards, a straight continuation
   stays straight, and the speed changes smoothly from the first move's speed
-  to the next move's without exceeding the faster of the two. It slows below
+  to the next move's without exceeding the faster of the two. Over the corner
+  the speed and acceleration limits pass from the first move's to the next
+  move's along the same curve as the position. It slows below
   both only where the curve or the acceleration limits require. A reversal
   turns around inside the zone; use zone 0 to reach the exact point. Joint
   acceleration limits and tool speed caps always hold, and a jerk limit
@@ -603,6 +605,33 @@ formats; such changes are listed explicitly.
 
 ### Fixed
 
+- **No stutter where one motion takes over from another.** The controller could
+  replay a few points of the old motion slightly late when a blended or
+  higher-priority motion took over. These hand-overs are now timed as Stops
+  already were, so the command continues exactly.
+- **The robot changes speed smoothly over a blend.** Between motions of
+  different speeds it could make most of the change over the whole blend and
+  the rest within its last millimetre, or take the shortest possible speed-up.
+  It now takes the gentlest change that keeps the limits.
+- A robot whose move ends on its own signal, or gives way to a higher-priority
+  motion, now keeps showing **Running** in the Motion panel. It showed
+  **Stopping** for a moment, as if someone had pressed Stop, and its speed
+  slider was disabled. `motion_group_state.<group>` follows the same rule.
+- Moving the speed slider no longer cancels a blend. A change that arrives while
+  the blend is being handed over takes effect right after it, and one that
+  arrives while a move ends on its own signal applies to the next move.
+- A motion refused for its lower priority no longer cancels the blend of the
+  motion that keeps running. The robot stopped between the two moves.
+- A higher-priority motion that arrives in the first moments of another motion,
+  for example just after a blend, now takes over as usual. It failed with
+  "Running motion cannot be taken over" and the robot stopped.
+- The Workbench keeps showing the live state after a Program fails on its own
+  check, for example a timeout or a motion refused for its lower priority. It
+  rejected that state as invalid and stopped updating.
+- A move that ends on its signal, or gives way to a higher-priority motion, no
+  longer shows as failed for an instant.
+- Joint moves in which a joint stays still blend again. The blend was refused
+  with "Prepared motion plan mismatch" and the robot stopped between the moves.
 - A cell without a robot no longer reports errors about planning, the
   execution target, motion Stop, Preview and Execute.
 - Execute accepts every Scenario name that Save accepts. Names with a capital
@@ -678,6 +707,9 @@ formats; such changes are listed explicitly.
   wait is longer, but an unanswered request is never repeated automatically:
   Load can then stop at `preparing_components` with the result unknown.
   Recover the component or Apply again to restart the failed launch.
+- Universal Robots are not tested on a real robot, only on Mock and in Isaac
+  Sim. In particular, a speed change made on the robot itself (its teach
+  pendant slider) has never been checked against blends and Stops.
 - Zenoh is not release-tested. Its router slows down with every restart of
   a ROS process in one session (for example a controller manager at a Load
   that changes a component): a Load that took about 14 seconds took about

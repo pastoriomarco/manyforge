@@ -500,7 +500,6 @@ def test_start_preserves_ros_topology_by_default_and_refuses_removed_flag(
 ) -> None:
     environment = _fake_docker_environment(tmp_path)
     experiments = {
-        "MANYFORGE_EXPERIMENTAL_RELEASE_TIMER": "1",
         "MANYFORGE_EXPERIMENTAL_MIDTICK_STAMP": "1",
         "MANYFORGE_EXPERIMENTAL_V0_PAYLOAD": "0",
         "MANYFORGE_EXPERIMENTAL_SCHEDULED_SPRING_BACK_FAST": "0",

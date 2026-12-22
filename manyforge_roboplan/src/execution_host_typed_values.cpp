@@ -339,6 +339,13 @@ WriteProgramExecutionScope(Fbb &fbb, const core::ProgramExecutionScopeStateDTO &
   const auto held = NodeIndices(fbb, scope.held_nodes, Hold::kHeld);
   const auto stopping = NodeIndices(fbb, scope.held_nodes, Hold::kStopping);
   const auto faulted = NodeIndices(fbb, scope.held_nodes, Hold::kFaulted);
+  flatbuffers::Offset<flatbuffers::Vector<std::uint64_t>> ending;
+  if (!scope.ending_nodes.empty()) {
+    std::uint64_t *data = nullptr;
+    ending = fbb.CreateUninitializedVector(scope.ending_nodes.size(), &data);
+    for (const auto index : scope.ending_nodes)
+      flatbuffers::WriteScalar(data++, static_cast<std::uint64_t>(index));
+  }
   const auto groups = TableVector<link::ProgramGroupReleaseBlock>(
       fbb, scope.group_release_block_reasons.size(), [&](const std::size_t i) {
         const auto &group = scope.group_release_block_reasons[i];
@@ -380,6 +387,8 @@ WriteProgramExecutionScope(Fbb &fbb, const core::ProgramExecutionScopeStateDTO &
   if (scope.frozen_by)
     builder.add_frozen_by(scope.frozen_by->value());
   builder.add_all_groups_held(scope.all_groups_held);
+  if (!scope.ending_nodes.empty())
+    builder.add_ending_node_indices(ending);
   return builder.Finish();
 }
 

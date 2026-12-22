@@ -1212,14 +1212,11 @@ std::string encode_trajectory_result(
   encoder.optional(occupancy_map_revision,
                    [](Encoder& out, std::uint64_t revision) { out.u64(revision); });
   if (blend_split) {
-    if (!value.ok() || qualified_target || !std::isfinite(blend_split->cut_s) ||
-        blend_split->cut_s <= 0.0 || !std::isfinite(blend_split->switch_s) ||
-        blend_split->switch_s <= blend_split->cut_s || !std::isfinite(blend_split->rejoin_s) ||
-        blend_split->rejoin_s <= blend_split->switch_s)
+    if (!value.ok() || qualified_target || !blend_split->valid())
       fail("invalid blend cut result");
     encoder.floating(blend_split->cut_s);
-    encoder.floating(blend_split->switch_s);
     encoder.floating(blend_split->rejoin_s);
+    write_double_vector(encoder, blend_split->b_share);
   }
   return std::move(encoder).finish();
 }
@@ -1239,17 +1236,15 @@ core::Result<core::TrajectoryDTO> decode_trajectory_result(
     const auto map_revision = read_map_revision(decoder);
     std::optional<core::BlendSplitDTO> split;
     if (!decoder.at_end()) {
-      const double cut = decoder.floating();
-      const double switch_s = decoder.floating();
-      const double rejoin_s = decoder.floating();
-      if (target || !std::isfinite(cut) || cut <= 0.0 || !std::isfinite(switch_s) ||
-          switch_s <= cut || !std::isfinite(rejoin_s) || rejoin_s <= switch_s)
-        fail("invalid blend cut result");
-      split = core::BlendSplitDTO{cut, switch_s, rejoin_s};
+      auto& received = split.emplace();
+      received.cut_s = decoder.floating();
+      received.rejoin_s = decoder.floating();
+      received.b_share = read_double_vector(decoder);
+      if (target || !received.valid()) fail("invalid blend cut result");
     }
     decoder.require_end();
     if (qualified_target) *qualified_target = std::move(target);
-    if (blend_split) *blend_split = split;
+    if (blend_split) *blend_split = std::move(split);
     if (occupancy_map_revision) *occupancy_map_revision = map_revision;
     return core::Result<core::TrajectoryDTO>::Ok(std::move(value));
   }

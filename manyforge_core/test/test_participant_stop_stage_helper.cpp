@@ -1215,17 +1215,14 @@ TEST(ParticipantStopStageHelperTest, ScheduledSoftAndSpringStopsStartAtTheFirstC
 // Scheduled Stops share timing and first-command placement regardless of old flags.
 TEST(ParticipantStopStageHelperTest, ScheduledStopsUseOneReleaseAndFirstCommandContract) {
   struct Case {
-    bool timer, midtick, v0;
+    bool midtick, v0;
   };
   for (const char* mode : {"soft_on_path", "spring_back_hold"}) {
-    for (const auto flags : {Case{true, false, false}, Case{false, true, false},
-                             Case{false, false, true}, Case{true, true, true}}) {
-      SCOPED_TRACE(::testing::Message() << mode << " timer=" << flags.timer
-                                        << " midtick=" << flags.midtick << " v0=" << flags.v0);
+    for (const auto flags : {Case{false, false}, Case{true, false}, Case{false, true}, Case{true, true}}) {
+      SCOPED_TRACE(::testing::Message() << mode << " midtick=" << flags.midtick << " v0=" << flags.v0);
       World world;
       auto lane = world.port.ReadLaneFacts();
       lane.supports_scheduled_replacement = true;
-      lane.experiment.release_timer = flags.timer;
       lane.experiment.midtick_stamp = flags.midtick;
       lane.experiment.v0_payload = flags.v0;
       world.port.SetLaneFacts(lane);
@@ -1258,7 +1255,7 @@ TEST(ParticipantStopStageHelperTest, ScheduledStopsUseOneReleaseAndFirstCommandC
       EXPECT_EQ(experiment.v0_payload, flags.v0);
       EXPECT_FALSE(experiment.spring_back_fast);
       ASSERT_TRUE(experiment.release_local_ns);
-      const auto release = source->local_receipt_stamp_ns + 20'000'000 - kPeriod / 2 - 1'500'000;
+      const auto release = source->local_receipt_stamp_ns + 20'000'000 - kPeriod - 1'500'000;
       EXPECT_EQ(*experiment.release_local_ns, release);
       EXPECT_EQ(experiment.release_hold, ExecutionReleaseHold::kHeld);
       EXPECT_GE(unsent_until, release);
@@ -1280,7 +1277,6 @@ TEST(ParticipantStopStageHelperTest, ReleaseHoldIsCancellableAndNeverCrossesTheS
     World world;
     auto lane = world.port.ReadLaneFacts();
     lane.supports_scheduled_replacement = true;
-    lane.experiment.release_timer = true;
     world.port.SetLaneFacts(lane);
     const auto stage = Stage(0U, Nominal::kControlled, Parameters("soft_on_path", false));
     world.Dispatch(stage);
@@ -1294,7 +1290,7 @@ TEST(ParticipantStopStageHelperTest, ReleaseHoldIsCancellableAndNeverCrossesTheS
     };
     auto budget = Budget(stage);
     if (!cancel) {
-      // 10 ms of Stop time left; the release lies 16.5 ms after the dispatch.
+      // 10 ms of Stop time left; the release lies 14.5 ms after the dispatch.
       const auto& command = stage.participant_stop_plan->stage_commands.at(stage.stage_index);
       const auto deadline =
           controlled_stop_deadline_from_contract_parameters(*command.validated_contract_parameters);
@@ -1316,42 +1312,45 @@ TEST(ParticipantStopStageHelperTest, ReleaseHoldIsCancellableAndNeverCrossesTheS
   }
 }
 
-TEST(ParticipantStopStageHelperTest, ReleaseHoldOversleepPastHalfAPeriodSendsNothing) {
-  // After waking, the ACTUAL time is checked against the existing
-  // release plus half-period, even inside the old 50ms lead-in: this is the
-  // existing lead-in budget refusal, before any send.
-  World world(false);
-  auto lane = world.port.ReadLaneFacts();
-  lane.supports_scheduled_replacement = true;
-  lane.experiment.release_timer = true;
-  world.port.SetLaneFacts(lane);
-  world.helper = std::make_unique<ParticipantStopStageHelper>(
-      world.port, world.clock,
-      StopStageWaiter{[] { return WakeGeneration{}; },
-        [&world](WakeGeneration, TimePoint, const std::stop_token &) {
-        world.clock.advance(19'000'000);  // release16.5ms + halfperiod2ms is already past
-        ++world.ticks;
-      }, {}},
-      [&world](auto) -> std::optional<double> { return world.frozen; }, world.config);
-  const auto stage = Stage(0U, Nominal::kControlled, Parameters("soft_on_path", false));
-  world.Dispatch(stage);
-  world.Sample(0.5, 0.5, 1.0);
-  const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
-  EXPECT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kFailed);
-  ASSERT_TRUE(result.error);
-  EXPECT_TRUE(HasReason(*result.error, ErrorReason::soft_on_path_stop_delta_budget_exceeded));
-  EXPECT_TRUE(Replaces(world.port).empty());
-  EXPECT_EQ(world.ticks, 1U);
+TEST(ParticipantStopStageHelperTest, AStopIsSentUntilOnePeriodAfterItsRelease) {
+  // Release 14.5 ms after the sample (20 ms start, 4 ms period, 1.5 ms
+  // latency), last send 18.5 ms: a wake before it still sends, a later one
+  // would arrive after the stamp and sends nothing.
+  for (const bool in_time : {true, false}) {
+    SCOPED_TRACE(in_time ? "late wake, still in time" : "past the last send");
+    World world(false);
+    auto lane = world.port.ReadLaneFacts();
+    lane.supports_scheduled_replacement = true;
+    world.port.SetLaneFacts(lane);
+    world.helper = std::make_unique<ParticipantStopStageHelper>(
+        world.port, world.clock,
+        StopStageWaiter{[] { return WakeGeneration{}; },
+          [&world, in_time](WakeGeneration, TimePoint until, const std::stop_token &) {
+          if (Replaces(world.port).empty()) world.clock.advance(in_time ? 18'000'000 : 19'000'000);
+          else if (until > world.clock.now()) world.clock.advance(until - world.clock.now());
+          ++world.ticks;
+        }, {}},
+        [&world](auto) -> std::optional<double> { return world.frozen; }, world.config);
+    const auto stage = Stage(0U, Nominal::kControlled, Parameters("soft_on_path", false));
+    world.Dispatch(stage);
+    world.Sample(0.5, 0.5, 1.0);
+    const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
+    EXPECT_EQ(Replaces(world.port).size(), in_time ? 1U : 0U);
+    if (in_time) continue;
+    EXPECT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kFailed);
+    ASSERT_TRUE(result.error);
+    EXPECT_TRUE(HasReason(*result.error, ErrorReason::soft_on_path_stop_delta_budget_exceeded));
+    EXPECT_EQ(world.ticks, 1U);
+  }
 }
 
 TEST(ParticipantStopStageHelperTest, ScheduledFastSpringBackSendsTheV0ShapeOnAFutureStamp) {
   for (const bool other_flags : {false, true}) {
-    SCOPED_TRACE(other_flags ? "with timer and mid-tick" : "alone");
+    SCOPED_TRACE(other_flags ? "with mid-tick" : "alone");
     World world;
     auto lane = world.port.ReadLaneFacts();
     lane.supports_scheduled_replacement = true;
     lane.experiment.scheduled_spring_back_fast = true;
-    lane.experiment.release_timer = other_flags;
     lane.experiment.midtick_stamp = other_flags;
     world.port.SetLaneFacts(lane);
     const auto stage = Stage(0U, Nominal::kControlled, Parameters("spring_back_fast", false));
@@ -1400,7 +1399,6 @@ TEST(ParticipantStopStageHelperTest, OnlyUnscheduledFastSpringBackKeepsTheLegacy
     auto lane = world.port.ReadLaneFacts();
     lane.supports_scheduled_replacement = scheduled_lane;
     lane.experiment.scheduled_spring_back_fast = !scheduled_lane;
-    lane.experiment.release_timer = true;
     lane.experiment.midtick_stamp = true;
     lane.experiment.v0_payload = true;
     world.port.SetLaneFacts(lane);

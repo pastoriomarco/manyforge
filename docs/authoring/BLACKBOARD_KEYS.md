@@ -221,7 +221,7 @@ example to test whether one robot is stopped while another keeps working.
 | Value | Motion panel | Meaning |
 | --- | --- | --- |
 | `ready` | Waiting for Run | The group's work has not been released yet: it starts when Run is pressed |
-| `running` | Running | Released; none of its nodes is held |
+| `running` | Running | Released; none of its nodes is held. A move that ends on its own signal, or gives way to a higher-priority motion, is still running |
 | `stopping` | Stopping | A Stop of the group is in progress (until each motion it stopped is recorded), or a Halt is settling |
 | `held` | Stopped | Every node of the group is stopped (Resume continues it), or the run is halted (Execute continues it) |
 | `mixed` | Mixed | Some of its nodes are held, others are not |

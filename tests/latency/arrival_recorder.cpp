@@ -184,6 +184,8 @@ int main(int argc, char** argv) {
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(node);
   std::thread spin([&] { executor.spin(); });
+  // cancel() before spin() has started is overwritten by spin().
+  while (!executor.is_spinning()) std::this_thread::yield();
   emit("RIG ready " + std::to_string(mono_ns()));
 
   std::string line;

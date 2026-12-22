@@ -86,6 +86,7 @@ Result<void> ResourceAddressedExecutionKernel::begin_motion_takeover_fallback(
     request.attribution_rank = StopAttribution{StopAttributionClass::kOperator, 0, 0U};
     if (spring) request.mode = StopMode::kSpringReturn;
     request.own_takeover_stop = true;
+    request.ends_move = true;
     const auto record = request_stop_locked(request, handoff);
     candidate.motion_takeover_spring_fallback.emplace(
         MotionTakeoverSpringFallbackDTO{stop_events_.records[record].event_id,

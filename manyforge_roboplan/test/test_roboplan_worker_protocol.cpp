@@ -530,7 +530,8 @@ TEST(RoboPlanWorkerProtocolTest,
 
 TEST(RoboPlanWorkerProtocolTest, BlendRequestCarriesBothPathsAndKeepsOrdinaryPayload) {
   // v19 added the blend request, v20 the cancel word, v23 the blend split.
-  EXPECT_EQ(kProtocolVersion, 24U);
+  // v25: the split carries B's share of the limits at each corner knot.
+  EXPECT_EQ(kProtocolVersion, 25U);
   auto input = candidate_request();
   const auto ordinary = encode_candidate_request(input);
   const TrajectoryDTO active{
@@ -565,14 +566,14 @@ TEST(RoboPlanWorkerProtocolTest, BlendRequestCarriesBothPathsAndKeepsOrdinaryPay
   EXPECT_THROW(static_cast<void>(encode_candidate_request(input)), std::invalid_argument);
 }
 
-TEST(RoboPlanWorkerProtocolTest, V23BlendSplitOnlyAccompaniesSuccessfulJoinedResults) {
+TEST(RoboPlanWorkerProtocolTest, BlendSplitOnlyAccompaniesSuccessfulJoinedResults) {
   const TrajectoryDTO trajectory{
       binding().resources, binding().compiled_joint_names,
       {{0.0, {0.0, 0.1}, {0.0, 0.0}, {0.0, 0.0}},
        {1.0, {0.2, 0.3}, {0.0, 0.0}, {0.0, 0.0}}}};
   const auto success = Result<TrajectoryDTO>::Ok(trajectory);
   const auto ordinary = encode_trajectory_result(success);
-  const auto joined = encode_trajectory_result(success, std::nullopt, BlendSplitDTO{0.75, 0.9, 1.0});
+  const auto joined = encode_trajectory_result(success, std::nullopt, BlendSplitDTO{0.75, 1.0, {0.0, 0.25, 1.0}});
   EXPECT_EQ(joined.substr(0U, ordinary.size()), ordinary);
 
   std::optional<BlendSplitDTO> cut;
@@ -581,7 +582,8 @@ TEST(RoboPlanWorkerProtocolTest, V23BlendSplitOnlyAccompaniesSuccessfulJoinedRes
   ASSERT_TRUE(decoded.ok());
   ASSERT_TRUE(cut);
   EXPECT_DOUBLE_EQ(cut->cut_s, 0.75);
-  EXPECT_DOUBLE_EQ(cut->switch_s, 0.9);
+  EXPECT_DOUBLE_EQ(cut->rejoin_s, 1.0);
+  EXPECT_EQ(cut->b_share, (std::vector<double>{0.0, 0.25, 1.0}));
   EXPECT_FALSE(target);
   EXPECT_EQ(encode_trajectory_result(decoded, target, cut), joined);
   EXPECT_TRUE(decode_trajectory_result(ordinary, &target, &cut).ok());
@@ -591,21 +593,25 @@ TEST(RoboPlanWorkerProtocolTest, V23BlendSplitOnlyAccompaniesSuccessfulJoinedRes
   EXPECT_TRUE(decode_trajectory_result(diagnostic, &target, &cut).ok());
   EXPECT_EQ(target, state());
   EXPECT_FALSE(cut);
-  EXPECT_THROW(static_cast<void>(encode_trajectory_result(success, state(), BlendSplitDTO{0.75, 0.9})),
+  EXPECT_THROW(static_cast<void>(encode_trajectory_result(success, state(), BlendSplitDTO{0.75, 0.9, {0.0, 1.0}})),
                std::invalid_argument);
   for (const double invalid : {0.0, -0.5, std::numeric_limits<double>::infinity(),
                                std::numeric_limits<double>::quiet_NaN()}) {
     EXPECT_THROW(static_cast<void>(encode_trajectory_result(
-                     success, std::nullopt, BlendSplitDTO{invalid, 0.9})),
+                     success, std::nullopt, BlendSplitDTO{invalid, 0.9, {0.0, 1.0}})),
                  std::invalid_argument);
     EXPECT_THROW(static_cast<void>(encode_trajectory_result(
-                     success, std::nullopt, BlendSplitDTO{0.75, invalid})),
+                     success, std::nullopt, BlendSplitDTO{0.75, invalid, {0.0, 1.0}})),
                  std::invalid_argument);
   }
-  // The switch lies after the cut.
-  EXPECT_THROW(static_cast<void>(encode_trajectory_result(
-                   success, std::nullopt, BlendSplitDTO{0.75, 0.75})),
-               std::invalid_argument);
+  // The shares rise from A's limits to B's, one per knot.
+  for (const auto& shares : std::vector<std::vector<double>>{
+           {}, {1.0}, {0.0, 0.5}, {0.5, 0.25, 1.0}, {-0.1, 1.0}, {0.0, 1.1, 1.0},
+           {std::numeric_limits<double>::quiet_NaN(), 1.0}}) {
+    EXPECT_THROW(static_cast<void>(encode_trajectory_result(
+                     success, std::nullopt, BlendSplitDTO{0.75, 0.9, shares})),
+                 std::invalid_argument);
+  }
 
   auto malformed = joined;
   malformed.replace(ordinary.size(), joined.size() - ordinary.size(),
@@ -614,7 +620,7 @@ TEST(RoboPlanWorkerProtocolTest, V23BlendSplitOnlyAccompaniesSuccessfulJoinedRes
                std::invalid_argument);
 
   const auto refusal = Result<TrajectoryDTO>::Err(MakeError("planning_failed", ErrorReason::native_rrt_failed));
-  EXPECT_THROW(static_cast<void>(encode_trajectory_result(refusal, std::nullopt, BlendSplitDTO{0.75, 0.9})),
+  EXPECT_THROW(static_cast<void>(encode_trajectory_result(refusal, std::nullopt, BlendSplitDTO{0.75, 0.9, {0.0, 1.0}})),
                std::invalid_argument);
   ASSERT_FALSE(decode_trajectory_result(encode_trajectory_result(refusal), &target, &cut).ok());
   EXPECT_FALSE(cut);
@@ -795,13 +801,13 @@ TEST(RoboPlanWorkerProtocolTest,
   EXPECT_FALSE(revision);
   std::optional<BlendSplitDTO> cut;
   ASSERT_TRUE(decode_trajectory_result(
-                  encode_trajectory_result(success, std::nullopt, BlendSplitDTO{0.75, 0.9, 1.0}, 7U),
+                  encode_trajectory_result(success, std::nullopt, BlendSplitDTO{0.75, 1.0, {0.0, 0.25, 1.0}}, 7U),
                   nullptr, &cut, &revision)
                   .ok());
   EXPECT_EQ(revision, std::optional<std::uint64_t>(7U));
   ASSERT_TRUE(cut);
   EXPECT_EQ(cut->cut_s, 0.75);
-  EXPECT_EQ(cut->switch_s, 0.9);
+  EXPECT_EQ(cut->b_share, (std::vector<double>{0.0, 0.25, 1.0}));
   const auto refusal = Result<TrajectoryDTO>::Err(
       MakeError("planning_failed", ErrorReason::native_goal_state_collision));
   ASSERT_FALSE(decode_trajectory_result(

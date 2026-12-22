@@ -4,6 +4,7 @@
 // store's frames, events and publication faults, and host answers. Every
 // test runs on its thread with no sleep; the writer threads are joined.
 
+#include <functional>
 #include <gtest/gtest.h>
 
 #include "manyforge_program_engine/program_values.hpp"
@@ -90,7 +91,12 @@ class RecordingFrames final : public OwnerFrameSender {
 
 class RecordingEvents final : public RunEventSink {
  public:
-  void Post(RunEvent event) override { events.push_back(std::move(event)); }
+  void Post(RunEvent event) override {
+    if (deliver)
+      deliver(std::move(event));
+    else
+      events.push_back(std::move(event));
+  }
   [[nodiscard]] std::vector<ValueMet> Met() const {
     std::vector<ValueMet> met;
     for (const auto &event : events)
@@ -99,6 +105,8 @@ class RecordingEvents final : public RunEventSink {
     return met;
   }
   std::vector<RunEvent> events;
+  /// Set: events go to the run at once, as in the product, and are not kept.
+  std::function<void(RunEvent)> deliver;
 };
 
 class RecordingFaults final : public PublicationFaultSink {

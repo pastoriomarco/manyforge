@@ -176,6 +176,8 @@ protected:
     executor_ = std::make_unique<rclcpp::executors::SingleThreadedExecutor>(executor_options);
     executor_->add_node(node_);
     spinner_ = std::jthread([this] { executor_->spin(); });
+    // cancel() before spin() has started is overwritten by spin().
+    while (!executor_->is_spinning()) std::this_thread::yield();
   }
 
   void TearDown() override {

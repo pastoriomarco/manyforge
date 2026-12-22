@@ -155,6 +155,8 @@ class PerceptionMockProviderAction : public ::testing::Test {
       camera_frames_->sendTransform(camera);
     }
     spinner_ = std::thread([this] { executor_.spin(); });
+    // cancel() before spin() has started is overwritten by spin().
+    while (!executor_.is_spinning()) std::this_thread::yield();
     ASSERT_TRUE(client_->wait_for_action_server(10s));
   }
 
@@ -525,6 +527,8 @@ TEST(PerceptionMockProviderConfigurationInvalid, ReportsTheReasonAndStaysUp) {
     executor.add_node(provider);
     executor.add_node(client_node);
     std::thread spinner([&] { executor.spin(); });
+    // cancel() before spin() has started is overwritten by spin().
+    while (!executor.is_spinning()) std::this_thread::yield();
     const auto wait_seen = [&](const std::size_t count) {
       const auto deadline = std::chrono::steady_clock::now() + 10s;
       while (std::chrono::steady_clock::now() < deadline) {

@@ -2350,9 +2350,9 @@ void RecordRunFinished(HistoryRecorder &history, const RunOwner &owner, const Ob
     error = *owner.fault_after_end();
   }
   // The history record names no producer (runtime.py
-  // `_record_run_finished`). Request to E: TypedError::ClearProducer.
+  // `_record_run_finished`).
   if (error.has_value())
-    error->ClearProducer();
+    error->SetProducer({});
   history.RunFinished(run, RunEventOutcomeOf(state), std::move(facts), std::move(error));
 }
 

@@ -137,7 +137,7 @@ using link::schema_json::FindMember;
   encoder.Begin();
   link::LinkErrorIn in = error;
   if (in.producer.empty())
-    in.producer = parts.producer;
+    in.producer = parts.producer.empty() ? kEngineProducer : parts.producer;
   link::ErrorReferenceIn minted;
   if (in.reference == nullptr) {
     const core::ErrorReference next = EngineErrorReferences().Next();
@@ -187,7 +187,7 @@ using link::schema_json::FindMember;
         code,
         with_reason && link::ErrorShapeAllowed(code, error.reason, engine_link::ArmOf(code)) ? error.reason
                                                                                               : std::nullopt,
-        Cut(error.producer, kIdentityBytes));
+        error.producer.empty() ? kEngineProducer : Cut(error.producer, kIdentityBytes));
     kept.reference = &reference;
     const auto bytes = encoder.Finish(engine_link::EncodeError(encoder, kept), nullptr);
     if (!encoder.failed() && !bytes.empty())
@@ -295,8 +295,8 @@ void TypedError::SetMade(const std::string_view code, const std::optional<ErrorR
   SetEncoded(engine_link::CodeError(code, reason, parts.producer), parts);
 }
 
-void TypedError::ClearProducer() {
-  if (empty() || producer().empty())
+void TypedError::SetProducer(const std::string_view producer) {
+  if (empty() || this->producer() == producer)
     return;
   const link::LinkError &error = this->error();
   link::Encoder &encoder = FailureEncoder();
@@ -304,6 +304,7 @@ void TypedError::ClearProducer() {
   link::LinkErrorIn in;
   in.code = code();
   in.reason = reason();
+  in.producer = producer;
   in.details.type = error.details_type();
   in.details.built = link::CopyErrorDetails(encoder, error.details_type(), error.details());
   link::ErrorCauseIn cause;

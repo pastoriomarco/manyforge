@@ -3192,11 +3192,15 @@ class PortParticipantKernelTest : public ExecutionKernelTest {
     participant = std::make_shared<ExecutionPortParticipant>(
         prepared_motion_binding(prepared_motion_stop_base_plan()), port, pclock, pscheduler,
         StopStageWaiter{[] { return WakeGeneration{}; },
-        [this](WakeGeneration, TimePoint, const std::stop_token &) {
+        [this](WakeGeneration, TimePoint deadline, const std::stop_token &) {
           {
             std::lock_guard lock(hook_mutex);
             ++ticks;
-            if (tick) tick();
+            if (tick) {
+              tick();
+            } else if (hold_passes && deadline != kNoWaitDeadline && deadline > pclock.now()) {
+              pclock.advance(deadline - pclock.now());  // a release hold runs out
+            }
           }
           std::this_thread::sleep_for(std::chrono::microseconds(50));
         }, {}},
@@ -3482,6 +3486,9 @@ class PortParticipantKernelTest : public ExecutionKernelTest {
           ObservedRobotStateAuthorityProfile::kMeasured, 1'000'000'000}}};
   std::mutex hook_mutex;
   std::function<void()> tick;
+  /// With no `tick`: a wait with a deadline returns at it (off for tests whose
+  /// time only `tick` drives).
+  std::atomic<bool> hold_passes{true};
   std::atomic<int> ticks{0};
   std::atomic<std::uint64_t> receipts{0U};
   // The lane's pre-planning sync (its re-engage), when set.

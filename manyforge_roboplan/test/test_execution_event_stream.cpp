@@ -273,9 +273,23 @@ protected:
     return client;
   }
 
-  /// A blocked reader: 4000 rows, a small receive buffer, nothing read yet.
+  /// More rows than one connection's send buffer holds on this host: the
+  /// framing asks for a size that net.core.wmem_max caps, and the kernel
+  /// charges over 512 bytes a packet.
+  void FillPastTheSendBuffer() {
+    const int probe = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    int size = 0;
+    socklen_t length = sizeof(size);
+    static_cast<void>(ps::AtomicResponseCapacity(probe, cat::kExecutionEventFrameAnswerBytes));
+    ASSERT_EQ(::getsockopt(probe, SOL_SOCKET, SO_SNDBUF, &size, &length), 0);
+    ::close(probe);
+    rows_ = std::max<std::uint64_t>(4000U, static_cast<std::uint64_t>(size) / 512U);
+    for (std::uint64_t sequence = 1; sequence <= rows_; ++sequence) owner_.sequences.push_back(sequence);
+  }
+
+  /// A blocked reader: a full send buffer, a small receive buffer, nothing read yet.
   [[nodiscard]] int BlockedRole(const link::Role role) {
-    for (std::uint64_t sequence = 1; sequence <= 4000; ++sequence) owner_.sequences.push_back(sequence);
+    FillPastTheSendBuffer();
     const int client = SubscribeRole(role, 0, 4096);
     std::this_thread::sleep_for(200ms);  // Its writer is now stuck sending.
     return client;
@@ -344,6 +358,7 @@ protected:
   int listener_ = -1;
   std::optional<ExecutionEventStream> stream_;
   std::jthread runner_;
+  std::uint64_t rows_{};
 };
 
 TEST_F(StreamFixture, TheHostAnswersTheHelloWithItsOwnOfThisSchemaVersion) {
@@ -507,20 +522,20 @@ TEST_F(StreamFixture, SlowSubscriberBlocksNeitherOtherSubscribersNorTheOwnerLock
   // A subscriber that never reads fills its socket; its writer waits in its
   // own send. A concurrent "Stop/control" (the owner lock) and another
   // subscriber are unaffected.
-  for (std::uint64_t sequence = 1; sequence <= 4000; ++sequence) owner_.sequences.push_back(sequence);
+  FillPastTheSendBuffer();
   const int slow = Subscribe(0, 4096);
   std::this_thread::sleep_for(200ms);  // Its writer is now stuck sending.
   const auto locked_at = std::chrono::steady_clock::now();
   {
     std::unique_lock lock(owner_.mutex, std::defer_lock);
     ASSERT_TRUE(lock.try_lock());  // No lock is held across a send.
-    owner_.sequences.push_back(4001);
+    owner_.sequences.push_back(rows_ + 1U);
   }
   signal_.Notify();
   EXPECT_LT(std::chrono::steady_clock::now() - locked_at, 50ms);
-  const int fast = Subscribe(4000);
+  const int fast = Subscribe(rows_);
   ASSERT_EQ(Next(fast).type(), link::ExecutionEventMessage::snapshot);
-  EXPECT_EQ(Sequence(Next(fast)), 4001U);
+  EXPECT_EQ(Sequence(Next(fast)), rows_ + 1U);
   ::close(fast);
   ::close(slow);
 }
@@ -530,7 +545,7 @@ TEST_F(StreamFixture, SlowSubscriberBlocksNeitherOtherSubscribersNorTheOwnerLock
 // producer only raises the change signal. A burst of changes made while a slow
 // subscriber's writer is stuck sending reaches it as the newest state only.
 TEST_F(StreamFixture, ABurstOfStateChangesReachesASlowSubscriberAsTheLatestStateOnly) {
-  for (std::uint64_t sequence = 1; sequence <= 2000; ++sequence) owner_.sequences.push_back(sequence);
+  FillPastTheSendBuffer();
   const int slow = Subscribe(0, 4096);
   std::this_thread::sleep_for(200ms);  // Its writer is stuck sending rows.
   constexpr int kBurst = 50;
@@ -792,7 +807,7 @@ TEST_F(StreamFixture, MessageAboveFourMebibytesEndsOnlyThatSubscription) {
 
 TEST_F(StreamFixture, SubscriberThatStopsReadingIsDroppedAfterTheSendDeadline) {
   // Real time: the 3 s send deadline is a fixed host bound (no clock seam).
-  for (std::uint64_t sequence = 1; sequence <= 4000; ++sequence) owner_.sequences.push_back(sequence);
+  FillPastTheSendBuffer();
   const auto started = std::chrono::steady_clock::now();
   const int slow = Subscribe(0, 4096);
   // Its buffer fills at once; the writer then waits in one send until the
@@ -818,7 +833,7 @@ TEST_P(RoleSessions, ABlockedRoleSessionIsNotDroppedPastTheSendDeadline) {
   pollfd alive{client, 0, 0};
   ASSERT_EQ(::poll(&alive, 1, 0), 0);
   EXPECT_EQ(alive.revents & POLLHUP, 0);
-  ExpectRowsThrough(client, 4000U);
+  ExpectRowsThrough(client, rows_);
   ::close(client);
 }
 
@@ -835,7 +850,7 @@ INSTANTIATE_TEST_SUITE_P(Roles, RoleSessions, ::testing::Values(link::Role::head
 
 TEST_F(StreamFixture, TheClosingPeerEndsABlockedRoleSendAndIsNotAFinalExport) {
   const int client = BlockedRole(link::Role::headless);
-  stream_->Seal(4000U);
+  stream_->Seal(rows_);
   auto final_sends = std::async(std::launch::async, [&] { return stream_->AwaitFinalSends(); });
   EXPECT_EQ(final_sends.wait_for(200ms), std::future_status::timeout);
   ::close(client);
@@ -845,10 +860,10 @@ TEST_F(StreamFixture, TheClosingPeerEndsABlockedRoleSendAndIsNotAFinalExport) {
 
 TEST_F(StreamFixture, ASealRacingPageExhaustionDeliversEveryRowThroughTheTailToHeadless) {
   const int client = BlockedRole(link::Role::headless);  // Mid catch-up.
-  stream_->Seal(4000U);
+  stream_->Seal(rows_);
   auto final_sends = std::async(std::launch::async, [&] { return stream_->AwaitFinalSends(); });
   EXPECT_EQ(final_sends.wait_for(100ms), std::future_status::timeout);
-  ExpectRowsThrough(client, 4000U);
+  ExpectRowsThrough(client, rows_);
   ASSERT_EQ(final_sends.wait_for(2000ms), std::future_status::ready);
   EXPECT_TRUE(final_sends.get());
   // The session stays connected: it keeps heartbeating.

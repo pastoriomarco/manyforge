@@ -58,16 +58,16 @@ constexpr std::size_t kGapArenaBytes = 4096U;
 
 /// A stopped request's failure when a Program or collision Stop (or the
 /// result) names its typed cause: that cause itself, its own code kept
-/// (0.4.1 InterruptedReason); the engine's failure (no producer). Cold.
+/// (0.4.1 InterruptedReason); the engine's failure. Cold.
 [[nodiscard]] NodeFailure StopCauseFailure(const link::LinkError &cause) {
   NodeFailure failure = TypedError::CopyOf(cause);
-  failure.ClearProducer();
+  failure.SetProducer(kEngineProducer);
   return failure;
 }
 
 /// A stopped request without a projected interrupted operation: its own
 /// terminal error when it names one (its code kept, 0.4.1), else
-/// `node_request_interrupted`. The engine's failure (no producer). Cold.
+/// `node_request_interrupted`. The engine's failure. Cold.
 [[nodiscard]] NodeFailure UnprojectedInterruptFailure(const link::LinkError *terminal) {
   if (terminal == nullptr || View(terminal->code()).empty())
     return Failure(codes::kNodeRequestInterrupted, ErrorReason::request_interrupted);
@@ -4848,7 +4848,7 @@ class MotionAction final : public ActionBase {
   /// of a Program or collision Stop itself, its own code kept
   /// (StopCauseFailure); a result with no such operation: its own terminal
   /// error, else `node_request_interrupted` (UnprojectedInterruptFailure).
-  /// The engine's own failure (no producer). Act only (cold).
+  /// The engine's own failure. Act only (cold).
   [[nodiscard]] NodeFailure InterruptedReason(const link::SubmitResult *value) const {
     if (value == nullptr)
       return Failure(codes::kNodeRequestInterrupted, ErrorReason::request_interrupted);
@@ -5037,7 +5037,7 @@ class SetTcpAction final : public ActionBase {
 /// `operation_<state>` with the Stop's `stop_event_id` and authored failure
 /// policy (arm operation_stop). A result with no such operation: its own
 /// terminal error, else `node_request_interrupted`
-/// (UnprojectedInterruptFailure). The engine's own failure (no producer).
+/// (UnprojectedInterruptFailure). The engine's own failure.
 /// Act only (cold).
 [[nodiscard]] NodeFailure CommandInterruptedReason(const link::OperationAssessmentValue *assessment,
                                                    const link::SubmitResult *submit) {
@@ -6646,13 +6646,13 @@ class SimulationAction final : public ActionBase {
   }
 
   /// `interrupted`: the host's terminal error when it names a code (as the
-  /// engine's own failure: no producer), else the cancelled request.
+  /// engine's own failure), else the cancelled request.
   [[nodiscard]] NodeFailure InterruptedFailure() const {
     const link::LinkError *error = latches_.result_error.get();
     if (error == nullptr || View(error->code()).empty())
       return Failure(codes::kNodeRequestInterrupted, ErrorReason::simulator_request_cancelled);
     NodeFailure failure = TerminalFailure(error, codes::kNodeRequestInterrupted);
-    failure.ClearProducer();
+    failure.SetProducer(kEngineProducer);
     return failure;
   }
 

@@ -147,28 +147,41 @@ Result<StopReplacementStartDTO> compute_stop_replacement_start(
   if (!finite(elapsed.value())) return invalid();
   ExecutionReplacementStartDTO scheduled{sample.binding_epoch,
                                          sample.source_stamp_ns + advance_ns};
-  if (flags.any()) {
-    if (!finite(flags.expected_latency_s) || flags.expected_latency_s < 0.0 ||
-        flags.expected_latency_s > 1.0)
-      return invalid();
-    const auto latency_ns = std::llround(flags.expected_latency_s * 1e9);
-    auto& experiment = scheduled.experiment.emplace();
-    experiment.source_stamp_ns = sample.source_stamp_ns;
-    experiment.target_tick_ns = sample.source_stamp_ns + ticks * period_ns;
-    experiment.expected_latency_ns = latency_ns;
-    experiment.start_allowance_ns = std::llround(input.start_allowance_s * 1e9);
-    experiment.start_allowance_override = flags.start_allowance_override;
-    experiment.factor = input.frozen_factor;
-    experiment.midtick_stamp = flags.midtick_stamp;
-    experiment.v0_payload = flags.v0_payload;
-    // Arrival (callback completion) aimed half a tick before T.
-    if (flags.release_timer)
-      experiment.release_local_ns =
-          sample.local_receipt_stamp_ns + ticks * period_ns - half_ns - latency_ns;
-  }
+  if (!finite(flags.expected_latency_s) || flags.expected_latency_s < 0.0 ||
+      flags.expected_latency_s > 1.0)
+    return invalid();
+  const auto latency_ns = std::llround(flags.expected_latency_s * 1e9);
+  auto& experiment = scheduled.experiment.emplace();
+  experiment.source_stamp_ns = sample.source_stamp_ns;
+  experiment.target_tick_ns = sample.source_stamp_ns + ticks * period_ns;
+  experiment.expected_latency_ns = latency_ns;
+  experiment.start_allowance_ns = std::llround(input.start_allowance_s * 1e9);
+  experiment.start_allowance_override = flags.start_allowance_override;
+  experiment.factor = input.frozen_factor;
+  experiment.midtick_stamp = flags.midtick_stamp;
+  experiment.v0_payload = flags.v0_payload;
+  // Arrival (callback completion) aimed one period before T: the controller
+  // continues the old motion exactly when it installs the goal at T or one
+  // tick earlier, so this is the middle of the arrivals that do.
+  experiment.release_local_ns =
+      sample.local_receipt_stamp_ns + (ticks - 1) * period_ns - latency_ns;
   return Result<StopReplacementStartDTO>::Ok(
       {elapsed.value(), std::move(scheduled),
        input.frozen_factor * static_cast<double>(flags.midtick_stamp ? half_ns : 0) / 1e9});
+}
+
+std::optional<ScheduledReplacementTimesDTO> scheduled_replacement_times(
+    const StopReplacementStartDTO& start, const ExecutionLaneFactsDTO& lane) {
+  if (!start.scheduled || !start.scheduled->experiment ||
+      !start.scheduled->experiment->release_local_ns)
+    return std::nullopt;
+  const auto& experiment = *start.scheduled->experiment;
+  // compute_stop_replacement_start validated this positive period.
+  const auto period_ns = static_cast<TimePoint>(1e9 / lane.controller_update_rate_hz);
+  const auto latest_send_ns = *experiment.release_local_ns + period_ns;
+  return ScheduledReplacementTimesDTO{
+      latest_send_ns, latest_send_ns + experiment.expected_latency_ns +
+                          (start.scheduled->controller_start_stamp_ns - experiment.target_tick_ns)};
 }
 
 double scheduled_reanchor_s(const double sample_cursor_s, const double factor,

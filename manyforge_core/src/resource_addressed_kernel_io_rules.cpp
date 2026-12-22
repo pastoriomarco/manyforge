@@ -577,6 +577,8 @@ Result<void> ResourceAddressedExecutionKernel::process_io_rule_evidence_locked(
     request.attribution_rank =
         source_failure ? StopAttribution{StopAttributionClass::kOperator, 0, 0U}
                        : StopAttribution{StopAttributionClass::kProgramOwn, selection->priority, 0U};
+    request.ends_move =
+        !source_failure && selection->action == InterruptPreemptionAction::kCompleteMoveOnSignal;
     const auto record = request_stop_locked(request, handoff);
     const StopEventId event_id = stop_events_.records[record].event_id;
     for (auto& row : operation->state.participants) {

@@ -2712,6 +2712,7 @@ void RunOwner::OnFrame(const LinkFrame &frame) {
   if (frame.is_accepted()) {
     record.phase = RequestPhase::kAnswered;
     CountOperation(record);
+    if (record.request_type == link::L1Request::target_submit) WithdrawBlendFor(*node, record);
     return;
   }
   if (const link::LinkError *error = frame.refusal()) {
@@ -3111,6 +3112,19 @@ bool RunOwner::InterruptParticipantsStopping(const link::OperationState *operati
   return false;
 }
 
+bool RunOwner::EndsByItsResult(const NodeRecord &record) {
+  // A Stop that is not the operator's also ends a motion by its own condition
+  // or for another motion. Only the motion's result tells these from a failed
+  // one: until it arrives the node is undecided, not failed.
+  const link::SubmitResult *result = record.rows.submit_result.get();
+  if (result == nullptr)
+    return record.active;
+  if (const auto ended = result->ended_by();
+      ended.has_value() && (*ended == link::MotionEndedBy::condition || *ended == link::MotionEndedBy::end_reached))
+    return true;
+  return result->outcome() == link::MotionOutcome::preempted || result->outcome() == link::MotionOutcome::superseded;
+}
+
 void RunOwner::RecordStops() {
   // M6: a node's outcome follows its record, the scope and RunEnding(): the
   // nodes marked since the last visit, and every Stop candidate when the
@@ -3165,6 +3179,9 @@ void RunOwner::RecordStops() {
     if (setup_.leaves.at(node).interrupt_motion &&
         InterruptParticipantsStopping(facts.snapshot->operation))
       continue;  // undecided until its participants' stops ended
+    if (outcome.kind == StopOutcomeKind::kFail && record.request_type == link::L1Request::target_submit &&
+        EndsByItsResult(record))
+      continue;
     const std::int64_t event =
         facts.snapshot.has_value() && facts.snapshot->stop_event_id.has_value()
             ? *facts.snapshot->stop_event_id
@@ -5127,6 +5144,14 @@ bool RunOwner::StopEnding(const std::string &node, const NodeRecord &record) con
   return StopHeld(node);
 }
 
+bool RunOwner::ShownHeld(const std::string &node) const {
+  return scope_.held_nodes.contains(node) && !scope_.ending_nodes.contains(node);
+}
+
+bool RunOwner::ShownStopping(const std::string &node, const NodeRecord &record) const {
+  return ShownHeld(node) && StopEnding(node, record);
+}
+
 bool RunOwner::StopHeld(const std::string &node) const {
   const auto leaf = setup_.leaves.find(node);
   return leaf != setup_.leaves.end() && leaf->second.stop_policy == StopPolicy::kHold &&
@@ -5166,7 +5191,7 @@ const RecordedStop *RunOwner::HoldOf(const std::string_view node_instance_id) co
 std::map<std::string, std::string, std::less<>> RunOwner::NodeStatuses() const {
   std::map<std::string, std::string, std::less<>> statuses;
   for (const auto &[node, record] : nodes_)
-    statuses.emplace(node, StopEnding(node, record)      ? std::string("stopping")
+    statuses.emplace(node, ShownStopping(node, record)   ? std::string("stopping")
                            : PneumaticHeld(node, record) ? std::string("held")
                            : SucceededWhileHalted(record) ? std::string("succeeded")
                                                           : record.status);
@@ -5240,7 +5265,7 @@ RunOwner::SelectionRow RunOwner::GroupStateOf(const std::vector<std::string> &no
   for (const auto &node : nodes) {
     ready += scope_.ready_nodes.contains(node) ? 1U : 0U;
     initial_ready += initial_ready_nodes_.contains(node) ? 1U : 0U;
-    if (!scope_.held_nodes.contains(node))
+    if (!ShownHeld(node))
       continue;
     ++held;
     ordinary += scope_.ready_nodes.contains(node) ? 0U : 1U;
@@ -5313,7 +5338,7 @@ RunOwner::Shown RunOwner::ShownLeaf(const Slot slot) const {
   // As NodeStatuses() for one leaf, in run status v6's names.
   const std::string &node = *ids_[slot];
   const NodeRecord &record = *records_[slot];
-  std::string_view status = StopEnding(node, record)      ? std::string_view("stopping")
+  std::string_view status = ShownStopping(node, record)   ? std::string_view("stopping")
                             : PneumaticHeld(node, record) ? std::string_view("held")
                             : SucceededWhileHalted(record) ? std::string_view("succeeded")
                                                            : std::string_view(record.status);
@@ -6458,6 +6483,11 @@ std::optional<std::uint64_t> RunOwner::ConsumeMotionPreparation(
   if (found == preparations_.end() || found->second.candidate == nullptr)
     return std::nullopt;
   MotionPreparation &prep = found->second;
+  // Another branch's motion competes by priority. Refused, it leaves the
+  // running motion's blend untouched; accepted, it withdraws it
+  // (WithdrawBlendFor).
+  if (*prep.candidate != attempt.node_instance_id && *prep.predecessor != attempt.node_instance_id)
+    return std::nullopt;
   bool compatible = allow_consume && prep.ready && !prep.arm && !PreparationHeld(prep) &&
                     *prep.candidate == attempt.node_instance_id &&
                     prep.motion->target.command_target_id == target.command_target_id;
@@ -6468,9 +6498,17 @@ std::optional<std::uint64_t> RunOwner::ConsumeMotionPreparation(
     compatible = prep.motion->payload == payload;
   }
   const auto id = compatible ? std::optional(prep.prepare->request_id) : std::nullopt;
-  // Discard before a competing fresh Start; consume the matching result once.
+  // Discard before a fresh Start; consume the matching result once.
   DiscardMotionPreparation(prep, !compatible);
   return id;
+}
+
+void RunOwner::WithdrawBlendFor(const std::string &accepted, const NodeRecord &record) {
+  const auto found = preparations_.find(record.component_id);
+  if (found == preparations_.end() || found->second.candidate == nullptr) return;
+  MotionPreparation &prep = found->second;
+  if (*prep.candidate != accepted && *prep.predecessor != accepted)
+    DiscardMotionPreparation(prep);
 }
 
 void RunOwner::PrepareImmediateMotions() {
@@ -7064,7 +7102,7 @@ Object RunOwner::ExecutionSelections() const {
     bool program_held = true;
     const std::string *first_stopped = nullptr;
     for (const auto &node : nodes) {
-      const bool node_held = scope_.held_nodes.contains(node);
+      const bool node_held = ShownHeld(node);
       const bool ready = scope_.ready_nodes.contains(node);
       if (node_held) {
         ++held;
@@ -7324,8 +7362,8 @@ void RunOwner::MarkAllLeaves() {
 }
 
 void RunOwner::MarkScopeChange(const StopScope &next) {
-  // The nodes in exactly one of the two sets, for the held and the ready
-  // sets (both ordered by id).
+  // The nodes in exactly one of the two sets, for the held, the ready and
+  // the ending sets (each ordered by id).
   const auto mark_difference = [this](const std::set<std::string, std::less<>> &before,
                                       const std::set<std::string, std::less<>> &after) {
     auto left = before.begin();
@@ -7347,6 +7385,7 @@ void RunOwner::MarkScopeChange(const StopScope &next) {
   };
   mark_difference(scope_.held_nodes, next.held_nodes);
   mark_difference(scope_.ready_nodes, next.ready_nodes);
+  mark_difference(scope_.ending_nodes, next.ending_nodes);
 }
 
 bool RunOwner::StopCandidate(const Slot slot) const {

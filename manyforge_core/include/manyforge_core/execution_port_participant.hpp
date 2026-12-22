@@ -306,7 +306,13 @@ class ExecutionPortParticipant final : public IExecutionBackend {
   struct Replacement;
   [[nodiscard]] std::optional<double> BlendLeadLocked(
       const ExecutionGoalObservationDTO& predecessor) const noexcept;
+  /// Waits, without the lock, for a scheduled send's release instant; ends at
+  /// once when `token` is fenced (a Stop fences it and wakes the waiter).
+  void HoldUntil(TimePoint release, const ExecutionDispatchToken& token) const;
   [[nodiscard]] bool BlendGoalsLiveLocked() const;
+  /// A blend's send is held, in flight or not answered yet: its start is timed
+  /// with the current speed factor, so the speed ramp waits.
+  [[nodiscard]] bool BlendSendOpenLocked() const;
   [[nodiscard]] bool SourceMatchesLocked(const PreparedMotionReplacementSourceDTO& source) const;
   /// Every CaptureReplacementSource check that precedes its published-sample
   /// check (OD-662).
@@ -422,6 +428,9 @@ class ExecutionPortParticipant final : public IExecutionBackend {
     bool confirmed{false};
   };
   std::optional<PreparationScaleHold> preparation_scale_hold_;
+  /// A ramp step waited for an open blend send; the first controller sample
+  /// after the blend's answer (or miss) resumes the ramp to `target_scale_`.
+  bool blend_held_ramp_{false};
   /// One `manyforge_moving_scale_hold` line, captured under the locks and
   /// printed after they are released (OD-221).
   struct ScaleHoldTrace {

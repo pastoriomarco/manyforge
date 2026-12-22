@@ -1171,6 +1171,7 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
         if (stop.phase == StopPhase::kStopping) {
           // Covered, not restarted: only attribution rises.
           if (attribution_less(stop.attribution, rank)) stop.attribution = rank;
+          participant.stop_work.ends_move = participant.stop_work.ends_move && request.ends_move;
           if (record.covered_count < record.covered.size()) {
             auto& entry = record.covered[record.covered_count++];
             entry = StopCoveredEntry{operation_id, published_ordinal(ordinal),
@@ -1230,6 +1231,7 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
         work.internal_control_stop = internal_control;
         work.started_by_failure_halt = failure_halt;
         work.takeover_stop = request.own_takeover_stop;
+        work.ends_move = request.ends_move;
         work.force_spring_return = mode == StopMode::kSpringReturn;
         if (selection != nullptr) {
           work.current_stage_index = selection->stop_entry;

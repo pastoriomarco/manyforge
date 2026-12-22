@@ -164,6 +164,8 @@ struct World final {
     executor.add_node(manager_node);
     executor.add_node(plugin_node);
     spinner = std::thread([this] { executor.spin(); });
+    // cancel() before spin() has started is overwritten by spin().
+    while (!executor.is_spinning()) std::this_thread::yield();
   }
 
   ~World() {

@@ -261,12 +261,12 @@ TEST(RoboPlanCandidateComputerTest, BlendKeepsPrefixAndCutsOnceAtTheZoneEntry) {
 
   input.blend->minimum_cut_s = 0.0;
   input.blend->blend_zone_m = 1e-15;
-  const auto outside = computer.compute(input, {}, nullptr, &cut);
-  ASSERT_FALSE(outside.ok());
-  const auto *missing = core::DetailsOf<link::ErrorDetailsPlanningFailureT>(outside.error());
-  ASSERT_TRUE(missing && missing->join_failure);
-  EXPECT_EQ(*missing->join_failure, link::ErrorDetailsPlanningFailureJoinFailure::limit);  // a vanishing corner cannot be taken at speed
-  EXPECT_FALSE(cut);
+  // B goes on along A at A's speed: even a vanishing corner passes at speed.
+  const auto straight = computer.compute(input, {}, nullptr, &cut);
+  ASSERT_TRUE(straight.ok()) << core::ErrorJson(straight.error());
+  for (const auto &point : straight.value().waypoints)
+    for (Eigen::Index j = 0; j < velocity.size(); ++j)
+      EXPECT_NEAR(point.velocities_rad_s[static_cast<std::size_t>(j)], velocity[j], 1e-6);
   input.blend->blend_zone_m = 1.0;
   velocity.setZero();
   input.blend->active = segment(corner);
@@ -393,6 +393,16 @@ blend_request(const CandidateFixture &fixture, ResolvedMotionSpecDTO motion,
           tcp_of(fixture, before.positions_rad))
              .norm() /
          (after.time_from_start_s - before.time_from_start_s);
+}
+
+// B's share of the limits at joined knot `k`: 0 up to the cut, 1 from the
+// rejoin on.
+[[nodiscard]] double b_share_at(const TrajectoryDTO &joined,
+                                const core::BlendSplitDTO &split, std::size_t k) {
+  std::size_t cut = 0U;
+  while (joined.waypoints[cut].time_from_start_s < split.cut_s)
+    ++cut;
+  return k < cut ? 0.0 : k - cut < split.b_share.size() ? split.b_share[k - cut] : 1.0;
 }
 
 // The knot from `from_s` on whose TCP is closest to `point`.
@@ -542,7 +552,7 @@ TEST(RoboPlanCandidateComputerTest,
                    *speed.max_tcp_linear_speed_mps * speed.velocity_scale,
                std::sqrt(kLowTcpAcceleration * zone));
   EXPECT_GE(tcp_speed_at(fixture, joined.value(), middle), 0.5 * expected)
-      << "cut " << cut->cut_s << " switch " << cut->switch_s
+      << "cut " << cut->cut_s << " rejoin " << cut->rejoin_s
       << knots_around(fixture, joined.value(), middle);
   EXPECT_EQ(joined.value().waypoints.front().positions_rad,
             corner->input.blend->active.waypoints.front().positions_rad);
@@ -584,7 +594,7 @@ TEST(RoboPlanCandidateComputerTest,
   ASSERT_GT(middle, 0U);
   ASSERT_LT(middle + 1U, joined.value().waypoints.size());
   EXPECT_GE(tcp_speed_at(fixture, joined.value(), middle), 0.9 * cruise)
-      << "cut " << cut->cut_s << " switch " << cut->switch_s << " knot "
+      << "cut " << cut->cut_s << " rejoin " << cut->rejoin_s << " knot "
       << joined.value().waypoints[middle].time_from_start_s << " cruise " << cruise
       << knots_around(fixture, joined.value(), middle);
 }
@@ -663,10 +673,10 @@ TEST(RoboPlanCandidateComputerTest, JointBlendStillBlends) {
   EXPECT_GT(slowest, 0.2 * peak);
 }
 
-// A fast move blended into a slow one: up to the corner middle the joined
-// path stays within the fast move's limits (and runs faster than the slow
-// move allows), after it within the slow move's.
-TEST(RoboPlanCandidateComputerTest, BlendKeepsEachMovesLimitsOnItsSide) {
+// A fast move blended into a slow one: over the corner the limits pass from
+// the fast move's to the slow move's along the blend's own S curve, and the
+// joined path stays within the mixed limits at every knot.
+TEST(RoboPlanCandidateComputerTest, BlendKeepsTheLimitsMixedAlongTheCorner) {
   auto fixture = make_fixture();
   RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
                                      {0x1234U, 65'536U, 0.01});
@@ -681,45 +691,35 @@ TEST(RoboPlanCandidateComputerTest, BlendKeepsEachMovesLimitsOnItsSide) {
   const auto model_v = fixture.scene->getVelocityLimitVectors("arm");
   ASSERT_TRUE(model_v);
   const auto &waypoints = joined.value().waypoints;
-  const auto middle = closest_knot(fixture, joined.value(), corner->corner, cut->cut_s);
-  ASSERT_GT(middle, 0U);
-  ASSERT_LT(middle + 2U, waypoints.size());
-  const auto within = [&](std::size_t k, const SpeedProfileDTO &speed) {
-    for (std::size_t j = 0U; j < waypoints[k].velocities_rad_s.size(); ++j)
-      EXPECT_LE(std::abs(waypoints[k].velocities_rad_s[j]),
-                model_v->second[static_cast<Eigen::Index>(j)] *
-                        speed.velocity_scale +
-                    1e-9)
-          << "k=" << k << " joint " << j;
-    EXPECT_LE(tcp_speed_at(fixture, joined.value(), k),
-              *speed.max_tcp_linear_speed_mps * speed.velocity_scale * 1.01)
-        << "k=" << k;
-  };
-  // The approach side from the cut knot on: A's own state at the cut is on
-  // the joined path (A may already be braking there, OD-660).
-  double approach_peak = 0.0;
+  const auto mix = [](double a, double b, double share) { return a + share * (b - a); };
+  double corner_peak = 0.0;
   for (std::size_t k = 1U; k + 1U < waypoints.size(); ++k) {
     if (waypoints[k].time_from_start_s < cut->cut_s)
       continue;
-    if (k <= middle) {
-      within(k, fast);
-      approach_peak = std::max(approach_peak, tcp_speed_at(fixture, joined.value(), k));
-    } else if (k >= middle + 2U) {
-      within(k, slow);
-    }
+    const double share = b_share_at(joined.value(), *cut, k);
+    const double velocity_scale = mix(fast.velocity_scale, slow.velocity_scale, share);
+    for (std::size_t j = 0U; j < waypoints[k].velocities_rad_s.size(); ++j)
+      EXPECT_LE(std::abs(waypoints[k].velocities_rad_s[j]),
+                model_v->second[static_cast<Eigen::Index>(j)] * velocity_scale + 1e-9)
+          << "k=" << k << " joint " << j;
+    // Chord speeds span two knots: the larger share-side cap holds them.
+    const double before = b_share_at(joined.value(), *cut, k - 1U);
+    const double tcp_speed = tcp_speed_at(fixture, joined.value(), k);
+    EXPECT_LE(tcp_speed, mix(*fast.max_tcp_linear_speed_mps * fast.velocity_scale,
+                             *slow.max_tcp_linear_speed_mps * slow.velocity_scale, before) *
+                             1.01)
+        << "k=" << k << " share " << share;
+    if (share > 0.0)
+      corner_peak = std::max(corner_peak, tcp_speed);
   }
-  EXPECT_GT(approach_peak,
-            1.5 * *slow.max_tcp_linear_speed_mps * slow.velocity_scale)
-      << "cut " << cut->cut_s << " switch " << cut->switch_s
-      << knots_around(fixture, joined.value(), middle);
+  EXPECT_GT(corner_peak, *slow.max_tcp_linear_speed_mps * slow.velocity_scale)
+      << "cut " << cut->cut_s << " rejoin " << cut->rejoin_s;
 }
 
-// Each move's TCP cap holds on its side of the corner (OD-655 (3)): A's on
-// every segment from the cut up to the reported switch (the corner middle),
-// B's after it, chord by chord as final validation measures them. A cap far
-// above B's is kept on the approach half, so A need not slow to B's cap
-// before the cut (before, these blends missed with join_failure `limit`).
-void expect_each_side_keeps_its_cap(RoboPlanCandidateComputer &computer,
+// The TCP cap passes from A's to B's over the corner, chord by chord as final
+// validation measures it: a segment keeps the larger mixed cap of its ends. A
+// need not slow to B's cap before the corner.
+void expect_caps_mixed_along_the_corner(RoboPlanCandidateComputer &computer,
                                     const CandidateFixture &fixture,
                                     const RoboPlanCandidateRequestDTO &input,
                                     const SpeedProfileDTO &fast,
@@ -728,47 +728,41 @@ void expect_each_side_keeps_its_cap(RoboPlanCandidateComputer &computer,
   const auto joined = computer.compute(input, {}, nullptr, &split);
   ASSERT_TRUE(joined.ok()) << core::ErrorJson(joined.error());
   ASSERT_TRUE(split);
-  EXPECT_GT(split->switch_s, split->cut_s);
+  EXPECT_TRUE(split->valid());
   const auto &waypoints = joined.value().waypoints;
-  // The planner's limit switch is one knot of the joined path, the exact
-  // time it reports; the loop below applies final validation's rule to it
-  // (a segment ending at or before the switch keeps A's cap, later ones
-  // B's), so planner and validator split at the same time.
-  EXPECT_EQ(std::count_if(waypoints.begin(), waypoints.end(), [&](const auto &point) {
-              return point.time_from_start_s == split->switch_s;
-            }),
-            1)
-      << "switch " << split->switch_s;
-  double approach_peak = 0.0;
-  for (std::size_t k = 1U; k < waypoints.size(); ++k) {
-    const double time = waypoints[k].time_from_start_s;
-    if (time <= split->cut_s)
-      continue;
+  // One share per joined knot from the cut to the rejoin.
+  std::size_t cut_knot = 0U;
+  while (waypoints[cut_knot].time_from_start_s < split->cut_s)
+    ++cut_knot;
+  EXPECT_EQ(waypoints[cut_knot].time_from_start_s, split->cut_s);
+  ASSERT_LT(cut_knot + split->b_share.size() - 1U, waypoints.size());
+  EXPECT_EQ(waypoints[cut_knot + split->b_share.size() - 1U].time_from_start_s, split->rejoin_s);
+  const double fast_cap = *fast.max_tcp_linear_speed_mps * fast.velocity_scale;
+  const double slow_cap = *slow.max_tcp_linear_speed_mps * slow.velocity_scale;
+  const auto cap = [&](std::size_t k) {
+    return fast_cap + b_share_at(joined.value(), *split, k) * (slow_cap - fast_cap);
+  };
+  double corner_peak = 0.0;
+  for (std::size_t k = cut_knot + 1U; k < waypoints.size(); ++k) {
     const double speed =
         (tcp_of(fixture, waypoints[k].positions_rad) -
          tcp_of(fixture, waypoints[k - 1U].positions_rad))
             .norm() /
-        (time - waypoints[k - 1U].time_from_start_s);
-    if (time <= split->switch_s) {
-      EXPECT_LE(speed, *fast.max_tcp_linear_speed_mps + 1e-9)
-          << "t=" << time << " switch " << split->switch_s
-          << knots_around(fixture, joined.value(), k);
-      approach_peak = std::max(approach_peak, speed);
-    } else {
-      EXPECT_LE(speed, *slow.max_tcp_linear_speed_mps + 1e-9)
-          << "t=" << time << " switch " << split->switch_s
-          << knots_around(fixture, joined.value(), k);
-    }
+        (waypoints[k].time_from_start_s - waypoints[k - 1U].time_from_start_s);
+    EXPECT_LE(speed, std::max(cap(k - 1U), cap(k)) + 1e-9)
+        << "t=" << waypoints[k].time_from_start_s << knots_around(fixture, joined.value(), k);
+    if (b_share_at(joined.value(), *split, k) > 0.0)
+      corner_peak = std::max(corner_peak, speed);
   }
-  EXPECT_GT(approach_peak, *slow.max_tcp_linear_speed_mps)
-      << "cut " << split->cut_s << " switch " << split->switch_s;
+  EXPECT_GT(corner_peak, 1.5 * slow_cap)
+      << "cut " << split->cut_s << " rejoin " << split->rejoin_s;
   // The prefix up to the cut is A's own.
   const auto &active = input.blend->active.waypoints;
   for (std::size_t k = 0U; k < active.size() && active[k].time_from_start_s < split->cut_s; ++k)
     EXPECT_EQ(waypoints[k].positions_rad, active[k].positions_rad);
 }
 
-TEST(RoboPlanCandidateComputerTest, LinearBlendIntoASlowerCapKeepsEachCapOnItsSide) {
+TEST(RoboPlanCandidateComputerTest, LinearBlendIntoASlowerCapPassesTheCapAlongTheCorner) {
   auto fixture = make_fixture();
   RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
                                      {0x1234U, 65'536U, 0.01});
@@ -776,12 +770,30 @@ TEST(RoboPlanCandidateComputerTest, LinearBlendIntoASlowerCapKeepsEachCapOnItsSi
   const SpeedProfileDTO slow{0.4, 0.2, 0.1};
   const auto corner = right_angle(computer, fixture, 0.2, 0.05, fast, slow);
   ASSERT_TRUE(corner);
-  expect_each_side_keeps_its_cap(computer, fixture, corner->input, fast, slow);
+  expect_caps_mixed_along_the_corner(computer, fixture, corner->input, fast, slow);
+}
+
+// A vanishing right-angle corner cannot be taken at speed.
+TEST(RoboPlanCandidateComputerTest, VanishingRightAngleCornerIsRefused) {
+  auto fixture = make_fixture();
+  RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
+                                     {0x1234U, 65'536U, 0.01});
+  const SpeedProfileDTO speed{0.8, 0.4, 0.45};
+  auto corner = right_angle(computer, fixture, 0.2, 0.05, speed, speed);
+  ASSERT_TRUE(corner);
+  corner->input.blend->blend_zone_m = 1e-15;
+  std::optional<core::BlendSplitDTO> cut;
+  const auto joined = computer.compute(corner->input, {}, nullptr, &cut);
+  ASSERT_FALSE(joined.ok());
+  const auto *missing = core::DetailsOf<link::ErrorDetailsPlanningFailureT>(joined.error());
+  ASSERT_TRUE(missing && missing->join_failure);
+  EXPECT_EQ(*missing->join_failure, link::ErrorDetailsPlanningFailureJoinFailure::limit);
+  EXPECT_FALSE(cut);
 }
 
 // pick_1_approach in P05: a joint move with a high TCP cap into a slow
 // linear move.
-TEST(RoboPlanCandidateComputerTest, JointIntoSlowerLinearBlendKeepsEachCapOnItsSide) {
+TEST(RoboPlanCandidateComputerTest, JointIntoSlowerLinearBlendPassesTheCapAlongTheCorner) {
   auto fixture = make_fixture();
   RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
                                      {0x1234U, 65'536U, 0.01});
@@ -804,7 +816,7 @@ TEST(RoboPlanCandidateComputerTest, JointIntoSlowerLinearBlendKeepsEachCapOnItsS
   const auto successor = plan_from(computer, fixture, linear_to(goal),
                                    end_of(active.value()), slow);
   ASSERT_TRUE(successor.ok()) << core::ErrorJson(successor.error());
-  expect_each_side_keeps_its_cap(
+  expect_caps_mixed_along_the_corner(
       computer, fixture,
       blend_request(fixture, linear_to(goal), active.value(), successor.value(),
                     0.05, fast, slow),
@@ -931,14 +943,14 @@ void expect_fast_into_short_slow_rejoins_without_reversal(const SpeedProfileDTO 
       const Eigen::Vector3d along =
           (goal.block<3, 1>(0, 3) - target.block<3, 1>(0, 3)).normalized();
       for (std::size_t k = 0U; k < r; ++k) {
-        if (points[k].time_from_start_s <= split->switch_s)
+        if (b_share_at(joined.value(), *split, k) < 0.5)
           continue;
         EXPECT_LE((tcp_of(fixture, points[k].positions_rad) - at_rejoin).dot(along), 1e-6)
             << "window knot k=" << k << " lies past the rejoin knot k=" << r << " |qdd| at rejoin "
             << Eigen::Map<const Eigen::VectorXd>(points[r].accelerations_rad_s2.data(),
                                                  static_cast<Eigen::Index>(points[r].accelerations_rad_s2.size()))
                    .norm()
-            << " cut " << split->cut_s << " switch " << split->switch_s << " rejoin " << split->rejoin_s
+            << " cut " << split->cut_s << " rejoin " << split->rejoin_s
             << knots_around(fixture, joined.value(), r);
       }
       expect_no_backward_motion(fixture, input, label);
@@ -1029,12 +1041,12 @@ bool expect_rejoin_without_reversal(const CandidateFixture &fixture,
   const Eigen::Vector3d at_rejoin = tcp_of(fixture, points[r].positions_rad);
   bool clean = true;
   for (std::size_t k = 0U; k < r; ++k) {
-    if (points[k].time_from_start_s <= split->switch_s)
+    if (b_share_at(joined.value(), *split, k) < 0.5)
       continue;
     const double past = (tcp_of(fixture, points[k].positions_rad) - at_rejoin).dot(along);
     EXPECT_LE(past, 1e-6) << "window knot k=" << k << " lies " << past
                           << " m past the rejoin knot k=" << r << " cut " << split->cut_s
-                          << " switch " << split->switch_s << " rejoin " << split->rejoin_s
+                          << " rejoin " << split->rejoin_s
                           << knots_around(fixture, joined.value(), r);
     clean = clean && past <= 1e-6;
   }

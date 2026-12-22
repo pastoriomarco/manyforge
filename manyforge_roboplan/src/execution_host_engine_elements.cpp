@@ -1913,9 +1913,7 @@ bool EngineElements::FinishBlend(const std::uint64_t id) {
         // send. A completes exactly; B is `not_started`; no gap effect was
         // sent.
         std::string node = finished->blend_source_node;
-        if (state == core::BlendDisposition::kScaleChanged)
-          code = link::P2BlendReasonCode::speed_changed_before_commit;
-        else if (state == core::BlendDisposition::kRejected)
+        if (state == core::BlendDisposition::kRejected)
           code = link::P2BlendReasonCode::controller_rejected;
         else if (state == core::BlendDisposition::kValueChanged) {
           code = link::P2BlendReasonCode::value_changed_too_late;

@@ -64,6 +64,8 @@ TEST_F(SimulatedPlcReadinessTest, ServedServicesAndFirstSamplesMakeItReady) {
   rclcpp::executors::SingleThreadedExecutor executor(options);
   executor.add_node(peer);
   std::jthread spinner([&executor] { executor.spin(); });
+  // cancel() before spin() has started is overwritten by spin().
+  while (!executor.is_spinning()) std::this_thread::yield();
 
   const auto readiness = WaitForSimulatedPlcEndpoints(context, plan, 5s);
   EXPECT_TRUE(readiness.ready());

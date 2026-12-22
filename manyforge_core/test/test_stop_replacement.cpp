@@ -567,16 +567,15 @@ TEST(StopReplacementStartTest, PreservesLegacyTimingAndRejectsInvalidOrExpiredSc
   }
 }
 
-// --- Experimental independent flags (stock JTC 6.10 recipe) --------------------
+// --- Release timing and the experimental flags --------------------------------
 
 constexpr TimePoint kP150 = 6'666'666;  // the controller's integer period at 150 Hz
 
-ExecutionLaneFactsDTO FlagLane(bool timer, bool midtick, bool v0 = false) {
+ExecutionLaneFactsDTO FlagLane(bool midtick, bool v0 = false) {
   ExecutionLaneFactsDTO lane;
   lane.supports_scheduled_replacement = true;
   lane.supports_scale = true;
   lane.controller_update_rate_hz = 150.0;
-  lane.experiment.release_timer = timer;
   lane.experiment.midtick_stamp = midtick;
   lane.experiment.v0_payload = v0;
   return lane;
@@ -592,23 +591,20 @@ ExecutionControllerSampleDTO FlagSample(TimePoint stamp, TimePoint receipt, doub
   return sample;
 }
 
-TEST(ReplacementExperimentTest, TimerOnlyKeepsTheStampAndAimsArrivalHalfATickBeforeIt) {
+TEST(ReplacementExperimentTest, EveryScheduledStartAimsItsArrivalHalfATickBeforeTheStamp) {
   const auto sample = FlagSample(9'000'000'000, 600'000'000, 1.0);
   const StopJoinElapsedInputDTO input{1.0, 1.0, 0.002, 0.02, {}};
-  const auto off = compute_stop_replacement_start(input, sample, FlagLane(false, false));
-  const auto timer = compute_stop_replacement_start(input, sample, FlagLane(true, false));
-  ASSERT_TRUE(off.ok() && timer.ok());
-  EXPECT_FALSE(off.value().scheduled->experiment);
-  // Same stamp policy (2 ms + 20 ms rounded up: 4 periods) and same D.
-  EXPECT_EQ(timer.value().scheduled->controller_start_stamp_ns,
-            off.value().scheduled->controller_start_stamp_ns);
-  EXPECT_EQ(off.value().scheduled->controller_start_stamp_ns, 9'000'000'000 + 4 * kP150);
-  EXPECT_EQ(timer.value().elapsed_path_s, off.value().elapsed_path_s);
-  const auto& experiment = *timer.value().scheduled->experiment;
+  const auto start = compute_stop_replacement_start(input, sample, FlagLane(false));
+  ASSERT_TRUE(start.ok());
+  // 2 ms + 20 ms rounded up: 4 periods.
+  EXPECT_EQ(start.value().scheduled->controller_start_stamp_ns, 9'000'000'000 + 4 * kP150);
+  EXPECT_NEAR(start.value().elapsed_path_s, 1.0 + 4.0 * kP150 / 1e9, 1e-12);
+  ASSERT_TRUE(start.value().scheduled->experiment);
+  const auto& experiment = *start.value().scheduled->experiment;
   EXPECT_EQ(experiment.source_stamp_ns, 9'000'000'000);
   EXPECT_EQ(experiment.target_tick_ns, 9'000'000'000 + 4 * kP150);
   ASSERT_TRUE(experiment.release_local_ns);
-  EXPECT_EQ(*experiment.release_local_ns, 600'000'000 + 4 * kP150 - kP150 / 2 - 1'500'000);
+  EXPECT_EQ(*experiment.release_local_ns, 600'000'000 + 3 * kP150 - 1'500'000);
   EXPECT_EQ(experiment.expected_latency_ns, 1'500'000);
   EXPECT_EQ(experiment.factor, 1.0);
   EXPECT_FALSE(experiment.midtick_stamp);
@@ -618,68 +614,66 @@ TEST(ReplacementExperimentTest, TimerOnlyKeepsTheStampAndAimsArrivalHalfATickBef
 TEST(ReplacementExperimentTest, MidtickOnlyShiftsTheStampAndDByHalfAPeriod) {
   const auto sample = FlagSample(9'000'000'000, 600'000'000, 0.5);
   const StopJoinElapsedInputDTO input{1.0, 0.5, 0.002, 0.02, {}};
-  const auto midtick = compute_stop_replacement_start(input, sample, FlagLane(false, true));
+  const auto midtick = compute_stop_replacement_start(input, sample, FlagLane(true));
   ASSERT_TRUE(midtick.ok());
   const auto& scheduled = *midtick.value().scheduled;
   EXPECT_EQ(scheduled.controller_start_stamp_ns, 9'000'000'000 + 4 * kP150 + kP150 / 2);
   EXPECT_NEAR(midtick.value().elapsed_path_s, 1.0 + 0.5 * (4.0 * kP150 + kP150 / 2) / 1e9, 1e-12);
   ASSERT_TRUE(scheduled.experiment);
   EXPECT_TRUE(scheduled.experiment->midtick_stamp);
-  EXPECT_FALSE(scheduled.experiment->release_local_ns);
+  // The release aims at the tick, not at the shifted stamp.
+  EXPECT_EQ(*scheduled.experiment->release_local_ns,
+            600'000'000 + 3 * kP150 - 1'500'000);
   EXPECT_EQ(scheduled.experiment->target_tick_ns, 9'000'000'000 + 4 * kP150);
 }
 
 TEST(ReplacementExperimentTest, V0OnlyRecordsTheFlagAndKeepsStampAndD) {
   const auto sample = FlagSample(9'000'000'000, 600'000'000, 1.0);
   const StopJoinElapsedInputDTO input{1.0, 1.0, 0.002, 0.02, {}};
-  const auto off = compute_stop_replacement_start(input, sample, FlagLane(false, false));
-  const auto v0 = compute_stop_replacement_start(input, sample, FlagLane(false, false, true));
+  const auto off = compute_stop_replacement_start(input, sample, FlagLane(false));
+  const auto v0 = compute_stop_replacement_start(input, sample, FlagLane(false, true));
   ASSERT_TRUE(off.ok() && v0.ok());
   EXPECT_EQ(v0.value().elapsed_path_s, off.value().elapsed_path_s);
   EXPECT_EQ(v0.value().scheduled->controller_start_stamp_ns,
             off.value().scheduled->controller_start_stamp_ns);
   ASSERT_TRUE(v0.value().scheduled->experiment);
   EXPECT_TRUE(v0.value().scheduled->experiment->v0_payload);
-  EXPECT_FALSE(v0.value().scheduled->experiment->release_local_ns);
+  EXPECT_EQ(v0.value().scheduled->experiment->release_local_ns,
+            off.value().scheduled->experiment->release_local_ns);
 }
 
 TEST(ReplacementExperimentTest, GridMathHoldsForJitteredTicksDelaysFactorsAndFlagCombinations) {
   // The sampled tick's own phase jitters (arbitrary stamps, up to +-6 % of P);
   // decision delays sweep two periods and more; factors down to 0.1.
-  for (const bool timer : {false, true}) {
-    for (const bool midtick : {false, true}) {
-      const auto lane = FlagLane(timer, midtick);
-      for (const double factor : {1.0, 0.5, 0.1}) {
-        for (int jitter = -40; jitter <= 40; jitter += 13) {
-          const TimePoint stamp = 5'000'000'000 + jitter * 9'973;
-          for (int age_us = 0; age_us <= 25'000; age_us += 487) {
-            const auto sample = FlagSample(stamp, 42'000'000, factor);
-            const auto start = compute_stop_replacement_start(
-                {1.0, factor, age_us * 1e-6, 0.02, {}}, sample, lane);
-            ASSERT_TRUE(start.ok());
-            const auto& scheduled = *start.value().scheduled;
-            ASSERT_EQ(scheduled.experiment.has_value(), timer || midtick);
-            const TimePoint now = 42'000'000 + static_cast<TimePoint>(age_us) * 1'000;
-            const TimePoint tick = scheduled.controller_start_stamp_ns - (midtick ? kP150 / 2 : 0);
-            EXPECT_EQ((tick - stamp) % kP150, 0);
-            // Existing rule: the first grid tick at or after receipt age + allowance.
-            EXPECT_GE(tick - stamp, (now - 42'000'000) + 20'000'000 - 1);
-            EXPECT_LT(tick - stamp - kP150, (now - 42'000'000) + 20'000'000);
-            EXPECT_NEAR(start.value().elapsed_path_s,
-                        1.0 + factor * static_cast<double>(scheduled.controller_start_stamp_ns -
-                                                           stamp) / 1e9,
-                        1e-12);
-            if (!scheduled.experiment) continue;
-            EXPECT_EQ(scheduled.experiment->target_tick_ns, tick);
-            EXPECT_EQ(scheduled.experiment->factor, factor);
-            EXPECT_EQ(scheduled.experiment->release_local_ns.has_value(), timer);
-            if (!timer) continue;
-            // Release + latency maps to T - P/2 on the receipt-anchored clock.
-            EXPECT_EQ(*scheduled.experiment->release_local_ns + 1'500'000 - 42'000'000,
-                      tick - stamp - kP150 / 2);
-            EXPECT_GE(*scheduled.experiment->release_local_ns - now,
-                      20'000'000 - kP150 / 2 - 1'500'000 - 1);
-          }
+  for (const bool midtick : {false, true}) {
+    const auto lane = FlagLane(midtick);
+    for (const double factor : {1.0, 0.5, 0.1}) {
+      for (int jitter = -40; jitter <= 40; jitter += 13) {
+        const TimePoint stamp = 5'000'000'000 + jitter * 9'973;
+        for (int age_us = 0; age_us <= 25'000; age_us += 487) {
+          const auto sample = FlagSample(stamp, 42'000'000, factor);
+          const auto start = compute_stop_replacement_start(
+              {1.0, factor, age_us * 1e-6, 0.02, {}}, sample, lane);
+          ASSERT_TRUE(start.ok());
+          const auto& scheduled = *start.value().scheduled;
+          ASSERT_TRUE(scheduled.experiment);
+          const TimePoint now = 42'000'000 + static_cast<TimePoint>(age_us) * 1'000;
+          const TimePoint tick = scheduled.controller_start_stamp_ns - (midtick ? kP150 / 2 : 0);
+          EXPECT_EQ((tick - stamp) % kP150, 0);
+          // Existing rule: the first grid tick at or after receipt age + allowance.
+          EXPECT_GE(tick - stamp, (now - 42'000'000) + 20'000'000 - 1);
+          EXPECT_LT(tick - stamp - kP150, (now - 42'000'000) + 20'000'000);
+          EXPECT_NEAR(start.value().elapsed_path_s,
+                      1.0 + factor * static_cast<double>(scheduled.controller_start_stamp_ns -
+                                                         stamp) / 1e9,
+                      1e-12);
+          EXPECT_EQ(scheduled.experiment->target_tick_ns, tick);
+          EXPECT_EQ(scheduled.experiment->factor, factor);
+          // Release + latency maps to T - P on the receipt-anchored clock.
+          EXPECT_EQ(*scheduled.experiment->release_local_ns + 1'500'000 - 42'000'000,
+                    tick - stamp - kP150);
+          EXPECT_GE(*scheduled.experiment->release_local_ns - now,
+                    20'000'000 - kP150 - 1'500'000 - 1);
         }
       }
     }
@@ -688,17 +682,15 @@ TEST(ReplacementExperimentTest, GridMathHoldsForJitteredTicksDelaysFactorsAndFla
 
 TEST(ReplacementExperimentTest, AReleaseAlreadyPassedIsVisibleAndChangesNothingElse) {
   // A zero allowance and an immediate decision put T on the sampled tick, so
-  // the release lies P/2 + latency in the past: the port then sends at once
-  // (missed), with the same stamp and D as without the timer.
+  // the release lies P + latency in the past: the port then sends at once
+  // (missed), with the same stamp and D.
   const auto sample = FlagSample(9'000'000'000, 600'000'000, 1.0);
   const StopJoinElapsedInputDTO input{1.0, 1.0, 0.0, 0.0, {}};
-  const auto off = compute_stop_replacement_start(input, sample, FlagLane(false, false));
-  const auto timer = compute_stop_replacement_start(input, sample, FlagLane(true, false));
-  ASSERT_TRUE(off.ok() && timer.ok());
-  EXPECT_LT(*timer.value().scheduled->experiment->release_local_ns, 600'000'000);
-  EXPECT_EQ(timer.value().scheduled->controller_start_stamp_ns,
-            off.value().scheduled->controller_start_stamp_ns);
-  EXPECT_EQ(timer.value().elapsed_path_s, off.value().elapsed_path_s);
+  const auto start = compute_stop_replacement_start(input, sample, FlagLane(false));
+  ASSERT_TRUE(start.ok());
+  EXPECT_LT(*start.value().scheduled->experiment->release_local_ns, 600'000'000);
+  EXPECT_EQ(start.value().scheduled->controller_start_stamp_ns, 9'000'000'000);
+  EXPECT_EQ(start.value().elapsed_path_s, 1.0);
 }
 
 class CountingClock final : public IClock {
@@ -715,14 +707,15 @@ TEST(ReplacementExperimentTest, ReleasePlanHoldsMissesOrRespectsTheLatestSendIns
   const auto sample = FlagSample(9'000'000'000, 600'000'000, 1.0);
   const StopJoinElapsedInputDTO input{1.0, 1.0, 0.002, 0.02, {}};
   CountingClock clock;
-  // No timer: no clock read, no hold, no outcome.
-  for (const auto& lane : {FlagLane(false, false), FlagLane(false, true, true)}) {
+  {  // An unscheduled lane: no clock read, no hold.
+    auto lane = FlagLane(false);
+    lane.supports_scheduled_replacement = false;
     auto start = compute_stop_replacement_start(input, sample, lane);
     ASSERT_TRUE(start.ok());
     EXPECT_FALSE(plan_replacement_release(start.value(), clock, 0));
     EXPECT_EQ(clock.reads, 0);
   }
-  const TimePoint release = 600'000'000 + 4 * kP150 - kP150 / 2 - 1'500'000;
+  const TimePoint release = 600'000'000 + 3 * kP150 - 1'500'000;
   struct Case {
     TimePoint now, latest;
     ExecutionReleaseHold hold;
@@ -732,7 +725,7 @@ TEST(ReplacementExperimentTest, ReleasePlanHoldsMissesOrRespectsTheLatestSendIns
         Case{release, release + 1, ExecutionReleaseHold::kMissed},
         Case{release + 1, release + 1, ExecutionReleaseHold::kMissed},
         Case{602'000'000, release - 1, ExecutionReleaseHold::kDeadline}}) {
-    auto start = compute_stop_replacement_start(input, sample, FlagLane(true, false));
+    auto start = compute_stop_replacement_start(input, sample, FlagLane(false));
     ASSERT_TRUE(start.ok());
     clock.value = now;
     const auto until = plan_replacement_release(start.value(), clock, latest);
@@ -744,17 +737,16 @@ TEST(ReplacementExperimentTest, ReleasePlanHoldsMissesOrRespectsTheLatestSendIns
   }
 }
 
-TEST(ReplacementExperimentTest, AllowanceOverrideIsVisibleWithTimerOffAndAddsNoWaitOrClockRead) {
+TEST(ReplacementExperimentTest, AllowanceOverrideIsOnlyARecord) {
   const auto sample = FlagSample(9'000'000'000, 600'000'000, 1.0);
-  CountingClock clock;
   for (const double allowance : {0.020, 0.030, 0.040}) {
     const StopJoinElapsedInputDTO input{1.0, 1.0, 0.002, allowance, {}};
-    const auto plain = compute_stop_replacement_start(input, sample, FlagLane(false, false));
-    auto lane = FlagLane(false, false);
+    const auto plain = compute_stop_replacement_start(input, sample, FlagLane(false));
+    auto lane = FlagLane(false);
     lane.experiment.start_allowance_override = true;
-    auto observed = compute_stop_replacement_start(input, sample, lane);
+    const auto observed = compute_stop_replacement_start(input, sample, lane);
     ASSERT_TRUE(plain.ok() && observed.ok());
-    ASSERT_FALSE(plain.value().scheduled->experiment);
+    EXPECT_FALSE(plain.value().scheduled->experiment->start_allowance_override);
     ASSERT_TRUE(observed.value().scheduled->experiment);
     EXPECT_EQ(observed.value().scheduled->controller_start_stamp_ns,
               plain.value().scheduled->controller_start_stamp_ns);
@@ -762,15 +754,13 @@ TEST(ReplacementExperimentTest, AllowanceOverrideIsVisibleWithTimerOffAndAddsNoW
     const auto& experiment = *observed.value().scheduled->experiment;
     EXPECT_EQ(experiment.start_allowance_ns, std::llround(allowance * 1e9));
     EXPECT_TRUE(experiment.start_allowance_override);
-    EXPECT_FALSE(experiment.release_local_ns);
-    EXPECT_FALSE(plan_replacement_release(observed.value(), clock, 0));
-    EXPECT_EQ(clock.reads, 0);
-    EXPECT_EQ(experiment.release_hold, ExecutionReleaseHold::kNone);
+    EXPECT_EQ(experiment.release_local_ns,
+              plain.value().scheduled->experiment->release_local_ns);
   }
 }
 
 TEST(ReplacementExperimentTest, UnscheduledLanesIgnoreTheFlagsAndBadLatencyIsInvalid) {
-  auto lane = FlagLane(true, true, true);
+  auto lane = FlagLane(true, true);
   lane.supports_scheduled_replacement = false;
   const auto start = compute_stop_replacement_start({1.0, 0.5, 0.003, 0.02, {}},
                                                     FlagSample(9'000'000'000, 1, 0.5), lane);
@@ -778,7 +768,7 @@ TEST(ReplacementExperimentTest, UnscheduledLanesIgnoreTheFlagsAndBadLatencyIsInv
   EXPECT_FALSE(start.value().scheduled);
   EXPECT_NEAR(start.value().elapsed_path_s, 1.0115, 1e-12);
   for (const double latency : {-0.001, std::numeric_limits<double>::quiet_NaN(), 1.5}) {
-    auto bad = FlagLane(true, false);
+    auto bad = FlagLane(false);
     bad.experiment.expected_latency_s = latency;
     EXPECT_FALSE(compute_stop_replacement_start({1.0, 0.5, 0.003, 0.02, {}},
                                                 FlagSample(9'000'000'000, 1, 0.5), bad)
@@ -996,7 +986,7 @@ TEST(StopSourceCursorTest, UsesJointOrderAndKeepsTheEstimateInsideTheStockBridge
 
 TEST(StopReplacementStartTest, PlannedOffsetAndActualCoreClipPreserveTheRemainingCurve) {
   for (const double rate : {100.0, 150.0}) for (const double factor : {1.0, 0.5, 0.1}) {
-    auto lane = FlagLane(true, true);
+    auto lane = FlagLane(true);
     lane.controller_update_rate_hz = rate;
     auto sample = FlagSample(9'000'000'000, 600'000'000, factor);
     const auto start = compute_stop_replacement_start({1.0, factor, 0.0, 0.02, {}}, sample, lane);

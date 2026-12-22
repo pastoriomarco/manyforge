@@ -4717,15 +4717,12 @@ std::unique_ptr<ExecutionKernel::JoinedPath> ExecutionKernel::prepare_joined_pat
     }
     miss = {PreparedJoin::kUnavailable, JoinFailure::continuity};
     const double cut = result.blend_split->cut_s;
-    // The planner's corner middle: A's TCP cap holds to it, B's after it.
-    const double switch_s = result.blend_split->switch_s;
     // The planner's rejoin onto B's own knots: a later blend starts after it.
     const double rejoin_s = result.blend_split->rejoin_s;
     auto& path = *result.trajectory;
     if (!(cut > lower && cut < a.waypoints.back().time_from_start_s) ||
         path.resources != a.resources || path.joint_names != a.joint_names ||
-        path.waypoints.empty() ||
-        !(switch_s > cut && switch_s < path.waypoints.back().time_from_start_s))
+        path.waypoints.empty() || !result.blend_split->valid())
       return {};
     lower = cut;
     if (!unreported && static_cast<double>(cursor.trajectory_time_ns) / 1e9 >= cut) {
@@ -4746,6 +4743,10 @@ std::unique_ptr<ExecutionKernel::JoinedPath> ExecutionKernel::prepare_joined_pat
         return {};
     }
     if (i + 1U >= path.waypoints.size()) return {};
+    // One limit share per knot from the cut to the rejoin.
+    const auto rejoin = i + result.blend_split->b_share.size() - 1U;
+    if (rejoin >= path.waypoints.size() || path.waypoints[rejoin].time_from_start_s != rejoin_s)
+      return {};
     const auto seam = sample_trajectory(a, cut);
     const auto& knot = path.waypoints[i];
     if (!seam.ok() || knot.time_from_start_s != cut ||
@@ -4762,7 +4763,7 @@ std::unique_ptr<ExecutionKernel::JoinedPath> ExecutionKernel::prepare_joined_pat
         RetainedTrajectoryPrefixValidationOptionsDTO{
             cut, prior.speed_profile.max_tcp_linear_speed_mps.value_or(0.0),
             compiled_frame_name(prior.tcp_frame), compiled_frame_name(prior.base_frame),
-            frame_role_id(prior.tcp_frame), switch_s});
+            frame_role_id(prior.tcp_frame), std::move(result.blend_split->b_share)});
     if (stop.stop_requested() || validation->is_cancel_requested()) return {};
     if (!validated.ok()) {
       if (collision) {

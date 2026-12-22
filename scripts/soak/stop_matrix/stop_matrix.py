@@ -510,6 +510,11 @@ def settle_checks(cell: Cell, seen: Seen) -> list[Check]:
     if exp.run_states is not None:
         done = exp.run_states_if_done is not None and all(seen.statuses.get(n) == "success" for n in exp.statuses)
         states = exp.run_states_if_done if done else exp.run_states
+        # The node completed and the Stop landed on the group's next node. That
+        # node is held: started, the run state is a held node's; held before
+        # its admission (OD-440), it never started and the run stays running.
+        if done and any(status == "held" for n, status in seen.statuses.items() if n not in exp.statuses):
+            states = exp.run_states | exp.run_states_if_done
         out.append(check("run_state", seen.state in states, sorted(states), seen.state,
                          SPEC[cell.sources[0]] + ("; E12 table kNotEnteredCite (the node completed first)"
                                                   if done else "")))
@@ -919,15 +924,15 @@ class Driver:
         seen = self.wb.observe(rn, False)
         ready = [group for group, row in groups_of(seen.controls).items()
                  if group not in started and row.get("start_allowed") and row.get("state") == "ready"]
-        if ready:
-            try:
+        try:
+            if ready:
                 self.wb.start_groups(rn, seen.controls, ready, resume=False)
                 started.update(ready)
-            except CellError as error:  # a stale hold revision: the next poll reads a fresh one
-                if "stale" not in json.dumps(error.info, default=str):
-                    raise
-        if continue_holds:
-            self.continue_hold(seen.controls)
+            if continue_holds:
+                self.continue_hold(seen.controls)
+        except CellError as error:  # a stale hold or offer revision: the next poll reads a fresh one
+            if "stale" not in json.dumps(error.info, default=str):
+                raise
         return seen
 
     def continue_hold(self, controls: dict[str, Any]) -> bool:

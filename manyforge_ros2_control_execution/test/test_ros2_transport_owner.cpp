@@ -210,9 +210,10 @@ TEST(Ros2TransportOwner, OneGraphChangeWakesEveryObserverOfASharedContext) {
           before.push_back(observer ? observer->refreshes->load() : 0U);
         ChangeGraph(context, "graph_fanout_change_after_removal");
         for (std::size_t i = 0; i < count; ++i)
-          if (observers[i])
+          if (observers[i]) {
             EXPECT_TRUE(WaitUntil([&] { return observers[i]->refreshes->load() > before[i]; }))
                 << "after removal, observer " << i << " of " << count;
+          }
         EXPECT_FALSE(context->get_graph_listener()->is_started());
       }
       context->shutdown("test end");

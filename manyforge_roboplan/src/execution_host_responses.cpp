@@ -653,7 +653,7 @@ ProgramExecutionScopeValue(const core::ProgramExecutionScopeStateDTO &value) {
   for (const auto &group : value.group_release_block_reasons)
     group_blocks.emplace_back(CanonicalValue(CanonicalValue::Object{
         {"group_id", CanonicalValue(group.group_id)}, {"reason", block_reason(group.reason)}}));
-  return CanonicalValue(CanonicalValue::Object{
+  CanonicalValue::Object scope{
       {"schema_version",
        CanonicalValue(std::string(core::kProgramExecutionScopeSchema))},
       {"claim_generation",
@@ -674,7 +674,14 @@ ProgramExecutionScopeValue(const core::ProgramExecutionScopeStateDTO &value) {
       {"program_held_nodes", CanonicalValue(std::move(program_held))},
       {"frozen", CanonicalValue(std::string(core::to_string(value.frozen)))},
       {"frozen_by", StopEventIdValue(value.frozen_by)},
-      {"all_groups_held", CanonicalValue(value.all_groups_held)}});
+      {"all_groups_held", CanonicalValue(value.all_groups_held)}};
+  if (!value.ending_nodes.empty()) {
+    CanonicalValue::Array ending;
+    for (const auto index : value.ending_nodes)
+      ending.emplace_back(static_cast<double>(index));
+    scope.emplace_back("ending_node_indices", CanonicalValue(std::move(ending)));
+  }
+  return CanonicalValue(std::move(scope));
 }
 
 [[nodiscard]] CanonicalValue

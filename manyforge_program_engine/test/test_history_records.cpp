@@ -179,10 +179,10 @@ TEST(HistoryBytes, AnEngineFailureWithItsOwnShapeKeepsTodaysBytes) {
   auto in = TypedError::In("node_input_unavailable", std::nullopt, input);
   in.reference = &reference;
   const TypedError error = TypedError::Encode(in);
-  EXPECT_TRUE(error.producer().empty());
+  EXPECT_EQ(error.producer(), kEngineProducer);
   EXPECT_EQ(link::schema_json::CanonicalJsonOf(&error.error(), "LinkError"),
             R"({"code":"node_input_unavailable","details":{"input_problem":"missing","path":null,)"
-            R"("source_kind":"blackboard_key","source_reference":null},"producer":"",)"
+            R"("source_kind":"blackboard_key","source_reference":null},"producer":"program_runner",)"
             R"("reference":{"sequence":4,"writer_epoch":"9007199254740993"}})");
   const auto [now, then] =
       Records(error);

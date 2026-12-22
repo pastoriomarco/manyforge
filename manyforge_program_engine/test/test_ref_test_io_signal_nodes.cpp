@@ -59,7 +59,8 @@ namespace {
              {"registration_id", Text(id)},
              {"scope", Obj({{"program_run_id", Int(static_cast<std::int64_t>(attempt.program_run_id))},
                             {"node", Obj({{"node_attempt_id", Int(static_cast<std::int64_t>(attempt.node_attempt_id))},
-                                          {"node_instance_id", Text(attempt.node_instance_id)}})}})}})}});
+                                          {"node_instance_id", Text(attempt.node_instance_id)}})}})}})},
+       {"matched_when_armed", Flag(false)}});
 }
 
 /// The watch's result when it was released, not matched

@@ -25,12 +25,12 @@ namespace {
   return Obj({{"component_id", Text("plc")}, {"signal_name", Text("di1")}});
 }
 
-/// The rig's leaves, with a Halt raised right after each entry step: between
-/// the step that judged what its wait met at once and the round that acts on
-/// it.
-class HaltAfterEntry final : public LeafFactory {
+/// The rig's leaves, with a Halt raised once, right after the leaf first
+/// judged an event: between the step that judged what its wait met at once
+/// and the round that acts on it.
+class HaltAfterJudging final : public LeafFactory {
  public:
-  HaltAfterEntry(LeafFactory &inner, ::manyforge::program_engine::Run *&run) : inner_(inner), run_(run) {}
+  HaltAfterJudging(LeafFactory &inner, ::manyforge::program_engine::Run *&run) : inner_(inner), run_(run) {}
   std::variant<std::unique_ptr<LeafAction>, NodeFailure> NewAttempt(const NodeSpec &leaf,
                                                                     const NodeAttempt &attempt) override {
     auto made = inner_.NewAttempt(leaf, attempt);
@@ -46,15 +46,16 @@ class HaltAfterEntry final : public LeafFactory {
         : inner_(std::move(inner)), run_(run) {}
     AttemptInputs *FinishedInputs() noexcept override { return inner_->FinishedInputs(); }
     LeafHistoryFacts HistoryFacts() const noexcept override { return inner_->HistoryFacts(); }
-    LeafStep Enter(LeafContext &context) override {
-      LeafStep step = inner_->Enter(context);
-      if (run_ != nullptr)
-        run_->SetHalted(true);
-      return step;
+    LeafStep Enter(LeafContext &context) override { return inner_->Enter(context); }
+    bool Judge(LeafContext &context, const RunEvent &event) override {
+      const bool judged = inner_->Judge(context, event);
+      HaltOnce(judged);
+      return judged;
     }
-    bool Judge(LeafContext &context, const RunEvent &event) override { return inner_->Judge(context, event); }
     bool JudgeOwned(LeafContext &context, RunEvent &&event) override {
-      return inner_->JudgeOwned(context, std::move(event));
+      const bool judged = inner_->JudgeOwned(context, std::move(event));
+      HaltOnce(judged);
+      return judged;
     }
     LeafStep Act(LeafContext &context) override { return inner_->Act(context); }
     EndResult End(LeafContext &context) override { return inner_->End(context); }
@@ -63,8 +64,13 @@ class HaltAfterEntry final : public LeafFactory {
     LeafStep ResumeAfterHalt(LeafContext &context) override { return inner_->ResumeAfterHalt(context); }
 
    private:
+    void HaltOnce(const bool judged) {
+      if (judged && !std::exchange(raised_, true))
+        run_->SetHalted(true);
+    }
     std::unique_ptr<LeafAction> inner_;
     ::manyforge::program_engine::Run *&run_;
+    bool raised_{false};
   };
   LeafFactory &inner_;
   ::manyforge::program_engine::Run *&run_;
@@ -72,35 +78,25 @@ class HaltAfterEntry final : public LeafFactory {
 
 struct HaltRig {
   HaltRig(std::vector<KeyDeclaration> keys, const std::string &node_id,
-          CanonicalValue::Object parameters, const bool halt_after_entry = false)
+          CanonicalValue::Object parameters, const bool halt_after_judging = false)
       : rig(std::move(keys)) {
     rig.Register(node_id, std::move(parameters), "w");
     halting.emplace(*rig.factory, run);
     RunSetup setup;
     setup.program_run_id = 7U;
     setup.root = WaitLeaf("w", node_id);
-    setup.leaves = halt_after_entry ? static_cast<LeafFactory *>(&*halting) : rig.factory.get();
+    setup.leaves = halt_after_judging ? static_cast<LeafFactory *>(&*halting) : rig.factory.get();
     setup.observer = &observer;
     auto opened = engine.loop.OpenRun(std::move(setup));
     EXPECT_TRUE(std::holds_alternative<::manyforge::program_engine::Run *>(opened));
     run = std::get<::manyforge::program_engine::Run *>(opened);
+    // The store's RunEventSink is `Run::DeliverLocal` (S2.2): a watch met at
+    // its arm reaches the run within the step that armed it.
+    rig.events.deliver = [this](RunEvent event) { run->DeliverLocal(std::move(event)); };
     Settle();
   }
 
-  /// The store's RunEventSink is `Run::DeliverLocal` (S2.2): what the
-  /// recording sink caught is handed to the run, in order, then the loop
-  /// settles.
-  void Settle() {
-    for (int round = 0; round < 8; ++round) {
-      std::vector<RunEvent> events;
-      events.swap(rig.events.events);
-      for (auto &event : events)
-        run->DeliverLocal(std::move(event));
-      engine.Settle();
-      if (rig.events.events.empty())
-        return;
-    }
-  }
+  void Settle() { engine.Settle(); }
 
   void Write(const std::string &key, CanonicalValue value) {
     ASSERT_TRUE(std::holds_alternative<InputWrite>(
@@ -115,7 +111,7 @@ struct HaltRig {
              {"scope", Obj({{"program_run_id", Int(7)},
                             {"node", Obj({{"node_instance_id", Text("w")}, {"node_attempt_id", Int(1)}})}})}});
     Deliver(engine.loop, AcceptedOf(RequestRef{LinkId::kExecutionHost, request_id}, "io_register_io_watch",
-                                    {{"registration", registration}}));
+                                    {{"registration", registration}, {"matched_when_armed", Flag(false)}}));
     Settle();
   }
 
@@ -129,7 +125,7 @@ struct HaltRig {
   // release their store watches when they are destroyed.
   Rig rig;
   ::manyforge::program_engine::Run *run{nullptr};
-  std::optional<HaltAfterEntry> halting;
+  std::optional<HaltAfterJudging> halting;
   Engine engine;
   RecordingObserver observer;
 };

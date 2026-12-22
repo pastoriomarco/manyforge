@@ -19,7 +19,7 @@
     },
     {
       "file": "manyforge_link_schema/test/fixtures/history/history-event.program-flight-recorder.json",
-      "sha256": "sha256:1367b5d34f12401bd1d60412e16a6d89b924dd1bdfc0f65eb87eb9c1171394d8",
+      "sha256": "sha256:cdd30fe4767e44ba098693eef843f1bdab58b297dedc1ee7f77d33383cd09506",
       "producer": "manyforge_headless/src/history_records.cpp ProgramFlightRecorderEvent (via generate_program_history_fixtures)",
       "manifest": "manyforge_composer/tests/fixtures/program_history_producer_manifest.json",
       "arm": "flight_recorder_v5",

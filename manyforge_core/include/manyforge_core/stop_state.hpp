@@ -411,6 +411,9 @@ struct StopRequest final {
   /// S12: this Stop is the takeover's own forced Stop of the incumbent, so
   /// E13 does not cancel that incumbent's pending and queued candidates.
   bool own_takeover_stop{};
+  /// The normal end of a move: it ends on its own signal, or gives way to
+  /// another motion. Its node keeps its running state for the operator.
+  bool ends_move{};
   /// S18 only.
   StopCausedBy caused_by{};
 };

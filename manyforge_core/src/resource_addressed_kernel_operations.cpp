@@ -25,18 +25,6 @@ void reseed_runtime_scale(std::optional<ExecuteRequestDTO>& request, const doubl
   request->initial_runtime_scale->value_sequence = value_sequence;
 }
 
-/// The initial status of an operation seeded with `scale` (initial_scale_status).
-void reseed_runtime_scale_status(std::optional<RuntimeScaleStatusDTO>& status,
-                                 const double scale) {
-  if (!status.has_value()) return;
-  status->requested_scale = scale;
-  status->effective_scale = scale;
-  for (auto& participant : status->participants) {
-    participant.commanded_scale = scale;
-    participant.applied_scale = scale;
-  }
-}
-
 /// The rule actions a prepared motion carries: one per interrupt scope of its
 /// request, from the policies admitted with it. Used by the ordinary start
 /// and a take-over's replacement alike.
@@ -296,7 +284,9 @@ Result<RuntimeScaleControlStatusDTO> ResourceAddressedExecutionKernel::runtime_s
   std::vector<const ActiveOperation*> active;
   for (const auto& [operation_id, operation] : active_operations_) {
     static_cast<void>(operation_id);
-    if (operation->ended()) {
+    // A move that is only ending normally takes no further speed: the setting
+    // is the next motion's, so the control stays open.
+    if (operation->ended() || operation->move_ending()) {
       continue;
     }
     bool matches = false;
@@ -585,23 +575,9 @@ BlendDisposition ResourceAddressedExecutionKernel::blend_disposition(
   switch (token->fence_reason()) {
     case ExecutionDispatchToken::FenceReason::kStopped: return BlendDisposition::kStopped;
     case ExecutionDispatchToken::FenceReason::kDisarmed: return BlendDisposition::kDisarmed;
-    case ExecutionDispatchToken::FenceReason::kScaleChanged: return BlendDisposition::kScaleChanged;
     case ExecutionDispatchToken::FenceReason::kValueChanged: return BlendDisposition::kValueChanged;
     default: return BlendDisposition::kMissed;
   }
-}
-
-void ResourceAddressedExecutionKernel::fence_blend_scale_locked(ActiveOperation& operation) {
-  for (const auto& registration : registrations_) {
-    auto* slot = registration.speculation.get();
-    if (slot && slot->request && slot->predecessor == operation.state.operation_id)
-      slot->scale_changed = true;
-  }
-  if (operation.pending_motion_takeover.empty()) return;
-  const auto& token = operation.pending_motion_takeover.mapped()->blend_token;
-  if (token && token->Fence(ExecutionDispatchToken::FenceReason::kScaleChanged) ==
-                   ExecutionDispatchToken::State::kFenced)
-    NotifyExecutionEventChange();
 }
 
 Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute_motion_or_arm(
@@ -1169,8 +1145,6 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute_motion_or
            program_cycle_claim_run_->motion_continuations[slot.node]))
         return reject<OperationAcceptedDTO>(ErrorReason::prepared_motion_authority_mismatch,
                                             ErrorCode::kInvalidRequest);
-      if (slot.scale_changed)
-        (void)token->Fence(ExecutionDispatchToken::FenceReason::kScaleChanged);
       // OD-652: B's joined path is no longer ready for this arm.
       if (!slot.joined) (void)token->Fence(ErrorReason::motion_replacement_not_ready);
       next.takeover_preparation->prepared_request_id = prepared_request_id;
@@ -2660,6 +2634,7 @@ Result<void> ResourceAddressedExecutionKernel::register_program_run_capture(
   ProgramCycleClaimRun::SelectionBuffers selection_buffers;
   selection_buffers.indices.reserve(node_count);
   selection_buffers.scope.held_nodes.reserve(node_count);
+  selection_buffers.scope.ending_nodes.reserve(node_count);
   selection_buffers.scope.program_held_nodes.reserve(node_count);
   prepare_scope_groups(selection_buffers.scope, *capture.table);
   selection_buffers.mask.resize((capture.table->named_selections.size() + 7U) / 8U);
@@ -3191,6 +3166,33 @@ ProgramNodeHoldStateDTO ResourceAddressedExecutionKernel::node_display_state_loc
   return ProgramNodeHoldStateDTO::kHeld;
 }
 
+bool ResourceAddressedExecutionKernel::node_move_ending_locked(
+    const ProgramCycleClaimRun& run, const std::uint32_t node_index) const noexcept {
+  if (!run.capture || node_index >= run.hold.node_hold.size() ||
+      run.hold.node_hold[node_index] != RunNodeHold::kRunning)
+    return false;
+  const auto& node_id = run.capture->table->nodes[node_index].instance_id;
+  bool ending = false;
+  for (const auto& [id, operation] : active_operations_) {
+    (void)id;
+    if (operation->state.program_run_id != run.program_run_id) continue;
+    for (const auto& participant : operation->participants) {
+      if (participant.stop.phase != StopPhase::kStopping) continue;
+      const auto row = std::find_if(
+          operation->state.participants.begin(), operation->state.participants.end(),
+          [&](const auto& candidate) {
+            return candidate.participant_id == participant.slot_owner.participant_id;
+          });
+      if (row == operation->state.participants.end() || !row->execution_scope ||
+          row->execution_scope->node_instance_id != node_id)
+        continue;
+      if (!participant.stop_work.ends_move) return false;
+      ending = true;
+    }
+  }
+  return ending;
+}
+
 bool ResourceAddressedExecutionKernel::manual_handover_allowed_locked() const noexcept {
   return !program_cycle_claim_run_ ||
          program_cycle_claim_run_->hold.frozen == RunFrozenLevel::kNone;
@@ -3448,12 +3450,16 @@ void ResourceAddressedExecutionKernel::program_execution_scope_into_locked(
   result.all_groups_held = run.hold.all_groups_held;
   // node_hold is allocated at capture: empty without one.
   result.held_nodes.clear();
+  result.ending_nodes.clear();
   result.program_held_nodes.clear();
   for (std::size_t index = 0U; index < run.hold.node_hold.size(); ++index) {
     const auto state = node_display_state_locked(run, static_cast<std::uint32_t>(index));
     if (state != ProgramNodeHoldStateDTO::kRunning) {
       releasable.push_back(static_cast<std::uint32_t>(index));
       result.held_nodes.push_back({static_cast<std::uint32_t>(index), state});
+      if (state == ProgramNodeHoldStateDTO::kStopping &&
+          node_move_ending_locked(run, static_cast<std::uint32_t>(index)))
+        result.ending_nodes.push_back(static_cast<std::uint32_t>(index));
       const auto holder = index < run.hold.held_by_program_node.size()
                               ? run.hold.held_by_program_node[index]
                               : 0U;
@@ -4232,7 +4238,8 @@ Result<RuntimeScaleControlAcceptedDTO> ResourceAddressedExecutionKernel::set_run
     // reconcile pass when the commit guard is busy): the latest value
     // overwrites a pending one.
     const auto selected_live = [&](const ActiveOperation& operation) {
-      return !operation.ended() && operation.runtime_scale_status.has_value() &&
+      return !operation.ended() && !operation.move_ending() &&
+             operation.runtime_scale_status.has_value() &&
              std::any_of(operation.participants.begin(), operation.participants.end(),
                          [&](const auto& participant) {
                            return participant.payload_kind ==
@@ -4240,11 +4247,11 @@ Result<RuntimeScaleControlAcceptedDTO> ResourceAddressedExecutionKernel::set_run
                                   matches_scope(participant.binding.value());
                          });
     };
-    // This is the scale acceptance, including repeated values. A deferred
-    // per-operation step must not fence an arm created after this acceptance.
+    // A speed change never withdraws a blend: the participant holds its ramp
+    // while the blend's send is open. An already accepted blend transfers
+    // first, so the step below addresses the motion that now runs.
     for (auto& [id, operation] : active_operations_) {
       if (!selected_live(*operation)) continue;
-      fence_blend_scale_locked(*operation);
       if (!operation->pending_motion_takeover.empty() &&
           operation->pending_motion_takeover.mapped()->blend_token)
         (void)transfer_accepted_blend_locked(*operation);

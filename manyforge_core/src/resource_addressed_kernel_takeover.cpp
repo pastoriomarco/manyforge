@@ -106,6 +106,10 @@ bool ResourceAddressedExecutionKernel::transfer_accepted_blend_locked(ActiveOper
     if (!rule.terminal_cause) rule.terminal_cause = MotionExecutionTerminalCause::kNoSignalTrip;
   next.state.state = next.state.participants.front().state = OperationStateKind::kExecuting;
   next.state.participants.front().prepared_used = true;
+  // The speed may have changed since B was armed; the lane carries its latest
+  // value over the hand-over.
+  reseed_runtime_scale_status(next.runtime_scale_status,
+                              runtime_scale_setting_for_binding_locked(row.binding.value()));
   const auto now = clock_.now();
   owner.state.updated_at_ns = next.state.updated_at_ns = now;
   stamp_operation_capture_locked(owner, owner.state);
@@ -778,8 +782,10 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
         incumbent->settle_takeover_advance_owed();
         if (auto* pending = find_pending_motion_operation_locked(candidate_id)) {
           const bool preparing = std::exchange(pending->participants.front().prepare_in_flight, false);
-          // A staged blend is waiting for the controller's response.
-          if (!blend || preparing) NotifyExecutionEventChange();
+          // A staged blend is waiting for the controller's response; an
+          // awaited source's first report wakes the hand-over itself.
+          if (preparing || !(blend || pending->takeover_awaits_source_report))
+            NotifyExecutionEventChange();
         }
         settle_completed_control_locked(incumbent_id);
       }
@@ -816,9 +822,10 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
         MakeError("motion_takeover_owner_missing", ErrorReason::motion_takeover_owner_missing));
 
   if (candidate_execution_id == 0U) {
-    // OD-662: a blend whose source has not published its first progress
-    // report stays pending, unfenced; that report wakes the next advance.
-    if (blend && prepared_engine->AwaitMotionReplacementSource(source_id)) {
+    // OD-662: a hand-over (blend or preempt) whose source has not published
+    // its first progress report stays pending; that report wakes the next
+    // advance.
+    if (prepared_engine->AwaitMotionReplacementSource(source_id)) {
       std::lock_guard lock(state_mutex_);
       if (auto* pending = find_pending_motion_operation_locked(candidate_id)) {
         pending->participants.front().prepare_in_flight = false;
@@ -826,7 +833,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
       }
       return Result<void>::Ok();
     }
-    if (blend) {
+    {
       std::lock_guard lock(state_mutex_);
       if (auto* pending = find_pending_motion_operation_locked(candidate_id))
         pending->takeover_awaits_source_report = false;

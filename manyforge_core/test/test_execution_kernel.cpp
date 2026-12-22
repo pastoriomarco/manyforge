@@ -550,6 +550,13 @@ TEST_F(ExecutionKernelTest, SpeculativeMotionUsesDispatchedPredecessorGoalWithou
 // joined path prepared in that gap is computed (no cut has passed), and it is
 // ready once the source reports before the cut; it no longer ends as
 // "not prepared in time" at once.
+/// A planner's split of `path` cut at `cut`: rejoined at the next knot.
+[[nodiscard]] BlendSplitDTO CornerSplit(const TrajectoryDTO& path, const double cut) {
+  for (const auto& point : path.waypoints)
+    if (point.time_from_start_s > cut) return {cut, point.time_from_start_s, {0.0, 1.0}};
+  return {};
+}
+
 TEST_F(ExecutionKernelTest, SpeculativeJoinBeforeTheSourcesFirstReportIsPrepared) {
   auto backend = std::make_shared<ReplacementObservationExecution>();
   backend->enable_execution_progress_publication();
@@ -591,7 +598,7 @@ TEST_F(ExecutionKernelTest, SpeculativeJoinBeforeTheSourcesFirstReportIsPrepared
     auto path = build_quintic_trajectory_splice(blend->active, blend->successor, 0.0, 0.5, 0.25, 0.5);
     ASSERT_TRUE(path.ok()) << ErrorJson(path.error());
     planner.next_result.trajectory = std::move(path.value());
-    planner.next_result.blend_split = BlendSplitDTO{0.5, 1.0};
+    planner.next_result.blend_split = CornerSplit(*planner.next_result.trajectory, 0.5);
     ++joins;
   };
   context.on_validate = [&] {
@@ -682,8 +689,7 @@ TEST_F(ExecutionKernelTest, SpeculativeJoinShrinksAfterValidationAndPreservesExa
         blend->active, blend->successor, 0.0, cut, 0.25, 0.5);
     ASSERT_TRUE(path.ok()) << ErrorJson(path.error());
     planner.next_result.trajectory = std::move(path.value());
-    // The connector's end stands in for the planner's corner middle.
-    planner.next_result.blend_split = BlendSplitDTO{cut, cut + 0.5};
+    planner.next_result.blend_split = CornerSplit(*planner.next_result.trajectory, cut);
     ++joins;
   };
   context.on_validate = [&] {
@@ -694,8 +700,8 @@ TEST_F(ExecutionKernelTest, SpeculativeJoinShrinksAfterValidationAndPreservesExa
     const auto cut = options.retained_prefix->end_time_s;
     EXPECT_EQ(options.retained_prefix->max_tcp_linear_speed_mps, 1.0);
     EXPECT_EQ(options.max_tcp_linear_speed_mps, 0.5);
-    // A's cap holds to the planner's switch, B's after it (OD-655 (3)).
-    EXPECT_EQ(options.retained_prefix->cap_end_time_s, cut + 0.5);
+    // The planner's limit shares reach final validation unchanged.
+    EXPECT_EQ(options.retained_prefix->successor_share, (std::vector<double>{0.0, 1.0}));
     EXPECT_FALSE(options.run_collision_checks);
     if (reject_all || cut == 0.5) {
       context.next_validation = ValidationResultDTO{
@@ -11516,7 +11522,8 @@ TEST_F(PortParticipantKernelTest, MeasuredCompletionChecksTheFinalToleranceAfter
     ASSERT_TRUE(wait_for_ended(*pkernel, test.expected)) << ended_as(*pkernel) << " " << Reason();
     EXPECT_EQ(Reason(), test.reason);
     if (test.reason != "none") {
-      const auto* gate = aborted_of(pkernel->get_execution_snapshot().error);
+      const auto snapshot = pkernel->get_execution_snapshot();
+      const auto* gate = aborted_of(snapshot.error);
       ASSERT_NE(gate, nullptr);
       EXPECT_EQ(gate->phase, link::ErrorDetailsExecutionAbortPhase::terminal_result_state_gate);
     }
@@ -12996,6 +13003,11 @@ TEST_F(PortParticipantKernelTest, ScheduledBlendCommitsOnlyOnExactAcceptance) {
     EXPECT_EQ(commands.front().start->controller_start_stamp_ns,
               source.value().controller_sample.source_stamp_ns + 30'000'000);
     EXPECT_NEAR(commands.front().trajectory.waypoints.front().time_from_start_s, -0.53, 1e-12);
+    // Held to arrive one 10 ms tick before the stamp (1.5 ms delivery).
+    ASSERT_TRUE(commands.front().start->experiment);
+    EXPECT_EQ(commands.front().start->experiment->release_hold, ExecutionReleaseHold::kHeld);
+    EXPECT_EQ(*sent.submitted_at_ns,
+              source.value().controller_sample.local_receipt_stamp_ns + 18'500'000);
 
     if (expected == Expected::kAccepted) {
       // A's terminal receipt cannot overtake the still pending response.
@@ -13164,13 +13176,144 @@ TEST_F(PortParticipantKernelTest, BlendIsNotRefusedForTheSpeedOverrideAndARampAd
   }
 }
 
+// A speed change while a blend's send is open waits: the blend's start is timed
+// with the factor before it. The ramp starts with the first controller sample
+// after the answer, whichever way the controller answered.
+TEST_F(PortParticipantKernelTest, ASpeedChangeWaitsWhileABlendsSendIsOpen) {
+  using SetScale = testing::FakeExecutionPort::SetScaleCall;
+  for (const bool ramping : {false, true}) {
+    for (const bool accepted : {true, false}) {
+      SCOPED_TRACE(std::string(ramping ? "ramp in progress, " : "settled, ") +
+                   (accepted ? "accepted" : "rejected"));
+      Reset();
+      auto lane = port->ReadLaneFacts();
+      lane.supports_scheduled_replacement = true;
+      lane.state_rate_hz = 100.0;
+      port->SetLaneFacts(lane);
+      const auto product = DirectBackendProduct();
+      Sample(0.0, 0.0, 0.0);
+      const ControllerGoalId old{OperationNumber(1013U), 1U, 1U};
+      const auto handle = participant->Dispatch(product, old);
+      if (ramping) participant->set_runtime_velocity_scale(0.8);
+      const auto step = [&] {
+        pclock.advance(10'000'000);
+        pscheduler.advance_to(pclock.now());
+      };
+      step();
+      Executing(old);
+      port->SetGoalPhase(old, ExecutionGoalPhase::kExecuting, pclock.now());
+      Sample(0.5, 0.25, 0.5);
+      ASSERT_FALSE(handle.wait_for_completion(0));
+      const auto source = participant->CaptureReplacementSource(
+          1U, handle.execution_generation, old, product.prepared_contract_digest);
+      ASSERT_TRUE(source.ok());
+      auto successor = DirectSuccessor(product, source.value());
+      auto& motion = std::get<PreparedMotionExecutionDTO>(successor.payload);
+      motion.trajectory = std::get<PreparedMotionExecutionDTO>(product.payload).trajectory;
+      motion.plan_request.moving_replacement.reset();
+      motion.blend_cut_s = 0.535;
+      ASSERT_EQ(participant->PrepareReplacement(successor, 2U, source.value()).state,
+                PrepareParticipantResultStateDTO::kPrepared);
+      const ControllerGoalId next{successor.operation_id, 1U, 1U};
+      const auto token = std::make_shared<ExecutionDispatchToken>(2U);
+      const auto sent =
+          participant->DispatchBlend(source.value(), 2U, successor, next, 0.535, token, {});
+      ASSERT_EQ(sent.command.dispatch, ExecutionPortDispatch::kDispatched);
+      ASSERT_EQ(token->blend_decision(), ExecutionDispatchToken::BlendDecision::kPending);
+
+      const auto before = Calls<SetScale>().size();
+      participant->set_runtime_velocity_scale(0.5);
+      participant->set_runtime_velocity_scale(0.4);
+      step();
+      EXPECT_EQ(Calls<SetScale>().size(), before);
+      EXPECT_EQ(token->state(), ExecutionDispatchToken::State::kAdmitted);
+
+      if (accepted) {
+        port->FinishGoal(old, ExecutionGoalResult::kPreemptedBy, next, pclock.now());
+        port->SetGoalPhase(next, ExecutionGoalPhase::kExecuting, pclock.now());
+        ASSERT_EQ(token->blend_decision(), ExecutionDispatchToken::BlendDecision::kAccepted);
+        participant->ApplyBlend(2U);
+        ExecutionGoalFeedbackDTO feedback;
+        feedback.source_stamp_ns = feedback.local_receipt_stamp_ns = pclock.now() - 1;
+        port->SetGoalFeedback(next, feedback);
+        Sample(0.02, 0.27, 0.5);
+        EXPECT_FALSE(sent.handle->wait_for_completion(0));
+      } else {
+        ASSERT_EQ(token->ObserveBlendResponse(false),
+                  ExecutionDispatchToken::BlendDecision::kRejected);
+        Sample(0.52, 0.26, 0.5);
+        EXPECT_FALSE(handle.wait_for_completion(0));
+      }
+      for (int tick = 0; tick < 40; ++tick) step();
+      const auto scales = Calls<SetScale>();
+      ASSERT_GT(scales.size(), before);
+      const double first = before == 0U ? 1.0 : scales[before - 1U].value;
+      EXPECT_NEAR(first - scales[before].value, 0.04, 1e-9);  // one 10 ms step at 4/s
+      EXPECT_EQ(scales.back().value, 0.4);  // the latest value
+    }
+  }
+}
+
+TEST_F(PortParticipantKernelTest, AStopEndsABlendsReleaseHoldAtOnceAndNothingIsSent) {
+  auto lane = port->ReadLaneFacts();
+  lane.supports_scheduled_replacement = true;
+  lane.state_rate_hz = 100.0;
+  port->SetLaneFacts(lane);
+  const auto product = DirectBackendProduct();
+  Sample(0.0, 0.0, 0.0);
+  const ControllerGoalId old{OperationNumber(1015U), 1U, 1U};
+  const auto handle = participant->Dispatch(product, old);
+  pclock.advance(10'000'000);
+  Executing(old);
+  port->SetGoalPhase(old, ExecutionGoalPhase::kExecuting, pclock.now());
+  Sample(0.5, 0.25, 0.5);
+  ASSERT_FALSE(handle.wait_for_completion(0));
+  const auto source = participant->CaptureReplacementSource(
+      1U, handle.execution_generation, old, product.prepared_contract_digest);
+  ASSERT_TRUE(source.ok());
+  auto successor = DirectSuccessor(product, source.value());
+  auto& motion = std::get<PreparedMotionExecutionDTO>(successor.payload);
+  motion.trajectory = std::get<PreparedMotionExecutionDTO>(product.payload).trajectory;
+  motion.plan_request.moving_replacement.reset();
+  motion.blend_cut_s = 0.535;
+  ASSERT_EQ(participant->PrepareReplacement(successor, 2U, source.value()).state,
+            PrepareParticipantResultStateDTO::kPrepared);
+  const ControllerGoalId next{successor.operation_id, 1U, 1U};
+  const auto token = std::make_shared<ExecutionDispatchToken>(2U);
+  // Time stands still: only the Stop can end the hold.
+  hold_passes = false;
+  const auto held_at = pclock.now();
+  const int waits = ticks;
+  PreparedMotionReplacementDispatchDTO sent;
+  std::thread sender([&] {
+    sent = participant->DispatchBlend(source.value(), 2U, successor, next, 0.535, token, {});
+  });
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (ticks == waits && std::chrono::steady_clock::now() < until) std::this_thread::yield();
+  EXPECT_NE(ticks, waits) << "the blend was not held";
+  std::stop_source cancel;
+  cancel.request_stop();
+  const auto stage = StageForProduct(product, old, 0U);
+  (void)participant->TranslateStopStage(stage, BudgetFor(stage), cancel.get_token());
+  sender.join();
+  hold_passes = true;
+  EXPECT_EQ(pclock.now(), held_at);
+  EXPECT_EQ(sent.command.dispatch, ExecutionPortDispatch::kNotDispatched);
+  EXPECT_EQ(token->fence_reason(), ExecutionDispatchToken::FenceReason::kStopped);
+  EXPECT_TRUE(Calls<testing::FakeExecutionPort::ReplaceCall>().empty());
+}
+
 TEST_F(PortParticipantKernelTest, ScheduledBlendGoalIsBuiltAtPreparationAndItsStartRecheckedAtSend) {
   // S4.4 M2: B's joined goal is built once, at preparation. The send hands
-  // the port the dispatch deadline (decision + start allowance), which the
-  // port reads at the send itself. A start missed there is the existing
+  // the port its latest send (one period after the release), which the
+  // port reads at the send itself. A slowly accepting controller moves the
+  // start, the release and the deadline together: the hold is never skipped. A start missed there is the existing
   // no-commit path with the existing code; A runs on to its exact stop.
-  for (const bool missed : {false, true}) {
-    SCOPED_TRACE(missed ? "missed at the port" : "on time");
+  enum class Case { kOnTime, kSlowAcceptance, kMissed };
+  for (const auto test : {Case::kOnTime, Case::kSlowAcceptance, Case::kMissed}) {
+    SCOPED_TRACE(static_cast<int>(test));
+    const bool missed = test == Case::kMissed;
+    const TimePoint acceptance = test == Case::kSlowAcceptance ? 20'000'000 : 10'000'000;
     Reset();
     auto lane = port->ReadLaneFacts();
     lane.supports_scheduled_replacement = true;
@@ -13180,7 +13323,7 @@ TEST_F(PortParticipantKernelTest, ScheduledBlendGoalIsBuiltAtPreparationAndItsSt
     Sample(0.0, 0.0, 0.0);
     const ControllerGoalId old{OperationNumber(1012U), 1U, 1U};
     const auto handle = participant->Dispatch(product, old);
-    pclock.advance(10'000'000);
+    pclock.advance(acceptance);
     Executing(old);
     port->SetGoalPhase(old, ExecutionGoalPhase::kExecuting, pclock.now());
     Sample(0.5, 0.25, 0.5);
@@ -13193,7 +13336,7 @@ TEST_F(PortParticipantKernelTest, ScheduledBlendGoalIsBuiltAtPreparationAndItsSt
     auto& motion = std::get<PreparedMotionExecutionDTO>(successor.payload);
     motion.trajectory = std::get<PreparedMotionExecutionDTO>(product.payload).trajectory;
     motion.plan_request.moving_replacement.reset();
-    motion.blend_cut_s = 0.535;
+    motion.blend_cut_s = 0.56;
     const auto cut = *motion.blend_cut_s;
     EXPECT_EQ(port->prepared_replacements(), 0U);
     ASSERT_EQ(participant->PrepareReplacement(successor, 2U, source.value()).state,
@@ -13201,19 +13344,25 @@ TEST_F(PortParticipantKernelTest, ScheduledBlendGoalIsBuiltAtPreparationAndItsSt
     EXPECT_EQ(port->prepared_replacements(), 1U);
     const ControllerGoalId next{successor.operation_id, 1U, 1U};
     const auto decided = pclock.now();
-    if (missed) port->SetPreparedSendClock(&pclock, [&] { pclock.advance(20'000'001); });
+    // The start is the acceptance time and the 20 ms allowance ahead. The hold
+    // ends 11.5 ms before it; the latest send is 1.5 ms before it.
+    const auto start_at = decided + acceptance + 20'000'000;
+    if (missed) port->SetPreparedSendClock(&pclock, [&] { pclock.advance(10'000'001); });
     const auto token = std::make_shared<ExecutionDispatchToken>(2U);
     const auto sent = participant->DispatchBlend(source.value(), 2U, successor, next, cut, token, {});
     port->SetPreparedSendClock(&pclock);
     EXPECT_EQ(port->prepared_replacements(), 1U);  // nothing is built at send
-    EXPECT_EQ(port->last_latest_send_ns(), decided + 20'000'000);
+    EXPECT_EQ(port->last_latest_send_ns(), start_at - 1'500'000);
     const auto commands = Calls<testing::FakeExecutionPort::ReplaceCall>();
     if (!missed) {
       ASSERT_EQ(sent.command.dispatch, ExecutionPortDispatch::kDispatched);
       EXPECT_EQ(token->state(), ExecutionDispatchToken::State::kAdmitted);
       ASSERT_EQ(commands.size(), 1U);
       // The prepared goal carries the rebase confirmed at send.
-      EXPECT_NEAR(commands.front().trajectory.waypoints.front().time_from_start_s, -0.53, 1e-12);
+      EXPECT_NEAR(commands.front().trajectory.waypoints.front().time_from_start_s,
+                  -0.5 - static_cast<double>(start_at - decided) / 1e9, 1e-12);
+      EXPECT_EQ(sent.submitted_at_ns, std::optional<TimePoint>(start_at - 11'500'000));
+      EXPECT_EQ(commands.front().start->experiment->release_hold, ExecutionReleaseHold::kHeld);
       continue;
     }
     EXPECT_EQ(sent.command.dispatch, ExecutionPortDispatch::kNotDispatched);
@@ -13410,7 +13559,7 @@ TEST_F(PortParticipantKernelTest, ScheduledTakeoverBuildsItsGoalBeforeTheJoinDea
     ASSERT_EQ(participant->PrepareReplacement(successor, 2U, source.value()).state,
               PrepareParticipantResultStateDTO::kPrepared);
     EXPECT_EQ(port->prepared_replacements(), 0U);  // a takeover builds at dispatch
-    if (slow_build) port->SetBeforePrepare([&] { pclock.advance(21'000'000); });
+    if (slow_build) port->SetBeforePrepare([&] { pclock.advance(27'000'000); });
     const ControllerGoalId next{ControllerGoalId{OperationNumber(933U), 1U, 2U}};
     const auto sent = participant->DispatchReplacement(source.value(), 2U, successor, next,
                                                        pclock.now() + 1'000'000'000);
@@ -13775,6 +13924,7 @@ TEST_F(PortParticipantKernelTest,
               PrepareParticipantResultStateDTO::kPrepared);
     const ControllerGoalId next{ControllerGoalId{OperationNumber(926U), 1U, 2U}};
     const auto scales_before = Calls<testing::FakeExecutionPort::SetScaleCall>().size();
+    const auto decided = pclock.now();
     const auto sent = participant->DispatchReplacement(
         source.value(), 2U, successor, next, pclock.now() + 1'000'000'000);
     ASSERT_EQ(sent.command.dispatch, ExecutionPortDispatch::kDispatched);
@@ -13810,7 +13960,7 @@ TEST_F(PortParticipantKernelTest,
       continue;
     }
     port->FinishGoal(old, ExecutionGoalResult::kPreemptedBy, next, pclock.now());
-    pclock.advance(30'000'000);
+    pclock.advance(decided + 30'000'000 - pclock.now());  // the hold took part of it
     Executing(next);
     // 5 ms after the stamp. Stamp-counted: the fake's 0.1 s cursor; blended:
     // the cursor since the install, 20 ms before the stamp.
@@ -13850,20 +14000,17 @@ TEST_F(PortParticipantKernelTest,
 }
 
 TEST_F(PortParticipantKernelTest, ExperimentFlagsEachChangeOnlyTheirPartOfMovingReplacement) {
-  // EXPERIMENTAL independent flags on the moving takeover: the timer adds only
-  // a hold until T - P/2 - latency, mid-tick only the stamp phase (with D for
-  // it), V0 only the prefix. T stays the existing whole-period start
+  // Every moving takeover is held until T - P/2 - latency. EXPERIMENTAL flags:
+  // mid-tick changes only the stamp phase (with D for it), V0 only the prefix. T stays the existing whole-period start
   // (5 ms + 20 ms -> 30 ms). The hold runs before the final source checks.
   struct Case {
-    bool timer, midtick, v0;
+    bool midtick, v0;
   };
-  for (const auto flags : {Case{true, false, false}, Case{false, true, false},
-                           Case{false, false, true}, Case{true, true, true}}) {
-    SCOPED_TRACE(::testing::Message() << "timer=" << flags.timer << " midtick=" << flags.midtick
-                                      << " v0=" << flags.v0);
+  for (const auto flags :
+       {Case{false, false}, Case{true, false}, Case{false, true}, Case{true, true}}) {
+    SCOPED_TRACE(::testing::Message() << "midtick=" << flags.midtick << " v0=" << flags.v0);
     auto lane = port->ReadLaneFacts();
     lane.supports_scheduled_replacement = true;
-    lane.experiment.release_timer = flags.timer;
     lane.experiment.midtick_stamp = flags.midtick;
     lane.experiment.v0_payload = flags.v0;
     port->SetLaneFacts(lane);
@@ -13911,19 +14058,13 @@ TEST_F(PortParticipantKernelTest, ExperimentFlagsEachChangeOnlyTheirPartOfMoving
     EXPECT_EQ(start.experiment->target_tick_ns, sample.source_stamp_ns + 30'000'000);
     const auto advance_ns = start.controller_start_stamp_ns - sample.source_stamp_ns;
     EXPECT_EQ(advance_ns, flags.midtick ? 35'000'000 : 30'000'000);
-    EXPECT_EQ(start.experiment->release_local_ns.has_value(), flags.timer);
-    if (flags.timer) {
-      const auto release = sample.local_receipt_stamp_ns + 30'000'000 - 5'000'000 - 1'500'000;
-      EXPECT_EQ(*start.experiment->release_local_ns, release);
-      EXPECT_EQ(start.experiment->release_hold, ExecutionReleaseHold::kHeld);
-      // Held on the injected waiter until the release, then sent.
-      EXPECT_GE(unsent_until + 1'000'000, release);
-      EXPECT_GE(*sent.submitted_at_ns, release);
-      EXPECT_LE(*sent.submitted_at_ns - join_started, 20'000'000);
-    } else {
-      EXPECT_EQ(start.experiment->release_hold, ExecutionReleaseHold::kNone);
-      EXPECT_EQ(*sent.submitted_at_ns, join_started);
-    }
+    const auto release = sample.local_receipt_stamp_ns + 30'000'000 - 10'000'000 - 1'500'000;
+    EXPECT_EQ(start.experiment->release_local_ns, std::optional<TimePoint>(release));
+    EXPECT_EQ(start.experiment->release_hold, ExecutionReleaseHold::kHeld);
+    // Held on the injected waiter until the release, then sent.
+    EXPECT_GE(unsent_until + 1'000'000, release);
+    EXPECT_GE(*sent.submitted_at_ns, release);
+    EXPECT_LE(*sent.submitted_at_ns - join_started, 20'000'000);
     EXPECT_EQ(start.experiment->v0_payload, flags.v0);
     const double origin = 0.5 + static_cast<double>(advance_ns) / 1e9;
     const auto& points = replacements.front().trajectory.waypoints;
@@ -13942,16 +14083,15 @@ TEST_F(PortParticipantKernelTest, ExperimentFlagsEachChangeOnlyTheirPartOfMoving
 }
 
 TEST_F(PortParticipantKernelTest, ReleaseTimerChargesGridRoundingButPreservesOtherGuards) {
-  enum class Mode { kTimer, kFlagsOff, kTimerOff, kDivergence, kPreparationDeadline };
-  for (const auto mode : {Mode::kTimer, Mode::kFlagsOff, Mode::kTimerOff, Mode::kDivergence,
-                          Mode::kPreparationDeadline}) {
+  enum class Mode { kTimer, kDivergence, kShortLead, kPreparationDeadline };
+  for (const auto mode :
+       {Mode::kTimer, Mode::kDivergence, Mode::kShortLead, Mode::kPreparationDeadline}) {
     SCOPED_TRACE(static_cast<int>(mode));
     auto lane = port->ReadLaneFacts();
     lane.supports_scheduled_replacement = true;
     lane.controller_update_rate_hz = 150.0;
-    lane.experiment.release_timer = mode != Mode::kFlagsOff && mode != Mode::kTimerOff;
-    lane.experiment.midtick_stamp = mode != Mode::kFlagsOff;
-    lane.experiment.v0_payload = mode != Mode::kFlagsOff;
+    lane.experiment.midtick_stamp = true;
+    lane.experiment.v0_payload = true;
     port->SetLaneFacts(lane);
     const auto product = DirectBackendProduct();
     participant->set_runtime_velocity_scale(1.0);
@@ -13968,7 +14108,9 @@ TEST_F(PortParticipantKernelTest, ReleaseTimerChargesGridRoundingButPreservesOth
         1U, handle.execution_generation, old, product.prepared_contract_digest);
     ASSERT_TRUE(source.ok());
     auto successor = DirectSuccessor(product, source.value());
-    if (mode == Mode::kDivergence)
+    // The start is at 0.53: a join by 0.54 still fits. The allowance is not
+    // charged again after the hold; a source that ran ahead meanwhile is.
+    if (mode == Mode::kDivergence || mode == Mode::kShortLead)
       std::get<PreparedMotionExecutionDTO>(successor.payload)
           .plan_request.moving_replacement->divergence_cursor_s = 0.54;
     ASSERT_EQ(participant->PrepareReplacement(successor, 2U, source.value()).state,
@@ -13980,32 +14122,31 @@ TEST_F(PortParticipantKernelTest, ReleaseTimerChargesGridRoundingButPreservesOth
       tick = [&] {
         ++waits;
         pclock.advance(1'000'000);
+        if (mode == Mode::kDivergence && waits == 15) Sample(0.538, 0.269, 0.5, 1.0);
       };
     }
     int reads = 0;
-    if (mode == Mode::kFlagsOff || mode == Mode::kTimerOff ||
-        mode == Mode::kPreparationDeadline)
+    if (mode == Mode::kPreparationDeadline)
       port->SetOnReadSample([&](auto&) {
         if (++reads == 2) pclock.advance(21'000'000);
       });
     const ControllerGoalId next{ControllerGoalId{OperationNumber(931U), 1U, 2U}};
     const auto sent = participant->DispatchReplacement(
         source.value(), 2U, successor, next,
-        join_started + (mode == Mode::kPreparationDeadline ? 20'000'000 : 1'000'000'000));
+        join_started + (mode == Mode::kPreparationDeadline ? 17'000'000 : 1'000'000'000));
     port->SetOnReadSample(nullptr);
     {
       std::lock_guard lock(hook_mutex);
       tick = nullptr;
     }
     const auto replacements = Calls<testing::FakeExecutionPort::ReplaceCall>();
-    if (mode == Mode::kTimer) {
+    if (mode == Mode::kTimer || mode == Mode::kShortLead) {
       ASSERT_EQ(sent.command.dispatch, ExecutionPortDispatch::kDispatched);
       ASSERT_EQ(replacements.size(), 1U);
       const auto& experiment = *replacements.front().start->experiment;
-      // w=1 ms, A=20 ms: r=5.666664 ms > P/2+L=4.833333 ms.
-      // The 20.833331 ms release used to be labeled deadline and sent early.
+      // w=1 ms, A=20 ms: the hold ends at T - P - L.
       EXPECT_EQ(experiment.release_hold, ExecutionReleaseHold::kHeld);
-      EXPECT_EQ(*experiment.release_local_ns - join_started, 20'833'331);
+      EXPECT_EQ(*experiment.release_local_ns - join_started, 17'499'998);
       EXPECT_EQ(experiment.start_allowance_ns, 20'000'000);
       EXPECT_GE(*sent.submitted_at_ns, *experiment.release_local_ns);
       EXPECT_LE(*sent.submitted_at_ns - join_started, 26'666'666);
@@ -14033,7 +14174,6 @@ TEST_F(PortParticipantKernelTest, ReleaseHoldNeverCrossesADeadlineAndRechecksRea
     SCOPED_TRACE(readiness_lost ? "readiness lost during hold" : "deadline before release");
     auto lane = port->ReadLaneFacts();
     lane.supports_scheduled_replacement = true;
-    lane.experiment.release_timer = true;
     port->SetLaneFacts(lane);
     const auto product = DirectBackendProduct();
     participant->set_runtime_velocity_scale(1.0);
@@ -14104,7 +14244,6 @@ TEST_F(PortParticipantKernelTest, ReleaseHoldWaitsWithoutTheParticipantLockAndRe
     SCOPED_TRACE(static_cast<int>(race));
     auto lane = port->ReadLaneFacts();
     lane.supports_scheduled_replacement = true;
-    lane.experiment.release_timer = true;
     port->SetLaneFacts(lane);
     const auto product = DirectBackendProduct();
     participant->set_runtime_velocity_scale(1.0);
@@ -14153,7 +14292,9 @@ TEST_F(PortParticipantKernelTest, ReleaseHoldWaitsWithoutTheParticipantLockAndRe
       const auto stage = StageForProduct(product, old, 0U);
       (void)participant->TranslateStopStage(stage, BudgetFor(stage), cancel.get_token());
     } else if (race == Race::kRetired) {
-      EXPECT_TRUE(participant->RetirePreparedExecution(2U).ok());
+      // A send in flight: its sender still uses the replacement. The Kernel
+      // retires it only after its worker, which sends, has ended.
+      EXPECT_FALSE(participant->RetirePreparedExecution(2U).ok());
     } else if (race == Race::kDuplicate) {
       duplicate = participant->DispatchReplacement(source.value(), 2U, successor, next, deadline);
     } else if (race == Race::kOtherSuccessor) {
@@ -14177,13 +14318,12 @@ TEST_F(PortParticipantKernelTest, ReleaseHoldWaitsWithoutTheParticipantLockAndRe
         RecordProperty("stop_entry_ms", std::to_string(entry_ms));
         EXPECT_LT(entry_ms, 10.0);  // not delayed by the 18.5 ms hold
         EXPECT_EQ(sent.command.dispatch, ExecutionPortDispatch::kNotDispatched);
-        EXPECT_EQ(reason(sent), "motion_replacement_source_changed");
+        EXPECT_EQ(reason(sent), "motion_replacement_stop_fenced");
         EXPECT_TRUE(replacements.empty());
         break;
       case Race::kRetired:
-        EXPECT_EQ(sent.command.dispatch, ExecutionPortDispatch::kNotDispatched);
-        EXPECT_EQ(reason(sent), "motion_replacement_membership_changed");
-        EXPECT_TRUE(replacements.empty());
+        EXPECT_EQ(sent.command.dispatch, ExecutionPortDispatch::kDispatched);
+        EXPECT_EQ(replacements.size(), 1U);
         break;
       case Race::kDuplicate: {
         // Exactly one physical send; the other attempt replays its record.
@@ -14483,11 +14623,12 @@ TEST_F(PortParticipantKernelTest, ScheduledMovingReplacementKeepsExistingEvolvin
               -(0.5 + 0.96 * 0.02), 1e-12);
   // Preserve the admitted ramp and instantaneous extrapolation. This does
   // not assert equality with the controller's future integral or RT phase.
-  pclock.advance(10'000'000);
+  // The send was held to 8.5 ms after the decision; the ramp ran on.
+  pclock.advance(11'500'000);
   pscheduler.advance_to(pclock.now());
   const auto scales = Calls<testing::FakeExecutionPort::SetScaleCall>();
   ASSERT_FALSE(scales.empty());
-  EXPECT_NEAR(scales.back().value, 0.92, 1e-12);
+  EXPECT_NEAR(scales.back().value, 0.88, 1e-12);
   EXPECT_TRUE(Calls<testing::FakeExecutionPort::CancelCall>().empty());
 }
 
@@ -15630,7 +15771,7 @@ TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeover
         blend->active, blend->successor, 0.0, 0.5, 0.25, 0.5);
     ASSERT_TRUE(path.ok());
     planner.next_result.trajectory = std::move(path.value());
-    planner.next_result.blend_split = BlendSplitDTO{0.5, 1.0};
+    planner.next_result.blend_split = CornerSplit(*planner.next_result.trajectory, 0.5);
   };
   context.on_validate = [&] {
     context.next_validation = ValidationResultDTO{true, {}};

@@ -113,7 +113,6 @@ core::ExecutionReplacementExperimentFlagsDTO experimental_replacement_flags() {
     return value != nullptr && std::string_view(value) == "1";
   };
   core::ExecutionReplacementExperimentFlagsDTO flags;
-  flags.release_timer = enabled("MANYFORGE_EXPERIMENTAL_RELEASE_TIMER");
   flags.midtick_stamp = enabled("MANYFORGE_EXPERIMENTAL_MIDTICK_STAMP");
   flags.v0_payload = enabled("MANYFORGE_EXPERIMENTAL_V0_PAYLOAD");
   flags.scheduled_spring_back_fast =

@@ -273,11 +273,10 @@ class ExecutionDispatchToken final {
   }
   /// kValueChanged (OD-651): a confirm item missed at the send
   /// (IExecutionMotionEffects::ConfirmAtSend).
-  enum class FenceReason { kOther, kDisarmed, kScaleChanged, kStopped, kValueChanged };
+  enum class FenceReason { kOther, kDisarmed, kStopped, kValueChanged };
   [[nodiscard]] State Fence(FenceReason reason = FenceReason::kOther) noexcept {
     const auto desired = reason == FenceReason::kDisarmed ? Decision::kDisarmed
                        : reason == FenceReason::kStopped ? Decision::kStopped
-                       : reason == FenceReason::kScaleChanged ? Decision::kScaleChanged
                        : reason == FenceReason::kValueChanged ? Decision::kValueChanged
                                                               : Decision::kFenced;
     return Decide(Pack(desired));
@@ -307,7 +306,6 @@ class ExecutionDispatchToken final {
     const auto decision = DecisionOf(state_.load(std::memory_order_acquire));
     return decision == Decision::kDisarmed ? FenceReason::kDisarmed
          : decision == Decision::kStopped ? FenceReason::kStopped
-         : decision == Decision::kScaleChanged ? FenceReason::kScaleChanged
          : decision == Decision::kValueChanged ? FenceReason::kValueChanged : FenceReason::kOther;
   }
   /// OD-652: the typed refusal that fenced the token (Fence(ErrorReason));
@@ -344,7 +342,7 @@ class ExecutionDispatchToken final {
   // the decision (low byte) and a refusal's typed reason (OD-652, high half)
   // are one atomic word.
   enum class Decision : std::uint8_t {
-    kReserved, kFenced, kAdmitted, kDisarmed, kScaleChanged, kStopped, kValueChanged
+    kReserved, kFenced, kAdmitted, kDisarmed, kStopped, kValueChanged
   };
   static_assert(sizeof(ErrorReason) <= sizeof(std::uint16_t));
   static constexpr std::uint32_t kHasRefusal = 0x100U;
@@ -395,18 +393,17 @@ struct ExecutionPortCommandResultDTO final {
 /// One replacement's start on the SAME controller clock as its associated
 /// source sample. The shifted trajectory's time zero and this stamp are one
 /// command; this is neither a local-clock timestamp nor installation proof.
-/// EXPERIMENTAL release-timer outcome of one replacement (Core holds before
+/// The release-timer outcome of one replacement (Core holds before
 /// the send through its injected waiter; the port never sleeps).
 enum class ExecutionReleaseHold {
-  kNone,      // no release timer
+  kNone,      // not planned yet
   kHeld,      // held until the release instant, then the existing checks ran
-  kMissed,    // the instant had already passed: sent at once (timer-free path)
-  kDeadline,  // holding would cross an existing deadline: sent at once
+  kMissed,    // the instant had already passed: sent at once
+  kDeadline,  // the instant lies after an existing deadline: not held
 };
 
-/// EXPERIMENTAL producer-policy record of one scheduled replacement, present
-/// only when a lane experiment flag is set (diagnostics and the release
-/// instant). Controller-clock stamps except `release_local_ns`, which is on
+/// Producer-policy record of one scheduled replacement: the release instant and
+/// the diagnostics of its timing. Controller-clock stamps except `release_local_ns`, which is on
 /// the local clock of the sample receipts.
 struct ExecutionReplacementExperimentDTO final {
   /// Controller update stamp (`controller_state` header) the grid comes from.
@@ -414,7 +411,7 @@ struct ExecutionReplacementExperimentDTO final {
   /// Target tick T: the existing whole-period start; the stamp is T, or
   /// T + P/2 with the mid-tick flag.
   TimePoint target_tick_ns{0};
-  /// Release timer only: send at T - P/2 - expected latency (receipt-mapped).
+  /// Send at T - P - expected latency (receipt-mapped).
   std::optional<TimePoint> release_local_ns{};
   ExecutionReleaseHold release_hold{ExecutionReleaseHold::kNone};
   Duration expected_latency_ns{0};
@@ -433,8 +430,8 @@ struct ExecutionReplacementExperimentDTO final {
 struct ExecutionReplacementStartDTO final {
   ExecutionBindingEpoch binding_epoch{0U};
   TimePoint controller_start_stamp_ns{0};
-  /// Present only with a lane experiment flag (diagnostics; the port logs it
-  /// and sends exactly as without it).
+  /// Set for every start Core schedules; diagnostics to the port, which logs it
+  /// and sends exactly as without it.
   std::optional<ExecutionReplacementExperimentDTO> experiment{};
 
   friend bool operator==(const ExecutionReplacementStartDTO&,
@@ -662,8 +659,6 @@ enum class ExecutionGoalTolerancePolicy {
 /// EXPERIMENTAL independent opt-ins for scheduled replacements (stock JTC 6.10
 /// A/B tests), all default off; set only from the Mock lane's environment.
 struct ExecutionReplacementExperimentFlagsDTO final {
-  /// `MANYFORGE_EXPERIMENTAL_RELEASE_TIMER`: hold until T - P/2 - latency.
-  bool release_timer{false};
   /// `MANYFORGE_EXPERIMENTAL_MIDTICK_STAMP`: stamp T + P/2, D for that stamp.
   bool midtick_stamp{false};
   /// `MANYFORGE_EXPERIMENTAL_V0_PAYLOAD`: no negative-time prefix; the first
@@ -672,16 +667,12 @@ struct ExecutionReplacementExperimentFlagsDTO final {
   /// `MANYFORGE_EXPERIMENTAL_SCHEDULED_SPRING_BACK_FAST`: spring_back_fast as
   /// a scheduled V0 replacement instead of a zero-stamp one.
   bool scheduled_spring_back_fast{false};
-  /// `MANYFORGE_EXPERIMENTAL_RELEASE_TIMER_LATENCY_MS`: send to callback
-  /// completion plus `controller_state` transport (the receipt mapping's bias).
+  /// The release hold's expected latency (every scheduled replacement is held
+  /// until T - P - latency); `MANYFORGE_EXPERIMENTAL_RELEASE_TIMER_LATENCY_MS`
+  /// overrides it: send to callback completion plus `controller_state` transport (the receipt mapping's bias).
   double expected_latency_s{0.0015};
   /// Diagnostic only: the effective allowance remains the Stop config's value.
   bool start_allowance_override{false};
-
-  [[nodiscard]] bool any() const {
-    return release_timer || midtick_stamp || v0_payload || scheduled_spring_back_fast ||
-           start_allowance_override;
-  }
   friend bool operator==(const ExecutionReplacementExperimentFlagsDTO&,
                          const ExecutionReplacementExperimentFlagsDTO&) = default;
 };

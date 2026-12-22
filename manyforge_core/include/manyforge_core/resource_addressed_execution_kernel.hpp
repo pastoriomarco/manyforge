@@ -95,7 +95,7 @@ struct SetTcpStep final {
 enum class SpeculativePreparationInvalidation { kStopped, kExecutingMotionFailed };
 struct SpeculativeMotionSlot;
 /// kValueChanged (OD-651): a confirm item missed at B's send.
-enum class BlendDisposition { kWaiting, kCommitted, kRejected, kMissed, kScaleChanged, kDisarmed, kStopped, kValueChanged };
+enum class BlendDisposition { kWaiting, kCommitted, kRejected, kMissed, kDisarmed, kStopped, kValueChanged };
 struct RuntimeParticipantExecutionRegistration final {
   RuntimeParticipantBinding binding;
 
@@ -1372,7 +1372,6 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   [[nodiscard]] Result<OperationAcceptedDTO> execute_motion_or_arm(
       const OperationIntentDTO& intent, std::optional<std::uint64_t> prepared_request_id,
       OperationNumber predecessor, std::shared_ptr<ExecutionDispatchToken> token);
-  void fence_blend_scale_locked(ActiveOperation& operation);
   void finish_blend_preparation_locked(const ActiveOperation& candidate);
   [[nodiscard]] bool transfer_accepted_blend_locked(ActiveOperation& owner);
   void post_accepted_blend_locked(ActiveOperation& source, ActiveOperation& next);
@@ -1810,6 +1809,10 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// §4.2 node display state (stored hold, else derived stopping/faulted).
   [[nodiscard]] ProgramNodeHoldStateDTO node_display_state_locked(
       const ProgramCycleClaimRun& run, std::uint32_t node_index) const noexcept;
+  /// A stopping node no Stop holds, whose every stopping participant is at
+  /// its move's own normal end (`StopRequest::ends_move`).
+  [[nodiscard]] bool node_move_ending_locked(const ProgramCycleClaimRun& run,
+                                             std::uint32_t node_index) const noexcept;
   /// §4.2 manual handover allowed: `frozen == kNone` (plus the existing
   /// producer-held rule, checked by the caller).
   [[nodiscard]] bool manual_handover_allowed_locked() const noexcept;

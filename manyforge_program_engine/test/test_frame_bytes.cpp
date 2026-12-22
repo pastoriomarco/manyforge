@@ -645,7 +645,7 @@ TEST(FrameBytes, AFailureHoldsOfferRetryAndContinue) {
   ApplyAction(rig, 3U, FocusedOffer(FrameOf(rig.owner)), "continue_with_failure", "40000000000000040000000000000003");
   rig.engine.AdvanceAndSettle(kDefaultMinimumBackgroundCycle, 2);
   EXPECT_EQ(Digest("failure_hold", Record(rig)),
-            "sha256:b50ca9d7d9806c42b0a66abcbe1a90235302a15c3e0d95d698d328f6ae9773a4");
+            "sha256:d034d4fa3de3b8fe4b2ec4d156bde7409add10b9403da7f395c8d570e8ad9fc9");
 }
 
 // An operator Stop's hold: its offer, a newer assessment (a new revision),
@@ -676,7 +676,7 @@ TEST(FrameBytes, AnOperatorStopHoldsOfferAndItsReset) {
   EXPECT_TRUE(rig.replies.refused.empty());
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   EXPECT_EQ(Digest("operator_stop_hold", Record(rig)),
-            "sha256:b65df42a73dccea659c9d3db397900f7a4d80609368194c4691f345185c87a2b");
+            "sha256:207a0bfa8c4cfba5286b4a1a69f22c64f71592f68c521b78e8afd4ea8efe1667");
 }
 
 // An operator question: asked, asked again unchanged, changed, answered.
@@ -777,7 +777,7 @@ TEST(FrameBytes, AWideRunsReactionsHoldsAndOffers) {
     rig.React(i);
   rig.React(12);
   EXPECT_EQ(Digest("wide", Record(rig)),
-            "sha256:e11853fcc5c8d42f5df6724b46df2e156940127a4890041d8758885bf0e6d741");
+            "sha256:de3b218ba87ee786972885318bf597c5a61af3f0297f76e1a0c9f31d1a3a03bc");
 }
 
 }  // namespace

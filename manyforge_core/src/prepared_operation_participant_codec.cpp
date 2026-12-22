@@ -833,7 +833,12 @@ void validate_motion_payload(const PreparedMotionExecutionDTO& motion,
                      ? EncodePreparedTrajectory(
                            *motion.planning_evidence.planning_result.trajectory, replacement)
                      : Result<std::string>::Err(ErrorDTO{});
-  if (!trajectory.ok() || !planned.ok() || trajectory.value() != planned.value() ||
+  if (!trajectory.ok()) {
+    auto error = MakeError(kInvalidCode, ErrorReason::prepared_trajectory_encoding_invalid);
+    SetCause(error, trajectory.error());
+    throw TypedError(std::move(error));
+  }
+  if (!planned.ok() || trajectory.value() != planned.value() ||
       motion.planning_evidence.planning_attempt_index !=
           motion.plan_request.planning_attempt_index ||
       motion.planning_evidence.planner_capability_binding !=

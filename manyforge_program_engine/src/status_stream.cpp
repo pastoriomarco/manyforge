@@ -1029,7 +1029,7 @@ class StatusView {
       std::size_t ordinary = 0U;
       bool all_held = true;
       for (const auto &node : *group.nodes) {
-        if (o.scope_.held_nodes.contains(node)) {
+        if (o.ShownHeld(node)) {
           ++held;
           ordinary += o.scope_.ready_nodes.contains(node) ? 0U : 1U;
         } else {

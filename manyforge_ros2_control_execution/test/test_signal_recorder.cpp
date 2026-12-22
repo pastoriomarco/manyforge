@@ -529,7 +529,7 @@ TEST(SignalRecorderTest, AGoalLargerThanAPageGoesAloneMarkedAndPagingGoesOn) {
   SignalRecorder trace;
   SignalRecorder::Garbage garbage;
   // Oldest first: small, oversized, small.
-  for (const auto [ordinal, points] :
+  for (const auto &[ordinal, points] :
        {std::pair{1U, 10U}, std::pair{2U, 2000U}, std::pair{3U, 10U}}) {
     auto token = trace.Begin("/arm/fjt", ExecutionBindingEpoch(1U), Key(ordinal), {}, ordinal,
                              garbage);

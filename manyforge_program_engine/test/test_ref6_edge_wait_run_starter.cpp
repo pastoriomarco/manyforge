@@ -256,7 +256,7 @@ TEST(RunStarterEdgeWaitRef6, IoWaitForInputWithEdgePassesDescribeBuildAndRegiste
            {"scope", Obj({{"program_run_id", Int(5)},
                           {"node", Obj({{"node_instance_id", Text("wait")}, {"node_attempt_id", Int(1)}})}})}});
   Deliver(engine.loop, AcceptedOf(RequestRef{LinkId::kExecutionHost, watch_request_id}, engine.host.sent[0].arm,
-                                  {{"registration", registration}}));
+                                  {{"registration", registration}, {"matched_when_armed", CanonicalValue(false)}}));
   engine.Settle();
   EXPECT_FALSE(sink.ended.has_value());
 

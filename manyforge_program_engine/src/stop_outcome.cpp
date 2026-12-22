@@ -304,6 +304,7 @@ StopScope StopScopeFromFact(const link::RunScopeValue &run_scope_value, const st
   };
   nodes(scope.held_node_indices(), result.held_nodes);
   nodes(scope.stopping_node_indices(), result.stopping_nodes);
+  nodes(scope.ending_node_indices(), result.ending_nodes);
   nodes(scope.faulted_node_indices(), result.faulted_nodes);
   nodes(scope.ready_node_indices(), result.ready_nodes);
   // program_runtime.py 1376-1410: the held set is every phase's nodes:

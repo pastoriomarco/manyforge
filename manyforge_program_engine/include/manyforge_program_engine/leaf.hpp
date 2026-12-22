@@ -195,8 +195,9 @@ class LeafContext {
   /// Whether this motion has a blendable next edge in the live tree window.
   [[nodiscard]] virtual CommittedMotion *AdoptCommittedMotion() { return nullptr; }
   [[nodiscard]] virtual bool AllowMotionBlend() const { return false; }
-  /// Before a robot Start, discard competing speculation or claim one
-  /// compatible preparation when consumption is allowed.
+  /// Before a robot Start, claim the compatible preparation when consumption
+  /// is allowed, else discard this node's. Another branch's is kept until this
+  /// Start is accepted.
   [[nodiscard]] virtual std::optional<std::uint64_t> ConsumeMotionPreparation(
       const TargetBinding &, const intent::MotionPayload &, bool) { return std::nullopt; }
 };

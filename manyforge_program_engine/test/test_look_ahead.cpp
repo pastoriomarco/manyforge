@@ -659,6 +659,8 @@ struct GapSetup {
   std::vector<KeyDeclaration> keys;
   /// OD-626: Fallback[Sequence[m1, gap, m2], m3] instead of the Sequence.
   bool fallback{false};
+  /// Parallel[Sequence[m1, m2], Sequence[gap, m3]]: m3 competes with m1.
+  bool parallel{false};
   /// Leaves after m3 (the Sequence only): a longer tree, same reactions.
   std::vector<Leaf> tail{};
 };
@@ -714,6 +716,7 @@ struct SequenceRig {
     sequence.push_back(Move("m2"));
     leaves.push_back(MotionLeaf("m2"));
     const bool fallback = gap != nullptr && gap->fallback;
+    const bool parallel = gap != nullptr && gap->parallel;
     if (!fallback) {
       sequence.push_back(Move("m3"));
       leaves.push_back(MotionLeaf("m3"));
@@ -733,6 +736,10 @@ struct SequenceRig {
         Compiled(alternate ? Node("root", "fallback", {
             Seq("first", {Node("invert", "inverter", {Move("m1")}), Move("m2")}), Move("m3")})
           : fallback ? Node("root", "fallback", {Seq("first", std::move(sequence)), Move("m3")})
+          : parallel ? Node("root", "parallel", {Seq("left", {Move("m1"), Move("m2")}),
+                                                 Seq("right", {Node(gap->leaves[0].id, gap->leaves[0].kind, {},
+                                                                    gap->leaves[0].parameters), Move("m3")})},
+                            {{"success_policy", Text("all")}})
           : Seq("root", std::move(sequence)), look_ahead));
     RunOwnerSetup setup;
     setup.program_run_id = 7U;
@@ -781,6 +788,8 @@ struct SequenceRig {
         ? Fallback("root", {Sequence("first", {Inverter("invert", MotionLeaf("m1")), MotionLeaf("m2")}),
                             MotionLeaf("m3")})
         : fallback ? Fallback("root", {Sequence("first", std::move(leaves)), MotionLeaf("m3")})
+        : parallel ? Parallel("root", "all", {Sequence("left", {leaves[0], leaves[2]}),
+                                              Sequence("right", {leaves[1], leaves[3]})})
         : Sequence("root", std::move(leaves));
     run_setup.leaves = rig.factory.get();
     run_setup.observer = owner.get();
@@ -2472,6 +2481,38 @@ TEST(GapRun, AnInFlowOutputIsArmedPassedAsSentAndRecordedOnItsAnswer) {
   const CanonicalValue *glue = recorded.Attempt("glue");
   ASSERT_NE(glue, nullptr);
   EXPECT_EQ(*glue->find_object_member("node_attempt_id"), Member(effect->node.as_object(), "node_attempt_id"));
+}
+
+// A motion of another branch arrives while m1's blend into m2 is armed. The
+// Kernel compares priorities: refused, the newcomer changes nothing and m1
+// still blends; accepted, it takes the robot and the blend is withdrawn.
+TEST(MotionBlend, ACompetingMotionWithdrawsTheBlendOnlyOnceAccepted) {
+  for (const bool accepted : {false, true}) {
+    SCOPED_TRACE(accepted);
+    GapSetup gap = EffectGap();
+    gap.leaves.front().timing.reset();
+    gap.parallel = true;
+    SequenceRig rig(2, true, 0.04, false, nullptr, nullptr, &gap);
+    const auto arm = ArmAfterM1(rig);
+    ASSERT_TRUE(arm.has_value()) << rig.Sent();
+    const auto writes = rig.Requests("set_io_output");
+    ASSERT_EQ(writes.size(), 1U) << rig.Sent();
+    EffectAnswer(rig, writes.front()->request_id, true);
+    const auto newcomer = rig.Submit("m3");
+    ASSERT_NE(newcomer, 0U) << rig.Sent();
+    EXPECT_TRUE(rig.Requests("disarm").empty()) << rig.Sent();
+    EXPECT_TRUE(rig.Requests("discard_preparation").empty()) << rig.Sent();
+    if (accepted) {
+      Deliver(rig.engine.loop, CompleteAcceptedFrame(RequestRef{LinkId::kExecutionHost, newcomer}, "target_submit"));
+      rig.engine.Settle();
+      EXPECT_EQ(rig.Requests("disarm").size(), 1U) << rig.Sent();
+      continue;
+    }
+    Deliver(rig.engine.loop, RefusalFrame(LinkId::kExecutionHost, newcomer, "refused_by_priority"));
+    rig.engine.Settle();
+    EXPECT_TRUE(rig.Requests("disarm").empty()) << rig.Sent();
+    EXPECT_TRUE(rig.Requests("discard_preparation").empty()) << rig.Sent();
+  }
 }
 
 // Q9 (E12, contract §3.4): A's commit result must list every armed effect

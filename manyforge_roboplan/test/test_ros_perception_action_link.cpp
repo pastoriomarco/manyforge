@@ -86,6 +86,8 @@ class RosPerceptionTransformsTest : public ::testing::Test {
     executor->add_node(tf_node);
     owner->start();
     spinner = std::thread([this] { executor->spin(); });
+    // cancel() before spin() has started is overwritten by spin().
+    while (!executor->is_spinning()) std::this_thread::yield();
     // `/tf` is volatile: publish only once the link's listener is matched.
     const auto until = std::chrono::steady_clock::now() + 10s;
     while ((dynamic->get_subscription_count() == 0U || statics->get_subscription_count() == 0U) &&

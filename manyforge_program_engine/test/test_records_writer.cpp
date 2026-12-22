@@ -164,7 +164,7 @@ std::vector<CanonicalValue> Attempts() {
       Attempt(2, "failed",
               CanonicalValue(Object{{"code", S("program_node_stop_fence_active")},
                                     {"details", CanonicalValue(Object{{"by", CanonicalValue()}, {"hold_revision", N(2)}})},
-                                    {"producer", S("")},
+                                    {"producer", S(std::string(kEngineProducer))},
                                     {"reference", ErrorReference(1)},
                                     {"reason", S("held_before_admission")}})),
       Attempt(3, "stopped_by_earlier_failure", CanonicalValue(),
@@ -172,7 +172,7 @@ std::vector<CanonicalValue> Attempts() {
       Attempt(4, "not_started",
               CanonicalValue(Object{{"code", S("run_stopped")},
                                     {"details", CanonicalValue(Object{})},
-                                    {"producer", S("")},
+                                    {"producer", S(std::string(kEngineProducer))},
                                     {"reference", ErrorReference(2)}})),
   };
 }
@@ -232,7 +232,7 @@ std::vector<CanonicalValue> RunEvents() {
       RunEvent("program_run_finished", "failed",
                CanonicalValue(Object{{"code", S("program_tree_failed")},
                                      {"details", CanonicalValue(Object{})},  // a LinkError (OD-511)
-                                     {"producer", S("")},
+                                     {"producer", S(std::string(kEngineProducer))},
                                      {"reference", ErrorReference(3)}}),
                Object{{"run_revision", N(12)}, {"end_reason", S("failed")}, {"node_instance_id", S("pick/approach")}}),
       RunEvent("program_run_finished", "stopped", CanonicalValue(), Object{{"run_revision", N(13)}}),
@@ -337,7 +337,7 @@ CanonicalValue ResetOutcome(const bool failed, const std::string &outcome = {}) 
   if (failed)
     out.emplace_back("error", CanonicalValue(Object{{"code", S("scene_reload_failed")},
                                                     {"details", CanonicalValue(Object{})},
-                                                    {"producer", S("")},
+                                                    {"producer", S(std::string(kEngineProducer))},
                                                     {"reference", ErrorReference(4)}}));
   return CanonicalValue(std::move(out));
 }

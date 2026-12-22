@@ -61,11 +61,22 @@ struct StopReplacementStartDTO final {
 };
 
 ///
-/// EXPERIMENTAL lane flags (`lane.experiment`, scheduled lanes only): the
-/// whole-period start above is the target tick T. `midtick_stamp` stamps
-/// H = T + P/2 and computes the elapsed path time for H; `release_timer` adds
-/// the release instant T - P/2 - expected latency, mapped to the local clock
-/// through the sample's receipt. Any flag records `scheduled->experiment`.
+/// Scheduled lanes: the whole-period start above is the target tick T, and
+/// `scheduled->experiment` carries the release instant T - P - expected
+/// latency, mapped to the local clock through the sample's receipt.
+/// EXPERIMENTAL `midtick_stamp` stamps H = T + P/2 and computes the elapsed
+/// path time for H.
+struct ScheduledReplacementTimesDTO final {
+  /// Latest send: one period after the release, for every replacement. A later one
+  /// would arrive after the stamp, once the old motion has passed the join.
+  TimePoint latest_send_ns{0};
+  /// The start stamp on the local clock of the sample receipts.
+  TimePoint start_local_ns{0};
+};
+/// Absent for an unscheduled start.
+[[nodiscard]] std::optional<ScheduledReplacementTimesDTO> scheduled_replacement_times(
+    const StopReplacementStartDTO& start, const ExecutionLaneFactsDTO& lane);
+
 [[nodiscard]] Result<StopReplacementStartDTO> compute_stop_replacement_start(
     const StopJoinElapsedInputDTO& input, const ExecutionControllerSampleDTO& sample,
     const ExecutionLaneFactsDTO& lane);
@@ -82,7 +93,7 @@ struct StopReplacementStartDTO final {
                                           TimePoint sample_source_stamp_ns,
                                           TimePoint scheduled_stamp_ns);
 
-/// EXPERIMENTAL release timer: the instant to hold the finished replacement
+/// The release timer: the instant to hold the finished replacement
 /// until, or nullopt to send at once. Reads `clock` only when `start` carries a
 /// release (timer-free paths keep their exact clock reads). Records the outcome
 /// in `start.scheduled->experiment->release_hold`: held; missed (already

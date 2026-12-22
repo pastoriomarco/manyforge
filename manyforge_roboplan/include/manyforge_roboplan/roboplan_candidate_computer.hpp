@@ -187,6 +187,12 @@ class RoboPlanCandidateComputer final {
   }
 
  private:
+  [[nodiscard]] core::Result<core::TrajectoryDTO> compute_candidate(
+      const RoboPlanCandidateRequestDTO& request,
+      const RoboPlanCandidateControl& control,
+      std::optional<core::ControlledStateDTO>* qualified_target,
+      std::optional<core::BlendSplitDTO>* blend_split);
+
   std::shared_ptr<roboplan::Scene> scene_;
   RoboPlanCandidateBindingDTO binding_;
   RoboPlanCandidateComputerConfig config_;

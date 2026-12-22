@@ -79,6 +79,8 @@ public:
 
   void Start() {
     spin_ = std::thread([this] { executor_->spin(); });
+    // cancel() before spin() has started is overwritten by spin().
+    while (!executor_->is_spinning()) std::this_thread::yield();
   }
   void Stop() {
     if (stopped_.exchange(true)) return;

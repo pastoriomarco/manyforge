@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <manyforge_core/prepared_planning_codec.hpp>
 #include <manyforge_core/trajectory/trajectory_sampler.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_roboplan/roboplan_candidate_computer.hpp>
@@ -503,9 +504,9 @@ void expect_progressive_slowing(const Eigen::Vector3d &dir_b, const std::string 
                              .norm() /
                          kStep;
   ASSERT_GT(at_cut, 1.5 * b_speed) << "A does not run faster than B at the cut";
-  // Straight on, the corner first needs a lower speed at its middle (the
-  // switch to B's cap): one ramp from the cut to there, monotonic, no harder
-  // than 1.5 dv / T over that room (within 10%), and no plateau before it.
+  // Straight on, one ramp from the cut to where B's limits hold in full:
+  // monotonic, no harder than 1.5 dv / T over that room (within 10%), and no
+  // plateau before it.
   if (dir_b != kY) {
     std::size_t reached = 0U;
     while (reached < v.size() && v[reached] > 1.02 * b_speed) {
@@ -517,8 +518,16 @@ void expect_progressive_slowing(const Eigen::Vector3d &dir_b, const std::string 
     }
     return;
   }
+  // The first sample whose knot has all of B's share.
+  const auto &shares = corner->split.b_share;
+  const auto full = static_cast<double>(
+      std::find_if(shares.begin(), shares.end(), [](double x) { return x >= 1.0; }) -
+      shares.begin());
+  const double full_t = corner->split.cut_s +
+                        full / static_cast<double>(shares.size() - 1U) *
+                            (corner->split.rejoin_s - corner->split.cut_s);
   std::size_t middle = 0U;
-  while (middle + 1U < v.size() && s[middle + 1U].t <= corner->split.switch_s) {
+  while (middle + 1U < v.size() && s[middle + 1U].t <= full_t) {
     ++middle;
   }
   ASSERT_GT(middle, 1U);
@@ -541,6 +550,51 @@ void expect_progressive_slowing(const Eigen::Vector3d &dir_b, const std::string 
 TEST(BlendCornerTest, FastIntoSlowSlowsProgressivelyOverTheRoom) {
   expect_progressive_slowing(kY, "straight on");
   expect_progressive_slowing(kMinusZ, "right angle");
+}
+
+// A slow retreat into a fast joint move (live P05, wait_1_retreat into
+// wait_1): the speed-up spreads over the room from the corner's start to the
+// rejoin. The TCP travel per joint travel drifts slightly along B, so B's last
+// nodes have a cap a little below B's own speed; they must not squeeze the
+// ramp into its shortest form (live: 0.4 s at the slow speed, then a jump).
+TEST(BlendCornerTest, SlowLinearIntoFastJointSpeedsUpProgressivelyOverTheRoom) {
+  auto fixture = make_fixture();
+  RoboPlanCandidateComputer computer(fixture.scene, fixture.binding, {0x1234U, 65'536U, 0.01});
+  const SpeedProfileDTO slow{0.4, 0.2, 0.25};
+  const SpeedProfileDTO fast{0.8, 0.4, 0.45};
+  Eigen::Matrix4d target = fk(fixture, fixture.start);
+  target.block<3, 1>(0, 3) += 0.15 * kY;
+  const auto retreat =
+      computer.compute(request(fixture, linear_to(target), fixture.start, slow, {}));
+  ASSERT_TRUE(retreat.ok()) << ErrorJson(retreat.error());
+  Eigen::VectorXd goal = end_of(retreat.value());
+  goal[0] -= 0.6;
+  goal[1] += 0.3;
+  const auto moves = plan_moves(
+      computer, fixture, fixture.start, {linear_to(target), slow, {}},
+      {joint_to(fixture, goal), fast, {}}, 0.05);
+  ASSERT_TRUE(moves);
+  const auto corner = join(computer, fixture, moves->input);
+  ASSERT_TRUE(corner);
+  const auto s = samples(fixture, corner->joined, corner->split.cut_s, corner->rejoin_s);
+  const auto v = tcp_speeds(s);
+  const double b_speed = v.back();
+  ASSERT_GT(b_speed, 2.0 * v.front()) << speeds_text(s, v);
+  const auto &shares = corner->split.b_share;
+  const auto first = static_cast<double>(
+      std::find_if(shares.begin(), shares.end(), [](double x) { return x > 0.0; }) -
+      shares.begin());
+  const double from = corner->split.cut_s + first / static_cast<double>(shares.size() - 1U) *
+                                                (corner->split.rejoin_s - corner->split.cut_s);
+  // Speed over 30 ms steps (3 knots), so a knot's own ripple does not count.
+  const auto step = static_cast<std::size_t>(std::lround(0.03 / kStep));
+  double steepest = 0.0;
+  for (std::size_t k = step; k < v.size(); ++k)
+    steepest = std::max(steepest, (v[k] - v[k - step]) / (s[k].t - s[k - step].t));
+  const double gentle = 1.5 * (b_speed - v.front()) / (corner->split.rejoin_s - from);
+  // The TCP travel per joint travel varies along the corner, so the TCP speed
+  // is not the ramp's exact shape; squeezed, it is about four times as steep.
+  EXPECT_LE(steepest, 2.0 * gentle) << "gentle " << gentle << speeds_text(s, v);
 }
 
 // -- 5. Continuity -----------------------------------------------------------
@@ -1055,6 +1109,35 @@ TEST(BlendCornerTest, AcceleratingAAtTheCutNeverExceedsTheFasterMove) {
     for (std::size_t k = 0U; k < v.size(); ++k)
       EXPECT_LE(v[k], bound)
           << "t=" << s[k].t << " vA=" << v_a << " vB=" << v_b << speeds_text(s, v);
+  }
+}
+
+// Joint moves in which some joints stay still: their zero rates times a
+// slowing path rate are -0.0, which prepared data refuses. The planner's
+// output never carries it, so the blend can be sent.
+TEST(BlendCornerTest, JointsThatStayStillLeaveNoNegativeZero) {
+  auto fixture = make_fixture();
+  RoboPlanCandidateComputer computer(fixture.scene, fixture.binding, {0x1234U, 65'536U, 0.01});
+  const SpeedProfileDTO speed{0.4, 0.4, 1.0};
+  Eigen::VectorXd first = fixture.start, second = fixture.start;
+  first[0] += 0.5;
+  first[1] += 0.185;
+  second[0] += 1.0;
+  second[1] += 0.385;
+  const auto moves =
+      plan_moves(computer, fixture, fixture.start, {joint_to(fixture, first), speed},
+                 {joint_to(fixture, second), speed}, 0.06);
+  ASSERT_TRUE(moves);
+  const auto corner = join(computer, fixture, moves->input);
+  ASSERT_TRUE(corner);
+  for (const auto *trajectory : {&moves->active, &moves->successor, &corner->joined}) {
+    for (const auto &point : trajectory->waypoints)
+      for (const auto *row :
+           {&point.positions_rad, &point.velocities_rad_s, &point.accelerations_rad_s2})
+        for (const double value : *row)
+          EXPECT_FALSE(value == 0.0 && std::signbit(value)) << "t=" << point.time_from_start_s;
+    const auto encoded = EncodePreparedTrajectory(*trajectory);
+    EXPECT_TRUE(encoded.ok()) << ErrorJson(encoded.error());
   }
 }
 

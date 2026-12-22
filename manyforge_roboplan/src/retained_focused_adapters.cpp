@@ -533,10 +533,10 @@ RoboPlanTrajectoryValidator::validate_non_collision(
         trajectory.waypoints.front().time_from_start_s != 0.0 ||
         !std::isfinite(prefix.max_tcp_linear_speed_mps) ||
         !(prefix.max_tcp_linear_speed_mps > 0.0) ||
-        (prefix.cap_end_time_s &&
-         (!std::isfinite(*prefix.cap_end_time_s) ||
-          !(*prefix.cap_end_time_s > prefix.end_time_s) ||
-          !(*prefix.cap_end_time_s < duration))) ||
+        prefix.successor_share.size() == 1U ||
+        prefix.successor_share.size() > trajectory.waypoints.size() ||
+        !std::ranges::all_of(prefix.successor_share,
+                             [](double share) { return share >= 0.0 && share <= 1.0; }) ||
         !(options.max_tcp_linear_speed_mps > 0.0) || prefix.tcp_frame.empty() ||
         prefix.base_frame.empty() || options.tcp_frame.empty() ||
         options.base_frame.empty()) {
@@ -844,18 +844,24 @@ RoboPlanTrajectoryValidator::validate_non_collision(
         double segment_duration_s{};
         const std::string *frame{};
         const std::string *frame_role_id{};
+        double limit{};
       };
       SpeedPeak whole;
       SpeedPeak prefix;
-      // A blend's approach half after the cut: the prefix's cap up to the
-      // corner middle (cap_end_time_s), in the successor's frames.
-      SpeedPeak approach;
+      // A blend's corner after the cut: the cap mixed from the prefix's to the
+      // successor's (successor_share), in the successor's frames. Its segment
+      // nearest to, or furthest over, its own cap.
+      SpeedPeak corner;
+      double corner_speed = 0.0;
       SpeedPeak future;
-      const double cap_end =
-          options.retained_prefix
-              ? options.retained_prefix->cap_end_time_s.value_or(
-                    options.retained_prefix->end_time_s)
-              : 0.0;
+      std::size_t cut_index = 0U;
+      const auto corner_cap = [&](std::size_t knot) {
+        const auto &retained = *options.retained_prefix;
+        const double share = retained.successor_share[knot - cut_index];
+        return retained.max_tcp_linear_speed_mps +
+               share * (options.max_tcp_linear_speed_mps -
+                        retained.max_tcp_linear_speed_mps);
+      };
       std::vector<Eigen::VectorXd> full_positions;
       full_positions.reserve(trajectory.waypoints.size());
       for (const auto &waypoint : trajectory.waypoints) {
@@ -903,19 +909,31 @@ RoboPlanTrajectoryValidator::validate_non_collision(
           if (moving_metrics && !std::isfinite(speed)) {
             return invalid_request(core::ErrorReason::tcp_speed_validation_nonfinite);
           }
-          const SpeedPeak sample{speed, waypoint_index - 1, duration, &frame,
-                                 &frame_role_id};
+          SpeedPeak sample{speed, waypoint_index - 1, duration, &frame,
+                           &frame_role_id};
           if (speed > whole.speed || whole.frame == nullptr)
             whole = sample;
           if (moving_metrics) {
-            auto &piece = prefix_point                            ? prefix
-                          : waypoint.time_from_start_s <= cap_end ? approach
-                                                                  : future;
-            if (speed > piece.speed || piece.frame == nullptr)
-              piece = sample;
+            if (!prefix_point &&
+                waypoint_index - cut_index <
+                    options.retained_prefix->successor_share.size()) {
+              sample.limit = std::max(corner_cap(waypoint_index - 1),
+                                      corner_cap(waypoint_index));
+              corner_speed = std::max(corner_speed, speed);
+              if (corner.frame == nullptr ||
+                  speed - sample.limit > corner.speed - corner.limit)
+                corner = sample;
+            } else {
+              auto &piece = prefix_point ? prefix : future;
+              if (speed > piece.speed || piece.frame == nullptr)
+                piece = sample;
+            }
           }
         }
         previous_position = tcp_position;
+        if (options.retained_prefix &&
+            waypoint.time_from_start_s == options.retained_prefix->end_time_s)
+          cut_index = waypoint_index;
         if (options.retained_prefix &&
             waypoint.time_from_start_s == options.retained_prefix->end_time_s &&
             (options.retained_prefix->tcp_frame != options.tcp_frame ||
@@ -937,7 +955,7 @@ RoboPlanTrajectoryValidator::validate_non_collision(
         moving_metrics->unchanged_prefix.peak_tcp_linear_speed_mps =
             prefix.speed;
         moving_metrics->changed_future.peak_tcp_linear_speed_mps =
-            std::max(approach.speed, future.speed);
+            std::max(corner_speed, future.speed);
       }
       SpeedPeak measured = whole;
       double speed_limit = options.max_tcp_linear_speed_mps;
@@ -951,11 +969,9 @@ RoboPlanTrajectoryValidator::validate_non_collision(
           speed_limit = options.retained_prefix->max_tcp_linear_speed_mps;
           measured_tcp_frame = options.retained_prefix->tcp_frame;
           measured_base_frame = options.retained_prefix->base_frame;
-        } else if (approach.speed >
-                   options.retained_prefix->max_tcp_linear_speed_mps +
-                       kLimitTolerance) {
-          measured = approach;
-          speed_limit = options.retained_prefix->max_tcp_linear_speed_mps;
+        } else if (corner.speed > corner.limit + kLimitTolerance) {
+          measured = corner;
+          speed_limit = corner.limit;
         } else {
           measured = future;
         }

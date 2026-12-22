@@ -1,6 +1,6 @@
 {
   "component": "manyforge.program_runner",
-  "event_id": "event-a04e08ac720d02810f4008a1f9f6151b",
+  "event_id": "event-e552359540386738c7d456073269a85c",
   "event_type": "program_flight_recorder",
   "occurred_at_ns": "106000000000",
   "occurred_at_wall": "2026-11-18T11:08:26.000000000Z",
@@ -117,7 +117,7 @@
         "error": {
           "code": "program_node_failed",
           "details": {},
-          "producer": "",
+          "producer": "program_runner",
           "reason": "condition_false",
           "reference": {
             "sequence": 1,
@@ -143,7 +143,7 @@
         "error": {
           "code": "program_node_failed",
           "details": {},
-          "producer": "",
+          "producer": "program_runner",
           "reason": "condition_false",
           "reference": {
             "sequence": 2,
@@ -186,7 +186,7 @@
         "error": {
           "code": "program_node_interrupted",
           "details": {},
-          "producer": "",
+          "producer": "program_runner",
           "reference": {
             "sequence": 3,
             "writer_epoch": 7

@@ -755,7 +755,6 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::TranslateStopStageImpl
       wall_started + std::chrono::nanoseconds(std::max<Duration>(0, terminal_remaining)));
   if (budget.stop_ingress_age_ns)
     run.stop_ingress_at = started - *budget.stop_ingress_age_ns;
-  if (run.lane.supports_scheduled_replacement) run.lane.experiment.release_timer = true;
   // The lane's hard stop is the controlled hard stop (level 3) with the
   // cancel (level 4) as its floor; a controller-goal cancel is level 4 itself.
   if (!controlled) return RunHardStage(run, software_hard);
@@ -1606,36 +1605,39 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunFastSpringBack(
                            scheduled_start.controller_offset_s, frozen_factor, cancel_slot);
 }
 
-// EXPERIMENTAL release timer: hold before the send through the stage's own
-// cancellable wait (no lock held, no port call). The ceiling is the existing
-// Stop deadline, terminal deadline and lead-in acceptance window
-// (`FinishReplacement`), all from the same `dispatched_at`. A release beyond it
-// is not held; cancellation or stale state during the hold ends the stage as
-// in any other wait; a wake past the ceiling (oversleep) sends nothing and is
-// refused as the existing lead-in budget refusal, before any effect.
+// The release timer: hold before the send through the stage's own cancellable
+// wait (no lock held, no port call). The last send is the one of every scheduled
+// replacement (`scheduled_replacement_times`), within the existing Stop
+// deadline, terminal deadline and lead-in acceptance window
+// (`FinishReplacement`), all from the same `dispatched_at`. A release already
+// passed is sent at once. Cancellation or stale state during the hold ends the
+// stage as in any other wait; past the last send nothing is sent, refused as
+// the existing lead-in budget refusal, before any effect.
 std::optional<ParticipantStopStageResultDTO> ParticipantStopStageHelper::HoldForRelease(
     Run& run, StopReplacementStartDTO& start, const TimePoint dispatched_at,
     const TimePoint stop_deadline, const ReplacementMode mode) {
-  if (!start.scheduled) return std::nullopt;
+  const auto scheduled = scheduled_replacement_times(start, run.lane);
+  if (!scheduled) return std::nullopt;
   const auto period_ns = static_cast<Duration>(1e9 / run.lane.controller_update_rate_hz);
-  const auto ceiling = std::min({stop_deadline, run.terminal_deadline, dispatched_at +
+  const auto latest_send_ns = std::min({scheduled->latest_send_ns, stop_deadline,
+      run.terminal_deadline, dispatched_at +
       static_cast<Duration>(*config_.replacement_start_allowance_s * 1e9) + period_ns});
-  const auto until = plan_replacement_release(start, clock_, ceiling);
-  if (!until) {
+  if (const auto until = plan_replacement_release(start, clock_, latest_send_ns)) {
+    (void)Await(run, *until, [] { return false; });
+  } else if (start.scheduled->experiment->release_hold == ExecutionReleaseHold::kDeadline) {
     run.mode_not_carried_out = true;
     return Fail(
         run, stage_error(replacement_reason(mode, ReplacementFailure::kStopDeltaBudgetExceeded)));
   }
-  (void)Await(run, *until, [] { return false; });
   if (run.cancellation.stop_requested()) return superseded_result(run.stage);
   if (run.stale_state_error) {
     return Fail(run, stage_error(ErrorReason::release_hold_ended));
   }
-  if (const auto woke = clock_.now(); woke > std::min(ceiling, *until + period_ns / 2)) {
+  if (const auto now = clock_.now(); now > latest_send_ns) {
     run.mode_not_carried_out = true;
     StopFailedDetails details;
     details.recommended_disposition = RecommendedDisposition::hard_stop;
-    details.release_overslept_ns = woke - *until;
+    details.release_overslept_ns = now - *start.scheduled->experiment->release_local_ns;
     return Fail(run,
                 stage_error(replacement_reason(mode, ReplacementFailure::kStopDeltaBudgetExceeded),
                             std::move(details)));

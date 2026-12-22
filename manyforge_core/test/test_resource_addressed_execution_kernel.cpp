@@ -22501,6 +22501,13 @@ TEST(ResourceAddressedExecutionKernelTest,
   EXPECT_EQ(stopping.value().state, OperationStateKind::kStopping);
   ASSERT_TRUE(stopping.value().preemption);
   EXPECT_EQ(stopping.value().preemption->by.operation_id, candidate.value().operation_id);
+  // It only gives way to the other motion: no Stop for the operator to see.
+  const auto giving_way = kernel.get_program_execution_scope(ProgramRunNumber(1U));
+  ASSERT_TRUE(giving_way.ok()) << ErrorJson(giving_way.error());
+  ASSERT_EQ(giving_way.value().held_nodes.size(), 1U);
+  EXPECT_EQ(giving_way.value().held_nodes.front().state, ProgramNodeHoldStateDTO::kStopping);
+  EXPECT_EQ(giving_way.value().ending_nodes,
+            std::vector<std::uint32_t>{giving_way.value().held_nodes.front().node_index});
   returning.Release();
   ASSERT_TRUE(wait_until([&] {
     static_cast<void>(kernel.reconcile_subordinate_state());
@@ -23002,16 +23009,19 @@ TEST(ResourceAddressedExecutionKernelTest, BlendAcceptanceOrdersStopAndDoesNotPr
       EXPECT_FALSE(engine.replacement_request->replacement->blend_token);
       continue;
     }
-    if (race == Race::kDisarm || race == Race::kValueChanged || race == Race::kStopFirst ||
-        race == Race::kScale) {
+    if (race == Race::kScale) {
+      // A speed change never withdraws the armed blend; B then runs with it.
+      ASSERT_TRUE(kernel->set_runtime_scale_control(
+          runtime_scale_control_request("blend.speed", 0U, 0.4)).ok());
+      EXPECT_EQ(token->state(), ExecutionDispatchToken::State::kReserved);
+      EXPECT_EQ(kernel->blend_disposition(successor, token), BlendDisposition::kWaiting);
+    }
+    if (race == Race::kDisarm || race == Race::kValueChanged || race == Race::kStopFirst) {
       if (race == Race::kDisarm) {
         (void)token->Fence(ExecutionDispatchToken::FenceReason::kDisarmed);
       } else if (race == Race::kValueChanged) {
         // OD-651: a confirm item missed at B's send (the participant fences).
         (void)token->Fence(ExecutionDispatchToken::FenceReason::kValueChanged);
-      } else if (race == Race::kScale) {
-        ASSERT_TRUE(kernel->set_runtime_scale_control(
-            runtime_scale_control_request("blend.repeat", 0U, 1.0)).ok());
       } else {
         const auto stopped = kernel->stop_all({{TestRequestKey("blend.stop"), "test"}, {}});
         ASSERT_EQ(stopped.covered.size(), 1U);
@@ -23021,8 +23031,8 @@ TEST(ResourceAddressedExecutionKernelTest, BlendAcceptanceOrdersStopAndDoesNotPr
       ASSERT_TRUE(kernel->reconcile_subordinate_state().ok());
       EXPECT_EQ(kernel->blend_disposition(successor, token),
                 race == Race::kDisarm ? BlendDisposition::kDisarmed :
-                race == Race::kValueChanged ? BlendDisposition::kValueChanged :
-                race == Race::kScale ? BlendDisposition::kScaleChanged : BlendDisposition::kStopped);
+                race == Race::kValueChanged ? BlendDisposition::kValueChanged
+                                            : BlendDisposition::kStopped);
       EXPECT_FALSE(kernel->get_operation_state(successor).ok());
       EXPECT_EQ(engine.replacement_owner_commits, 0);
       continue;
@@ -23032,7 +23042,7 @@ TEST(ResourceAddressedExecutionKernelTest, BlendAcceptanceOrdersStopAndDoesNotPr
     ASSERT_TRUE(token->TryAdmit());
     EXPECT_EQ(kernel->blend_disposition(successor, token), BlendDisposition::kWaiting);
     EXPECT_FALSE(kernel->get_operation_state(successor).ok());
-    EXPECT_EQ(token->Fence(ExecutionDispatchToken::FenceReason::kScaleChanged),
+    EXPECT_EQ(token->Fence(ExecutionDispatchToken::FenceReason::kValueChanged),
               ExecutionDispatchToken::State::kAdmitted);
     using Decision = ExecutionDispatchToken::BlendDecision;
     if (race == Race::kUnknown) {
@@ -23205,6 +23215,11 @@ TEST(ResourceAddressedExecutionKernelTest, BlendAcceptanceOrdersStopAndDoesNotPr
     ASSERT_TRUE(active.ok());
     EXPECT_FALSE(active.value().motion_takeover);
     EXPECT_TRUE(active.value().participants.front().prepared_used);
+    if (race == Race::kScale) {
+      const auto speed = kernel->get_runtime_scale(successor);
+      ASSERT_TRUE(speed.ok()) << ErrorJson(speed.error());
+      EXPECT_EQ(speed.value().requested_scale, 0.4);
+    }
     if (waiting && !reversed) {
       EXPECT_FALSE(active.value().preemption);
       expect_loss(successor, "move.1");
@@ -23363,14 +23378,82 @@ TEST(ResourceAddressedExecutionKernelTest, BlendArmedBeforeTheSourcesFirstReport
   }
 }
 
+// A preempt that arrives before its source's first published progress report
+// (the first moments of any motion, a blended one included) waits for that
+// report like a blend, then takes over; it is not refused, which would stop
+// the robot and fail the newcomer. A Stop still ends the waiting newcomer
+// with no effect.
+TEST(ResourceAddressedExecutionKernelTest, PreemptBeforeTheSourcesFirstReportWaitsForIt) {
+  for (const bool stop : {false, true}) {
+    SCOPED_TRACE(stop);
+    FakeClock clock;
+    ManualScheduler scheduler;
+    FakeParticipantEngine engine;
+    FakeOperationJournal journal;
+    engine.supports_motion_replacement = true;
+    auto row = registration(
+        make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular), engine);
+    row.motion_takeover_preparation_budget_s = 1.0;
+    ResourceAddressedExecutionKernelConfig config{kTestApplicationStartId, CellId("cell.test"), 8U};
+    config.manager_liveness_required_set = EmptyManagerLivenessSet();
+    auto kernel = make_uncaptured_kernel({row}, clock, scheduler, journal, std::move(config));
+    ASSERT_TRUE(claim_program_execution(*kernel).ok());
+    ASSERT_TRUE(kernel->register_program_run_capture(takeover_capture({3U, 9U, 5U, 10U})).ok());
+    start_program_motion(*kernel);
+    const auto a = kernel->execute(takeover_intent(0U, "preempt.source"));
+    ASSERT_TRUE(a.ok()) << ErrorJson(a.error());
+    engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+    const auto source = a.value().operation_id;
+
+    engine.replacement_source_awaits_report.store(true);
+    const auto b = kernel->execute(takeover_intent(1U, "preempt.newcomer"));
+    ASSERT_TRUE(b.ok()) << ErrorJson(b.error());
+    const auto newcomer = b.value().operation_id;
+    ASSERT_TRUE(kernel->reconcile_subordinate_state().ok());
+    EXPECT_GE(engine.await_replacement_source_calls.load(), 1);
+    EXPECT_EQ(engine.capture_replacement_source_calls.load(), 0);
+    EXPECT_FALSE(engine.replacement_request);
+    const auto running = kernel->get_operation_state(source);
+    ASSERT_TRUE(running.ok());
+    EXPECT_FALSE(running.value().stop_event_id) << "the source was stopped";
+
+    if (stop) {
+      const auto stopped = kernel->stop_all({{TestRequestKey("preempt.await.stop"), "test"}, {}});
+      ASSERT_FALSE(stopped.covered.empty());
+      ASSERT_TRUE(wait_until([&] {
+        (void)kernel->reconcile_subordinate_state();
+        const auto state = kernel->get_operation_state(newcomer);
+        return state.ok() && terminal(state.value().state);
+      }));
+      EXPECT_EQ(engine.capture_replacement_source_calls.load(), 0);
+      EXPECT_FALSE(engine.replacement_request);
+      EXPECT_EQ(engine.replacement_owner_commits, 0);
+      EXPECT_EQ(kernel->get_operation_state(newcomer).value().state, OperationStateKind::kStopped);
+      continue;
+    }
+
+    engine.emit_replacement_source_reported();
+    ASSERT_TRUE(kernel->reconcile_subordinate_state().ok());
+    EXPECT_EQ(engine.capture_replacement_source_calls.load(), 1);
+    ASSERT_TRUE(engine.replacement_request);
+    ASSERT_TRUE(kernel->reconcile_subordinate_state().ok());
+    engine.replacement_phase.store(PreparedMotionReplacementPhaseDTO::kReadyToCommit);
+    ASSERT_TRUE(kernel->reconcile_subordinate_state().ok());  // the hand-over
+    EXPECT_EQ(engine.replacement_owner_commits, 1);
+    const auto taken = kernel->get_operation_state(newcomer);
+    ASSERT_TRUE(taken.ok());
+    EXPECT_EQ(taken.value().state, OperationStateKind::kExecuting);
+  }
+}
+
 // OD-651 round 2: the fences that compete for an armed blend's token (a
 // confirm miss at B's send, a Stop, a Disarm, a scale change), through the
 // real Kernel to the disposition the host's F13 reads (FinishBlend): in every
 // order, the first winning token transition is the outcome; a later fence
 // neither renames nor admits it, and B never becomes an operation.
 TEST(ResourceAddressedExecutionKernelTest, TheFirstFenceOfAnArmedBlendIsItsDispositionInEveryOrder) {
-  enum class Fence { kValueChanged, kStop, kDisarm, kScale };
-  constexpr Fence kAll[] = {Fence::kValueChanged, Fence::kStop, Fence::kDisarm, Fence::kScale};
+  enum class Fence { kValueChanged, kStop, kDisarm };
+  constexpr Fence kAll[] = {Fence::kValueChanged, Fence::kStop, Fence::kDisarm};
   for (const Fence first : kAll) {
     for (const Fence second : kAll) {
       if (first == second)
@@ -23421,9 +23504,6 @@ TEST(ResourceAddressedExecutionKernelTest, TheFirstFenceOfAnArmedBlendIsItsDispo
           case Fence::kDisarm:
             (void)token->Fence(ExecutionDispatchToken::FenceReason::kDisarmed);
             break;
-          case Fence::kScale:
-            (void)kernel->set_runtime_scale_control(runtime_scale_control_request("blend.repeat", 0U, 1.0));
-            break;
           case Fence::kStop:
             (void)kernel->stop_all({{TestRequestKey("blend.stop." + std::to_string(++stops)), "test"}, {}});
             break;
@@ -23436,8 +23516,7 @@ TEST(ResourceAddressedExecutionKernelTest, TheFirstFenceOfAnArmedBlendIsItsDispo
       ASSERT_TRUE(kernel->reconcile_subordinate_state().ok());
       EXPECT_EQ(kernel->blend_disposition(successor, token),
                 first == Fence::kValueChanged ? BlendDisposition::kValueChanged :
-                first == Fence::kDisarm ? BlendDisposition::kDisarmed :
-                first == Fence::kScale ? BlendDisposition::kScaleChanged : BlendDisposition::kStopped);
+                first == Fence::kDisarm ? BlendDisposition::kDisarmed : BlendDisposition::kStopped);
       EXPECT_FALSE(kernel->get_operation_state(successor).ok());
       EXPECT_EQ(engine.replacement_owner_commits, 0);
     }
@@ -25793,6 +25872,74 @@ TEST(ResourceAddressedExecutionKernelTest,
       fixture.kernel->get_operation_recovery_assessment(accepted.value().operation_id);
   ASSERT_TRUE(recovery.ok()) << ErrorJson(recovery.error());
   EXPECT_EQ(recovery.value().assessment.recovery_class, RecoveryClass::kOrdinaryProgramStop);
+}
+
+// A move that ends on its own signal is stopping for the Kernel's own checks,
+// and named as only ending, so the operator sees it running. Any other Stop
+// that covers it, one that holds its node or not, ends that.
+TEST(ResourceAddressedExecutionKernelTest,
+     AMoveEndingOnItsSignalIsNamedEndingUntilAnotherStopCoversIt) {
+  enum class Cover { kNone, kStopAll, kOperation };
+  for (const auto cover : {Cover::kNone, Cover::kStopAll, Cover::kOperation}) {
+    SCOPED_TRACE(static_cast<int>(cover));
+    IoRuleIntegrationFixture fixture;
+    ASSERT_TRUE(fixture.Publish(1, false).ok());
+    HeldSettlementCall ending;
+    fixture.engine.translate_stop_stage_hook = ending.Blocker();
+    const auto accepted = fixture.kernel->execute(fixture.Intent());
+    ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+    const auto& operation = accepted.value().operation_id;
+    ASSERT_TRUE(fixture.Registered(operation));
+    const auto scope = [&] {
+      auto read = fixture.kernel->get_program_execution_scope(ProgramRunNumber(1U));
+      if (!read.ok()) throw std::logic_error(ErrorJson(read.error()));
+      return std::move(read.value());
+    };
+    const auto stopping = [](const ProgramExecutionScopeStateDTO& read) {
+      std::vector<std::uint32_t> nodes;
+      for (const auto& node : read.held_nodes)
+        if (node.state == ProgramNodeHoldStateDTO::kStopping) nodes.push_back(node.node_index);
+      return nodes;
+    };
+    EXPECT_TRUE(scope().ending_nodes.empty());
+    ASSERT_TRUE(fixture.Publish(2, true).ok());
+    ASSERT_TRUE(fixture.kernel->ProcessIoRuleEvidence().ok());
+    ASSERT_TRUE(ending.Entered());
+    const auto own_end = scope();
+    ASSERT_EQ(stopping(own_end).size(), 1U);
+    EXPECT_EQ(own_end.ending_nodes, stopping(own_end));
+    // The speed stays open and is the next motion's: this one takes no step.
+    const auto scale_steps = fixture.engine.runtime_scale_calls.load();
+    const auto speed = fixture.kernel->set_runtime_scale_control(
+        runtime_scale_control_request("speed.while.ending", 0U, 0.4));
+    ASSERT_TRUE(speed.ok()) << ErrorJson(speed.error());
+    const auto open = fixture.kernel->get_runtime_scale_control(runtime_scale_control_selector());
+    ASSERT_TRUE(open.ok());
+    EXPECT_FALSE(open.value().frozen);
+    EXPECT_DOUBLE_EQ(open.value().requested_scale, 0.4);
+    EXPECT_EQ(fixture.engine.runtime_scale_calls.load(), scale_steps);
+    if (cover == Cover::kStopAll) {
+      static_cast<void>(fixture.kernel->stop_all(full_stop_request("cover.stop_all")));
+    } else if (cover == Cover::kOperation) {
+      const auto state = fixture.kernel->get_operation_state(operation);
+      ASSERT_TRUE(state.ok());
+      static_cast<void>(fixture.kernel->stop(
+          stop_request("cover.operation", accepted.value(),
+                       state.value().operation_revision.value())));
+    }
+    if (cover != Cover::kNone) {
+      const auto covered = scope();
+      EXPECT_EQ(stopping(covered), stopping(own_end));
+      EXPECT_TRUE(covered.ending_nodes.empty());
+      const auto closed =
+          fixture.kernel->get_runtime_scale_control(runtime_scale_control_selector());
+      ASSERT_TRUE(closed.ok());
+      EXPECT_TRUE(closed.value().frozen);
+    }
+    ending.Release();
+    ASSERT_TRUE(wait_until([&] { return fixture.Certified(operation); }));
+    EXPECT_TRUE(scope().ending_nodes.empty());
+  }
 }
 
 TEST(ResourceAddressedExecutionKernelTest,

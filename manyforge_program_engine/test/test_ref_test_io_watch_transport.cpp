@@ -71,7 +71,7 @@ TEST(IoWatchTransportReference, WatchCommandsSendTheRequestAndTheExactToken) {
            {"scope", Obj({{"program_run_id", Int(1)},
                           {"node", Obj({{"node_instance_id", Text("wait")}, {"node_attempt_id", Int(1)}})}})}});
   const RequestRef watch = context.LastRef();
-  ASSERT_TRUE(JudgeAct(*action, context, AcceptedOf(context, watch, {{"registration", registration}})).running());
+  ASSERT_TRUE(JudgeAct(*action, context, AcceptedOf(context, watch, {{"registration", registration}, {"matched_when_armed", Flag(false)}})).running());
   EXPECT_TRUE(JudgeAct(*action, context, FactOf(watch, "watch_matched", {{"matched_sample", CanonicalValue()}, {"observation", CanonicalValue()}})).succeeded());
   ASSERT_EQ(rig.after.requests.size(), 1U);
   EXPECT_EQ(rig.after.requests[0].command, "release_io_watch");
@@ -96,7 +96,7 @@ TEST(IoWatchTransportReference, RegistrationEchoIsNotCompared) {
            {"scope", Obj({{"program_run_id", Int(1)},
                           {"node", Obj({{"node_instance_id", Text("wait")}, {"node_attempt_id", Int(2)}})}})}});
   const RequestRef watch = context.LastRef();
-  ASSERT_TRUE(JudgeAct(*action, context, AcceptedOf(context, watch, {{"registration", echoed}})).running());
+  ASSERT_TRUE(JudgeAct(*action, context, AcceptedOf(context, watch, {{"registration", echoed}, {"matched_when_armed", Flag(false)}})).running());
   EXPECT_TRUE(JudgeAct(*action, context, FactOf(watch, "watch_matched", {{"matched_sample", CanonicalValue()}, {"observation", CanonicalValue()}})).succeeded());
   ASSERT_EQ(rig.after.requests.size(), 1U);
   EXPECT_EQ(Member(rig.after.requests[0].members, "registration"), echoed);
@@ -122,11 +122,11 @@ TEST(IoWatchTransportReference, HostErrorEnvelopesKeepTheirCodeAndReason) {
                               {"details", Obj({})},
                               {"producer", Text("kernel")}})}}));
   ASSERT_TRUE(refused.failed());
-  // OD-531 / OD-517 E-1: the wait's own code (the engine's, no producer);
+  // OD-531 / OD-517 E-1: the wait's own code (the engine's);
   // the host's envelope as its cause: its code, its reason and its producer
   // (a cause carries no details, OD-547 (3)).
   EXPECT_EQ(refused.failure()->code(), "io_wait_refused");
-  EXPECT_EQ(refused.failure()->producer(), "");
+  EXPECT_EQ(refused.failure()->producer(), kEngineProducer);
   const auto *cause = refused.failure()->cause();
   ASSERT_NE(cause, nullptr);
   EXPECT_EQ(cause->code()->string_view(), "stale_generation");

@@ -94,6 +94,12 @@ def test_settle_checks_follow_the_expectation() -> None:
     # The move completed before the Stop landed: the not-entered run state.
     done = _seen("running", {"move_to_rest": "success"}, {"lite6_arm": "held"})
     assert all(c.outcome == "pass" for c in sm.settle_checks(cell, done))
+    # It completed and the Stop landed on the next move: a held node's state,
+    # or still running when that move was held before it started (OD-440).
+    after = {"move_to_rest": "success", "move_to_pick_approach": "held"}
+    for state, outcome in (("intervention_required", "pass"), ("running", "pass"), ("halted", "fail")):
+        checks = sm.settle_checks(cell, _seen(state, after, {"lite6_arm": "held"}))
+        assert next(c.outcome for c in checks if c.name == "run_state") == outcome
     moving = _seen("running", {"move_to_rest": "running"}, {"lite6_arm": "stopping"}, {"move_to_rest": "executing"})
     failed = {c.name for c in sm.settle_checks(cell, moving) if c.outcome == "fail"}
     assert failed == {"run_state", "status:move_to_rest", "no_group_stopping", "robot_stopped"}
@@ -411,6 +417,8 @@ class FakeCell:
         # Fail the Reset that ends this run (a broken cell state).
         self.fail_reset_of_run: int | None = None
         self.failure: dict[str, Any] | None = None
+        # The recovery actions refused because the offer had just changed.
+        self.stale_offers = 0
 
     def event(self, kind: str, rn: int | None, op: int | None, payload: dict[str, Any]) -> None:
         self.events.append({"sequence": len(self.events) + 1, "application_start_id": START,
@@ -515,6 +523,9 @@ class FakeCell:
             return 200, self.row(body, "reset")
         if path == "/api/cycle/recovery-actions":
             run = self.run
+            if self.stale_offers > 0:
+                self.stale_offers -= 1
+                return 200, self.row(body, "recovery_action", "cycle_recovery_offer_stale")
             if run.continue_disabled > 0:
                 return 200, self.row(body, "recovery_action", "failure_pause_containment_unconfirmed")
             run.offer = None
@@ -614,6 +625,14 @@ def test_one_pass_over_a_fake_workbench(fake: Any, tmp_path: Path, monkeypatch: 
     summary = json.loads((tmp_path / "summary.json").read_text())
     assert summary["machine"] == "fake" and summary["commit"] == "abc123"
     assert "stop:lite6_arm@joint_move" in (tmp_path / "summary.txt").read_text()
+
+
+def test_a_continue_on_a_changed_offer_is_sent_again(fake: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake.stale_offers = 1
+    monkeypatch.setattr(sm, "POLL_S", 0.0)
+    assert sm.main(["--base-url", fake.url, "--out", str(tmp_path), "--no-load",
+                    "--cells", "stop:lite6_arm@joint_move"]) == 0
+    assert fake.refusals == [("recovery_action", "cycle_recovery_offer_stale")]
 
 
 def test_resume_never_offered_is_recorded(fake: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

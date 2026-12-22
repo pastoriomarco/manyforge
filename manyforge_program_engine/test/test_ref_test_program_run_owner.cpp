@@ -661,6 +661,34 @@ TEST(RunOwnerReference, TheProgramsOwnStopFailsIntoTheTreeWithItsCause) {
     const CanonicalValue::Object status = rig.owner->StatusObject();
     EXPECT_EQ(Member(status, "reason_code"), CanonicalValue()) << cleanup;
     EXPECT_EQ(Member(Member(status, "error").as_object(), "code"), Text("interrupt_fault")) << cleanup;
+    EXPECT_EQ(Member(Member(status, "error").as_object(), "producer"), Text(std::string(kEngineProducer))) << cleanup;
+  }
+}
+
+// Every published error names its producer: a client refuses one without.
+TEST(RunOwnerReference, TheEnginesOwnErrorsNameTheEngine) {
+  EXPECT_EQ(TypedError::Make(core::error_codes::kProgramTreeFailed).producer(), kEngineProducer);
+  EXPECT_EQ(TypedError::Make(core::error_codes::kProgramTreeFailed, std::nullopt, {.producer = "kernel"}).producer(),
+            "kernel");
+}
+
+// The Stop's facts can arrive before the motion's result: the node is not
+// failed until the result says that the Stop did not end it by its own
+// condition or for another motion.
+TEST(RunOwnerReference, AStopThatIsNotTheOperatorsIsJudgedOnlyWithTheMotionsResult) {
+  for (const bool condition : {true, false}) {
+    OwnerRig rig;
+    Decided(rig, rig.Submit("arm_move"), "ordinary_program_stop");
+    EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "running") << condition;
+    rig.Result(rig.Submit("arm_move"),
+               condition ? CanonicalValue::Object{{"outcome", Text("succeeded")}, {"ended_by", Text("condition")}}
+                         : InterruptedBy("interrupt_fault"));
+    AnswerCloses(rig);
+    EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), condition ? "succeeded" : "failed") << condition;
+    // The facts repeated after the result change nothing.
+    Decided(rig, rig.Submit("arm_move"), "ordinary_program_stop");
+    EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), condition ? "succeeded" : "failed") << condition;
+    EXPECT_TRUE(rig.owner->Offers().empty()) << condition;
   }
 }
 

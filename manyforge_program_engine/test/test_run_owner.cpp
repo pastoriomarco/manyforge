@@ -130,6 +130,8 @@ TEST(StopOutcomeOwner, EarlyOperatorClassDoesNotTurnAProgramStopIntoAHold) {
   EXPECT_EQ(rig.Hold("arm_move"), nullptr);
   EXPECT_NE(rig.owner->NodeStatuses().at("arm_move"), "failed");
   rig.Assessment(submit, "stopped", "ordinary_program_stop");
+  EXPECT_NE(rig.owner->NodeStatuses().at("arm_move"), "failed");  // its result decides
+  rig.Result(submit, {{"outcome", Text("interrupted")}});
   EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "failed");
   EXPECT_EQ(rig.Hold("arm_move"), nullptr);
   EXPECT_TRUE(rig.owner->Offers().empty());
@@ -162,6 +164,7 @@ TEST(StopOutcomeOwner, AProgramStopFailsTheNodeAndItIsNotHeld) {
   OwnerRig rig;
   rig.Scope({"arm_move"}, {}, 2U);
   rig.Assessment(rig.Submit("arm_move"), "stopped", "ordinary_program_stop");
+  rig.Result(rig.Submit("arm_move"), {{"outcome", Text("interrupted")}});
   // The FAIL record: the node failed, no hold, no offer.
   EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "failed");
   EXPECT_EQ(rig.Hold("arm_move"), nullptr);
@@ -2087,6 +2090,33 @@ TEST(RunStatus, ANodeAStopIsEndingIsStoppingUntilItsStoppedOperationIsReported) 
   arm = GroupRow(rig, "arm");
   EXPECT_EQ(Member(arm, "state"), Text("held"));
   EXPECT_EQ(rig.Sent("check_program_node_motion_attention").size(), 1U);  // the Resume went on
+}
+
+// A move that only ends normally (on its own signal, or giving way to another
+// motion) is shown as running, its groups too; a Stop that covers it shows
+// `stopping` at once, with the same nodes stopping.
+TEST(RunStatus, AMoveEndingNormallyIsShownRunningUntilAStopCoversIt) {
+  OwnerRig rig;
+  const auto ends = [&rig](const bool normally, const std::uint64_t revision) {
+    rig.Scope({}, {"arm_move"}, revision, "none", {}, {}, {}, std::nullopt,
+              normally ? std::set<std::string>{"arm_move"} : std::set<std::string>{});
+  };
+  const auto shows = [&rig](const std::string &shown) {
+    EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), shown);
+    EXPECT_EQ(Member(Member(rig.owner->StatusObject(), "node_statuses").as_object(), "arm_move"), Text(shown));
+    EXPECT_EQ(rig.owner->Groups().at("arm").state, shown);
+    for (const char *group : {"arm", "all"}) {
+      const Object row = GroupRow(rig, group);
+      EXPECT_EQ(Member(row, "state"), Text(shown)) << group;
+      EXPECT_EQ(Member(row, "stop_allowed"), CanonicalValue(true)) << group;
+      EXPECT_EQ(Member(row, "resume_allowed"), CanonicalValue(false)) << group;
+    }
+  };
+  ends(true, 2U);
+  shows("running");
+  EXPECT_EQ(Member(GroupRow(rig, "arm"), "held_node_count"), IntegerValue(0));
+  ends(false, 2U);
+  shows("stopping");
 }
 
 // OD-447: a stopping node's own result ends `stopping` too (it completed

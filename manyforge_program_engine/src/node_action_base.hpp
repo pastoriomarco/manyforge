@@ -188,8 +188,8 @@ void KeepError(TypedCopy<link::LinkError> &into, const link::LinkError *error);
 [[nodiscard]] std::optional<double> NumberOf(const CanonicalValue *value);
 [[nodiscard]] std::optional<bool> BoolOf(const CanonicalValue *value);
 
-/// The engine's own failure without members (no producer: the engine's own,
-/// S2b ruling 8), `reason` when given, `parts`' cause or outside text.
+/// The engine's own failure without members
+/// (S2b ruling 8), `reason` when given, `parts`' cause or outside text.
 [[nodiscard]] NodeFailure Failure(std::string_view code, std::optional<ErrorReason> reason = std::nullopt,
                                   const ErrorParts &parts = {});
 /// A plain FAILURE (the runner's `program_node_failed`,

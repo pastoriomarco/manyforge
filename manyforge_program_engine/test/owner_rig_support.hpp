@@ -466,7 +466,8 @@ struct OwnerRig {
              const std::set<std::string> &faulted = {},
              const std::map<std::string, std::string> &program_held = {},
              const std::set<std::string> &ready = {},
-             const std::optional<std::int64_t> last_stop_event = std::nullopt) {
+             const std::optional<std::int64_t> last_stop_event = std::nullopt,
+             const std::set<std::string> &ending = {}) {
     const std::vector<std::string> &order = this->nodes;  // F3's node indices (S2.8: with free_move)
     const auto indices = [&order](const std::set<std::string> &nodes) {
       CanonicalValue::Array out;
@@ -482,13 +483,16 @@ struct OwnerRig {
     CanonicalValue::Array pairs;
     for (const auto &[held_node, by] : program_held)
       pairs.push_back(CanonicalValue(CanonicalValue::Array{index(held_node), index(by)}));
+    Object scope{{"hold_revision", IntegerValue(static_cast<std::int64_t>(revision))},
+                 {"held_node_indices", indices(held)},
+                 {"stopping_node_indices", indices(stopping)},
+                 {"faulted_node_indices", indices(faulted)},
+                 {"ready_node_indices", indices(ready)},
+                 {"program_held_nodes", CanonicalValue(std::move(pairs))}};
+    if (!ending.empty())
+      scope.emplace_back("ending_node_indices", indices(ending));
     PostFact(engine, "run_scope", {{"program_run_id", IntegerValue(7)}},
-                    {{"scope", Obj({{"hold_revision", IntegerValue(static_cast<std::int64_t>(revision))},
-                                    {"held_node_indices", indices(held)},
-                                    {"stopping_node_indices", indices(stopping)},
-                                    {"faulted_node_indices", indices(faulted)},
-                                    {"ready_node_indices", indices(ready)},
-                                    {"program_held_nodes", CanonicalValue(std::move(pairs))}})},
+                    {{"scope", CanonicalValue(std::move(scope))},
                      {"program_run_hold", Obj({{"frozen", Text(frozen)}})},
                      // The newest Stop event (F3; OD-455's one save per event).
                      {"last_stop_event_id",

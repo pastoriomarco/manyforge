@@ -78,6 +78,8 @@ struct World final {
     executor.add_node(client_node);
     executor.add_node(server_node);
     spinner = std::thread([this] { executor.spin(); });
+    // cancel() before spin() has started is overwritten by spin().
+    while (!executor.is_spinning()) std::this_thread::yield();
     if (serve) {
       // The services' own clients see the servers on the same node graph.
       EXPECT_TRUE(client_node->create_client<Call>(ns + "/clean_error")->wait_for_service(10s));

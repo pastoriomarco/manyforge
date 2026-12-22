@@ -1385,6 +1385,18 @@ struct StopStaticFacts final {
   return MakeError(code, ErrorReason::subordinate_terminal_error);
 }
 
+/// The initial status of an operation seeded with `scale` (initial_scale_status).
+inline void reseed_runtime_scale_status(std::optional<RuntimeScaleStatusDTO>& status,
+                                        const double scale) {
+  if (!status.has_value()) return;
+  status->requested_scale = scale;
+  status->effective_scale = scale;
+  for (auto& participant : status->participants) {
+    participant.commanded_scale = scale;
+    participant.applied_scale = scale;
+  }
+}
+
 [[nodiscard]] inline RuntimeScaleParticipantStatusDTO initial_scale_status(
     const ResolvedRuntimeScaleCommandDTO& command, const RuntimeEpoch& provider_epoch) {
   return {command.participant_id,
@@ -1725,6 +1737,9 @@ struct StopParticipantWork final {
   /// takeover fallback waiting for this event, and each pass wakes the
   /// takeover.
   bool takeover_stop{};
+  /// Only the move's own normal end stops it (`StopRequest::ends_move`); any
+  /// other Stop that covers the attempt clears it.
+  bool ends_move{};
   /// A `kStopFailedHalt` started this attempt: its failure raises no further
   /// Halt (F1 recursion bound).
   bool started_by_failure_halt{};
@@ -1811,6 +1826,7 @@ struct StopParticipantWork final {
     internal_control_stop = false;
     force_spring_return = false;
     takeover_stop = false;
+    ends_move = false;
     started_by_failure_halt = false;
     cancelled_pre_dispatch = false;
     prepared_cancel_requested = false;
@@ -2206,9 +2222,9 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
   std::optional<OperationStateDTO> blend_acceptance{};
   OperationNode next_motion_takeover{};
   std::optional<PreparedMotionReplacementSourceDTO> takeover_source{};
-  /// OD-662: this blend's hand-over awaits its source's first progress
-  /// report. A source that ends first fences the blend as an unconfirmed
-  /// controller state (stale_controller_state).
+  /// OD-662: this hand-over (blend or preempt) awaits its source's first
+  /// progress report. A source that ends first fences a blend as an
+  /// unconfirmed controller state (stale_controller_state).
   bool takeover_awaits_source_report{};
   /// OD-662: the awaited source reported (`kReplacementSourceReported`): a
   /// source that ends before the next advance is a plain miss, its cut
@@ -2391,6 +2407,19 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
   /// treats it as ended.
   [[nodiscard]] bool ended() const noexcept {
     return terminal(state.state) || pre_dispatch_cancellation_in_flight;
+  }
+
+  /// Every Stop this motion has is its own normal end
+  /// (`StopRequest::ends_move`), started and not failed.
+  [[nodiscard]] bool move_ending() const noexcept {
+    bool ending = false;
+    for (const auto& participant : participants) {
+      if (participant.stop.phase == StopPhase::kRunning) continue;
+      if (participant.stop.phase == StopPhase::kFailed || !participant.stop_work.ends_move)
+        return false;
+      ending = true;
+    }
+    return ending;
   }
 
   [[nodiscard]] bool reconciliation_in_flight() const noexcept {
@@ -3270,7 +3299,6 @@ inline void ResourceAddressedExecutionKernel::OperationCommitGuard::release() no
 // live here, under state_mutex_. The engine owns the sole planning product.
 struct SpeculativeMotionSlot final {
   bool joined{};
-  bool scale_changed{};
   std::uint64_t invalidated_request{};
   SpeculativePreparationInvalidation invalidation{SpeculativePreparationInvalidation::kStopped};
   bool ready{};

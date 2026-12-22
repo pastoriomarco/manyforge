@@ -75,7 +75,7 @@ struct ErrorCauseRef {
 };
 
 /// The parts of an engine-built error besides code, reason and details: the
-/// producer (empty: the engine's own failure), the cause, and text that
+/// producer (empty: the engine itself, kEngineProducer), the cause, and text that
 /// entered ManyForge from outside (an OS, library or peer text, C19), cut at
 /// `external_ceiling` by the one cut helper (link::CutToCeiling) and marked.
 struct ErrorParts {
@@ -95,7 +95,8 @@ struct ErrorParts {
 /// one LinkError -> TypedError helper, shared by the leaves' RefusalOf and
 /// the run owner), and the engine's own failures (`Make` for a code without
 /// members of its own, `Encode` from the code's generated details arm). A
-/// receiver's error keeps its `producer`; the engine's own has none (empty).
+/// receiver's error keeps its `producer`; the engine's own names the engine
+/// (kEngineProducer): every published error names its producer.
 ///
 /// Storage: the copied verified message and the error's offset inside it;
 /// copying copies the bytes. Assigning (copy or move) into a TypedError
@@ -176,9 +177,9 @@ class TypedError {
   /// Reserves the buffer for an error of up to `bytes` (run open: the
   /// largest error the holder can keep).
   void Reserve(std::size_t bytes) { bytes_.reserve(bytes); }
-  /// The same error with no producer (a History record that names none,
-  /// runtime.py `_record_run_finished`). Cold path: re-encodes the error.
-  void ClearProducer();
+  /// The same error with this producer (empty only for a History record that
+  /// names none). Cold path: re-encodes the error.
+  void SetProducer(std::string_view producer);
   /// Empties it (keeps the buffer).
   void clear() noexcept { bytes_.clear(); offset_ = 0U; }
 
@@ -189,7 +190,7 @@ class TypedError {
   [[nodiscard]] std::string_view code() const noexcept;
   [[nodiscard]] std::optional<ErrorReason> reason() const noexcept;
   [[nodiscard]] bool has_reason(ErrorReason reason) const noexcept { return this->reason() == reason; }
-  /// The receiver that refused; empty for the engine's own failure.
+  /// The receiver that refused; kEngineProducer for the engine's own failure.
   [[nodiscard]] std::string_view producer() const noexcept;
   /// The details arm (ErrorDetails::NONE when empty).
   [[nodiscard]] link::ErrorDetails details_type() const noexcept;

@@ -832,6 +832,16 @@ bool ExecutionPortParticipant::BlendGoalsLiveLocked() const {
   return replacement_ && replacement_->blend_cut_s && helper_->HasLiveGoal();
 }
 
+bool ExecutionPortParticipant::BlendSendOpenLocked() const {
+  if (!replacement_ || !replacement_->blend_cut_s) return false;
+  const auto& candidate = *replacement_->execution;
+  return candidate.dispatch_pending ||
+         (candidate.dispatch_token &&
+          candidate.dispatch_token->state() == ExecutionDispatchToken::State::kAdmitted &&
+          candidate.dispatch_token->blend_decision() ==
+              ExecutionDispatchToken::BlendDecision::kPending);
+}
+
 bool ExecutionPortParticipant::SourceMatchesLocked(
     const PreparedMotionReplacementSourceDTO& source) const {
   return execution_ && prepared_goal_ &&
@@ -1154,6 +1164,16 @@ std::optional<double> ExecutionPortParticipant::BlendLeadLocked(
              1e9 + *margin;
 }
 
+void ExecutionPortParticipant::HoldUntil(const TimePoint release,
+                                         const ExecutionDispatchToken& token) const {
+  for (;;) {
+    const auto seen = waiter_.generation();
+    if (token.state() != ExecutionDispatchToken::State::kReserved || clock_.now() >= release)
+      return;
+    waiter_.wait_after(seen, release, std::stop_token{});
+  }
+}
+
 bool ExecutionPortParticipant::BlendDue(
     const PreparedMotionReplacementSourceDTO& source, const double cut_s) const noexcept {
   try {
@@ -1233,7 +1253,12 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchBlend(
   lane.supports_scale = lane_.supports_scale;
   lane.controller_update_rate_hz = lane_.controller_update_rate_hz;
   lane.supports_scheduled_replacement = true;
-  const auto start = compute_stop_replacement_start({cursor, factor, age_s, *lead, cut_s}, *sample, lane);
+  // Like every scheduled replacement, B is held so that it arrives one
+  // tick before its stamp. Installed on its stamp, or one tick before it, the
+  // joined path continues A's command exactly; installed earlier, stock JTC
+  // plays A's knots up to the stamp one period late (a stutter).
+  lane.experiment = lane_.experiment;
+  auto start = compute_stop_replacement_start({cursor, factor, age_s, *lead, cut_s}, *sample, lane);
   if (!start.ok() || !start.value().scheduled)
     return refused(ErrorReason::motion_replacement_delivery_lead_expired);
 
@@ -1265,10 +1290,9 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchBlend(
   auto blend_goal = std::move(pending.send_goal);
   pending.stop_goal->key = successor;
   pending.stop_goal->planned_controller_offset_s = start.value().controller_offset_s;
-  // The send deadline (decision + start allowance), checked once: by the
-  // port, immediately before the send.
-  const auto latest_send_ns =
-      now + static_cast<TimePoint>(std::floor(*config_.stop.replacement_start_allowance_s * 1e9));
+  // The send deadline, checked once: by the port, immediately before the send.
+  const auto latest_send_ns = scheduled_replacement_times(start.value(), lane)->latest_send_ns;
+  const auto release = plan_replacement_release(start.value(), clock_, latest_send_ns);
   const auto helper = candidate->stop_helper;
   const auto port = candidate->port;
   if (config_.observe_goal_context) {
@@ -1283,6 +1307,16 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchBlend(
                             start.value().controller_offset_s, candidate->cancel_attempt);
   helper->StageBlendAuthority(std::move(*pending.stop_goal), token);
   pending.stop_goal.reset();
+  auto submitted_ns = now;
+  if (release) {
+    // The hold, without the lock. A Stop fences the token and wakes it: this
+    // attempt then ends at once, unsent.
+    lock.unlock();
+    HoldUntil(*release, *token);
+    lock.lock();
+    submitted_ns = clock_.now();
+    candidate->submit_stamp_ns = submitted_ns;
+  }
   lock.unlock();
   try {
     auto revoked = recheck_before_send ? recheck_before_send() : std::nullopt;
@@ -1316,7 +1350,7 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchBlend(
     helper->RetireSettledReplacement(successor);
     helper->ClearBlendAuthority();
   }
-  pending.submitted_at_ns = possibly_sent ? std::optional(now) : std::nullopt;
+  pending.submitted_at_ns = possibly_sent ? std::optional(submitted_ns) : std::nullopt;
   pending.command = ExecutionPortCommandResultDTO{command.dispatch, command.refusal, std::nullopt};
   token->Finish(command.dispatch);
   return {std::move(command), possibly_sent ? std::optional(std::move(handle)) : std::nullopt,
@@ -1373,7 +1407,7 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
   };
   std::unique_lock lock(mutex_);
   // The existing dispatch decision (membership, replay / goal conflict,
-  // source). The experimental release timer reruns it after its unlocked wait.
+  // source). The release hold reruns it after its unlocked wait.
   const auto guards = [&]() -> std::optional<PreparedMotionReplacementDispatchDTO> {
     if (!replacement_ || replacement_->blend_cut_s || replacement_->candidate_id != candidate_id ||
         !same_replacement_source(replacement_->source, source) ||
@@ -1547,54 +1581,36 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
   delivery.value().cartesian_fidelity_metrics = candidate->trajectory.cartesian_fidelity_metrics;
   delivery.value().cartesian_waypoint_times_s = candidate->trajectory.cartesian_waypoint_times_s;
   for (auto& milestone : delivery.value().cartesian_waypoint_times_s) milestone -= delivery_origin_s;
-  // EXPERIMENTAL release timer: wait WITHOUT the participant lock, before
-  // anything of this attempt is committed to the pending replacement. Then the
-  // existing decision runs again (a Stop, retirement or a duplicate dispatch
-  // that already sent wins, the latter as a replay), the pending state is
-  // rebound by identity, and every existing check below runs at the actual
-  // send. `join_started_at` stays before the wait, so the allowance and the
-  // preparation deadline charge for it. The timer may charge one nominal
-  // period for grid rounding; every other source and deadline check stays.
-  auto join_allowance_s = *config_.stop.replacement_start_allowance_s;
-  auto allowance_ns =
-      static_cast<TimePoint>(std::floor(*config_.stop.replacement_start_allowance_s * 1e9));
-  if (start.value().scheduled && start.value().scheduled->experiment &&
-      start.value().scheduled->experiment->release_local_ns) {
-    // compute_stop_replacement_start already validated this positive period.
-    const auto period_ns = static_cast<TimePoint>(1e9 / lane_.controller_update_rate_hz);
-    if (allowance_ns > INT64_MAX - period_ns ||
-        join_started_at > INT64_MAX - allowance_ns - period_ns)
-      return reject(ErrorReason::motion_replacement_delivery_lead_expired);
-    allowance_ns += period_ns;
-    join_allowance_s += static_cast<double>(period_ns) / 1e9;
-  }
+  // The release hold waits WITHOUT the participant lock. Then the existing
+  // decision runs again, the pending state is rebound by identity, and every
+  // existing check below runs at the actual send. `join_started_at` stays
+  // before the wait, so the preparation deadline charges for it.
+  const auto scheduled = scheduled_replacement_times(start.value(), lane_);
+  const auto latest_send_ns =
+      scheduled ? scheduled->latest_send_ns
+                : join_started_at + static_cast<TimePoint>(std::floor(
+                                        *config_.stop.replacement_start_allowance_s * 1e9));
   // A scheduled send's goal is built in the port's send form here, outside
   // the lock and before the deadline checks below, which charge it (S4.4 M2).
-  // With a release hold, the build shares the hold's unlocked window and its
-  // re-decision (nothing of the attempt is committed yet). Without one the
-  // attempt is already committed to sending: the build runs as a send in
-  // flight, so a Stop that enters meanwhile fences it with its existing fence
-  // (Stop stage, CancelExecution) and this attempt ends `stop_fenced`, as when
-  // that Stop fenced the send itself (E12).
+  // The attempt is committed to sending from here: the build and the release
+  // hold run as a send in flight, so a Stop that enters meanwhile fences it
+  // with its existing fence (Stop stage, CancelExecution), ends the hold, and
+  // this attempt ends `stop_fenced`, as when that Stop fenced the send itself
+  // (E12).
   std::unique_ptr<ExecutionPreparedReplacement> send_goal;
   const auto until = plan_replacement_release(
-      start.value(), clock_, std::min(join_started_at + allowance_ns, preparation_deadline_ns - 1));
+      start.value(), clock_, std::min(latest_send_ns, preparation_deadline_ns - 1));
   if (start.value().scheduled) {
     const auto* const staged = replacement_.get();
     const auto build_port = candidate->port;
-    std::shared_ptr<ExecutionDispatchToken> build_token;
-    if (!until) {
-      build_token = std::make_shared<ExecutionDispatchToken>(candidate_id);
-      candidate->dispatch_token = build_token;
-      candidate->dispatch_pending = true;
-    }
+    const auto build_token = std::make_shared<ExecutionDispatchToken>(candidate_id);
+    candidate->dispatch_token = build_token;
+    candidate->dispatch_pending = true;
     lock.unlock();
     send_goal = build_port->PrepareScheduledReplacement(delivery.value());
-    // A time wait: a controller report only re-checks the clock.
-    if (until)
-      while (clock_.now() < *until) waiter_.wait_after(waiter_.generation(), *until, std::stop_token{});
+    if (until) HoldUntil(*until, *build_token);
     lock.lock();
-    if (build_token) {
+    {
       // The Stop fence first; the token settles here (its Stop or a
       // duplicate dispatch may wait for it), and the send takes a new one.
       candidate->dispatch_pending = false;
@@ -1634,7 +1650,11 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
   const auto final_now = clock_.now();
   if (!source_sample_current(final_sample, final_now))
     return source_refusal(final_sample, final_now, QualificationStage::final);
-  if (!elapsed_at(*final_sample, final_now, *config_.stop.replacement_start_allowance_s).ok())
+  // A scheduled start is a fixed stamp: only the time left to it counts.
+  const double lead_s =
+      scheduled ? static_cast<double>(std::max<TimePoint>(0, scheduled->start_local_ns - final_now)) / 1e9
+                : *config_.stop.replacement_start_allowance_s;
+  if (!elapsed_at(*final_sample, final_now, lead_s).ok())
     return reject(ErrorReason::motion_replacement_delivery_lead_expired);
   pending.recognition_budget_ns.reset();
   const double factor = lane_.supports_scale ? final_sample->applied_factor.value_or(-1.0) : 1.0;
@@ -1652,12 +1672,10 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
       return reject(ErrorReason::motion_replacement_recognition_window_invalid);
     pending.recognition_budget_ns = static_cast<std::int64_t>(association_window_ns);
   }
-  // Bound join/copy/proof work by the same allowance used for the timer hold.
-  // This preserves the chosen join estimate; it is not zero-latency proof or
-  // an additional allowance for controller delivery.
+  // Bound join/copy/proof work and the hold by the latest send of the chosen
+  // join. This is not an additional allowance for controller delivery.
   const auto submitted_at = clock_.now();
-  if (submitted_at < join_started_at || static_cast<double>(submitted_at - join_started_at) / 1e9 >
-                                            join_allowance_s)
+  if (submitted_at < join_started_at || submitted_at > latest_send_ns)
     return reject(ErrorReason::motion_replacement_join_origin_expired);
   if (submitted_at >= preparation_deadline_ns)
     return reject(ErrorReason::motion_replacement_preparation_deadline_expired);
@@ -2663,6 +2681,17 @@ void ExecutionPortParticipant::ObserveSample(Execution& execution,
       }
     }
   }
+  if (execution_ && execution_.get() == &execution && !BlendSendOpenLocked()) {
+    std::lock_guard scale_lock(scale_mutex_);
+    if (std::exchange(blend_held_ramp_, false) && !scale_frozen_ && !preparation_scale_hold_ &&
+        !execution.scale_hold_until_cursor_s && ramp_ && ramp_handle_ == 0U) {
+      ramp_->target = target_scale_;
+      if (ramp_->value != ramp_->target) {
+        last_ramp_tick_ = now;
+        ScheduleRampTickLocked();
+      }
+    }
+  }
   const auto total = duration_s(execution.trajectory);
   execution.cursor_s = std::clamp(original_cursor_s, 0.0, total);
   if (publish_progress) {
@@ -3074,6 +3103,8 @@ ParticipantStopStageResultDTO ExecutionPortParticipant::TranslateStopStageImpl(
   }
   // OD-619: ends a tool-context wait; unlocked (its callbacks run here).
   if (tool_context_stop) tool_context_stop->request_stop();
+  // A fenced sender may be holding for its release instant: end the hold.
+  if (fenced_replacement && waiter_.notify) waiter_.notify();
   // Both waits are bounded by this stage's deadline; the fenced sender holds
   // no lock and does not send.
   const auto unsettled = [&] {
@@ -3206,6 +3237,10 @@ void ExecutionPortParticipant::apply_runtime_velocity_scale(double scale,
   target_scale_ = scale;
   if (scale_frozen_ || preparation_scale_hold_ ||
       (execution_ && execution_->scale_hold_until_cursor_s)) return;  // target retained
+  if (BlendSendOpenLocked()) {
+    blend_held_ramp_ = true;  // target retained until the blend is answered
+    return;
+  }
   auto value = scale;
   const auto ramp_generation = ramp_generation_;
   if (ramp_) {
@@ -3267,6 +3302,10 @@ void ExecutionPortParticipant::RampTick(const std::uint64_t ramp_generation) {
   ramp_handle_ = 0U;
   if (scale_frozen_ || preparation_scale_hold_ ||
       (execution_ && execution_->scale_hold_until_cursor_s) || !ramp_) return;
+  if (BlendSendOpenLocked()) {
+    blend_held_ramp_ = true;
+    return;
+  }
   // One value per host tick, computed from the time at this tick (no backlog).
   const auto now = clock_.now();
   const double step =

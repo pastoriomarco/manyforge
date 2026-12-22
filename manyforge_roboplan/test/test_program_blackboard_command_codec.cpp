@@ -2041,6 +2041,13 @@ TEST(StopResponseCodec, ScopeReadCarriesHoldRevisionAndFrozenLevel) {
   EXPECT_EQ(pairs[0].as_array()[0].as_number(), 2.0);
   EXPECT_EQ(pairs[0].as_array()[1].as_number(), 5.0);
   EXPECT_EQ(pairs[1].as_array()[0].as_number(), 3.0);
+
+  // Stopping nodes whose move is only ending normally: present when any.
+  EXPECT_EQ(value.find_object_member("ending_node_indices"), nullptr);
+  scope.ending_nodes = {3U};
+  value = ProgramExecutionScopeValue(scope);
+  ASSERT_NE(value.find_object_member("ending_node_indices"), nullptr);
+  EXPECT_EQ(value.find_object_member("ending_node_indices")->as_array().at(0).as_number(), 3.0);
 }
 
 TEST(StopResponseCodec, ParticipantStopObservation) {

@@ -911,6 +911,11 @@ class RunOwner final : public RunObserver,
   /// by the accepted Stop while the operation it opened runs and its stopped
   /// operation is not reported yet (RecordStops then records it `held`).
   [[nodiscard]] bool StopEnding(const std::string &node, const NodeRecord &record) const;
+  /// What the operator sees: a move that only ends normally (on its own
+  /// signal, or giving way to another motion) is still running, neither held
+  /// nor stopping.
+  [[nodiscard]] bool ShownHeld(const std::string &node) const;
+  [[nodiscard]] bool ShownStopping(const std::string &node, const NodeRecord &record) const;
   /// The node is held by an accepted Stop (its policy `hold`), not Ready.
   [[nodiscard]] bool StopHeld(const std::string &node) const;
   /// A pneumatic command a hold ended (`interrupted`) whose result the tree
@@ -963,6 +968,9 @@ class RunOwner final : public RunObserver,
   /// The assessment the node's hold was recorded with (its deciding row's).
   [[nodiscard]] static const link::RecoveryAssessment *HeldAssessment(const NodeRecord &record) noexcept;
   void RecordStops();
+  /// True while only the result of `record`'s motion can tell how a Stop that
+  /// is not the operator's ended it, and when that result is no failed Stop.
+  [[nodiscard]] static bool EndsByItsResult(const NodeRecord &record);
   void Record(const std::string &node, NodeRecord &record, StopOutcome outcome);
   [[nodiscard]] NodeStopFacts FactsOf(const std::string &node, const NodeRecord &record) const;
   [[nodiscard]] bool InterruptParticipantsStopping(const link::OperationState *operation) const;
@@ -1198,8 +1206,8 @@ class RunOwner final : public RunObserver,
   void Mark(Slot slot);
   /// Every leaf (the run's end, a Program Stop: once per run).
   void MarkAllLeaves();
-  /// The scope's held and ready sets moved: the nodes that entered or left
-  /// either are marked (StopHeld reads only those).
+  /// The scope's held, ready and ending sets moved: the nodes that entered or
+  /// left one are marked (StopHeld and ShownHeld read only those).
   void MarkScopeChange(const StopScope &next);
   /// The offer set and the Stop candidates follow the marked records.
   void SyncMembers();
@@ -1448,6 +1456,9 @@ class RunOwner final : public RunObserver,
     TypedError error;
   };
   std::map<std::string, BlendResult, std::less<>> blend_results_;
+  /// A motion accepted from another branch took over (or superseded) the
+  /// running one: that one's prepared or armed blend is withdrawn.
+  void WithdrawBlendFor(const std::string &accepted, const NodeRecord &record);
   void DiscardMotionPreparation(MotionPreparation &preparation, bool notify_host = true);
   [[nodiscard]] bool HandlePreparationAnswer(RequestRef request, const LinkFrame *frame);
   [[nodiscard]] bool PreparationHeld(const MotionPreparation &preparation) const;

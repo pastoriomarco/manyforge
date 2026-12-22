@@ -262,7 +262,7 @@ class ParticipantStopStageHelper final : public IControlDomainExecutionPort {
   [[nodiscard]] ParticipantStopStageResultDTO RunFastSpringBack(
       Run& run, const ExecutionControllerSampleDTO& trip,
       const std::vector<double>& trip_positions, double frozen_factor, TimePoint stop_deadline);
-  /// EXPERIMENTAL release timer: the cancellable pre-send hold; a result ends
+  /// The release timer: the cancellable pre-send hold; a result ends
   /// the stage (cancelled or stale state), nullopt sends.
   [[nodiscard]] std::optional<ParticipantStopStageResultDTO> HoldForRelease(
       Run& run, StopReplacementStartDTO& start, TimePoint dispatched_at, TimePoint stop_deadline,

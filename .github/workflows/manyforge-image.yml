@@ -146,6 +146,16 @@ jobs:
           docker image prune -af
           df -h /
 
+      # Some files need about 7 GB to compile; four at once can exceed the
+      # 16 GB runner.
+      - name: Add swap for heavy compiles
+        run: |
+          sudo fallocate -l 16G /mnt/manyforge.swap
+          sudo chmod 600 /mnt/manyforge.swap
+          sudo mkswap /mnt/manyforge.swap
+          sudo swapon /mnt/manyforge.swap
+          free -h
+
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.inputs.outputs.sha }}
