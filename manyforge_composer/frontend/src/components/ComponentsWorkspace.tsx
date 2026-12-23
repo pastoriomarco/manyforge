@@ -298,8 +298,8 @@ function ComponentPage({
 }) {
   const id = row.componentId;
   const document = controller.workspace?.draft.document ?? null;
-  const mountedTool = toolOnFlange(document, id);
-  const frames = componentFrameTargets(sourceModel.status === 'ready' ? sourceModel.data.targets : null, document, id);
+  const mountedTool = toolOnFlange(document, id, profiles);
+  const frames = componentFrameTargets(sourceModel.status === 'ready' ? sourceModel.data.targets : null, document, id, profiles);
   // A custom TCP's contact-body choices: the component type's bodies (Draft) and the Applied model's.
   const collisionBodies = [...new Set([
     ...(profileFacts?.collisionBodyTargets ?? []).flatMap((target) => target.collisionBodyRoleIds),

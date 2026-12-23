@@ -199,6 +199,39 @@ TEST(ManagerCellAdmissionReadinessReducer,
   EXPECT_EQ(faulted->error.code, "program_engine_internal_error");
 }
 
+// A Runner that fails right after a run's start, before any heartbeat saw the
+// run, still loses that run (its alarm and its Stop).
+TEST(ManagerCellAdmissionReadinessReducer,
+     RunnerLossCountsForARunNoHeartbeatHasSeen) {
+  auto running = IdleCycleStatus();
+  running.state = core::ProgramCycleStateDTO::kRunning;
+  running.program_run_id = core::ProgramRunNumber(107U);
+  running.cycle_claim_generation = core::CellAdmissionClaimGeneration(9U);
+  EXPECT_FALSE(MakeProgramRunnerContactLoss(IdleCycleStatus(),
+                                            "program_runner_liveness_probe"));
+  const auto unseen = RunnerLossCycle(IdleCycleStatus(), running);
+  EXPECT_EQ(unseen, running);
+  EXPECT_TRUE(
+      MakeProgramRunnerContactLoss(unseen, "program_runner_liveness_probe"));
+  EXPECT_EQ(RunnerLossCycle(std::nullopt, running), running);
+  // An earlier run's published cycle does not hide the new run.
+  auto earlier = running;
+  earlier.program_run_id = core::ProgramRunNumber(106U);
+  earlier.cycle_claim_generation = core::CellAdmissionClaimGeneration(8U);
+  EXPECT_EQ(RunnerLossCycle(earlier, running), running);
+  // A run a heartbeat has seen ended is no loss.
+  auto ended = running;
+  ended.state = core::ProgramCycleStateDTO::kTerminalAwaitingReset;
+  ended.terminal_or_settlement_reference =
+      core::ContentDigest("sha256:" + std::string(64U, 'a'));
+  EXPECT_EQ(RunnerLossCycle(ended, running), ended);
+  EXPECT_FALSE(MakeProgramRunnerContactLoss(RunnerLossCycle(ended, running),
+                                            "program_runner_liveness_probe"));
+  // Nothing active: the published cycle stays.
+  EXPECT_EQ(RunnerLossCycle(IdleCycleStatus(), std::nullopt), IdleCycleStatus());
+  EXPECT_FALSE(RunnerLossCycle(std::nullopt, std::nullopt).has_value());
+}
+
 /// A P3RunnerFault (p3.fbs) in its own buffer, as the heartbeat
 /// acknowledgement carries it (test-only builder).
 class RunnerFaultBuffer final {

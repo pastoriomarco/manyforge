@@ -9907,7 +9907,6 @@ TEST(ResourceAddressedExecutionKernelTest, SubordinateEventsAdvanceExactSlotsAnd
 
   clock.set(3000);
   engine.emit_transition(ExecutionState::kExecuting, ExecutionState::kCompleted);
-  EXPECT_EQ(kernel.resource_snapshot().front().state, ResourceSlotState::kTerminal);
   auto completed = kernel.get_operation_state(accepted.value().operation_id);
   ASSERT_TRUE(completed.ok());
   EXPECT_EQ(completed.value().state, OperationStateKind::kCompleted);
@@ -9918,6 +9917,10 @@ TEST(ResourceAddressedExecutionKernelTest, SubordinateEventsAdvanceExactSlotsAnd
   const auto unchanged = kernel.get_operation_state(accepted.value().operation_id);
   ASSERT_TRUE(unchanged.ok());
   EXPECT_EQ(unchanged.value().updated_at_ns, 3000);
+  // The Kernel retires the completed operation by itself, which frees its slot.
+  EXPECT_TRUE(wait_until([&] {
+    return kernel.resource_snapshot().front().state == ResourceSlotState::kFree;
+  }));
 }
 
 TEST(ResourceAddressedExecutionKernelTest,

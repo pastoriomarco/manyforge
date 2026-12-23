@@ -401,6 +401,69 @@ TEST(ManagerRunRelay, TheCycleStatusReadLeavesOutTheManagersOwnMembers) {
   EXPECT_EQ(kept->accepted_reset()->request_key()->str(), "bc804447d8bab347227e7dc8013e393a");
 }
 
+// The run a Runner loss is attributed to when no heartbeat has seen it yet:
+// it outlives the run's end and the link, and ends with a Reset.
+TEST(ManagerRunRelay, TheLastActiveCycleOutlivesTheRunsEndAndTheLink) {
+  using State = link::ProgramCycleState;
+  std::uint64_t sequence = 0U;
+  const auto apply = [&](ProgramStatus &status, const State state,
+                         const std::optional<std::uint64_t> run,
+                         const std::optional<std::uint64_t> claim) {
+    link::P2ProgramCycleT cycle = Cycle(7U);
+    cycle.cycle->state = state;
+    cycle.cycle->claimed_program_run_id = run;
+    cycle.cycle->cycle_claim_generation = claim;
+    FlatBufferBuilder fbb;
+    if (++sequence == 1U) {
+      const auto packed = link::P2ProgramCycle::Pack(fbb, &cycle);
+      link::P2SnapshotBuilder snapshot(fbb);
+      snapshot.add_sequence(sequence);
+      snapshot.add_schema_version(link::P2ControlStateSchema::v7);
+      snapshot.add_program_cycle(packed);
+      const auto built = snapshot.Finish();
+      fbb.Finish(link::CreateP2Frame(fbb, link::P2Message::snapshot, built.Union()),
+                 link::P2FrameIdentifier());
+    } else {
+      const auto scalars = link::P2CycleScalars::Pack(fbb, cycle.cycle.get());
+      link::P2DeltaBuilder delta(fbb);
+      delta.add_sequence(sequence);
+      delta.add_cycle(scalars);
+      const auto built = delta.Finish();
+      fbb.Finish(link::CreateP2Frame(fbb, link::P2Message::delta, built.Union()),
+                 link::P2FrameIdentifier());
+    }
+    const std::string bytes = Bytes(fbb);
+    return status.Apply(*link::GetP2Frame(bytes.data()));
+  };
+  ProgramStatus status;
+  status.Opened(std::string(kEngineStart));
+  ASSERT_TRUE(apply(status, State::idle_after_reset, std::nullopt, std::nullopt));
+  EXPECT_FALSE(status.LastActiveCycle().has_value());
+  // The start window names no run yet.
+  ASSERT_TRUE(apply(status, State::starting, std::nullopt, std::nullopt));
+  EXPECT_FALSE(status.LastActiveCycle().has_value());
+  ASSERT_TRUE(apply(status, State::running, 5U, 9U));
+  const auto active = status.LastActiveCycle();
+  ASSERT_TRUE(active.has_value());
+  EXPECT_EQ(active->state, core::ProgramCycleStateDTO::kRunning);
+  EXPECT_EQ(active->cycle_generation, 7U);
+  EXPECT_EQ(active->program_run_id, core::ProgramRunNumber(5U));
+  EXPECT_EQ(active->cycle_claim_generation, core::CellAdmissionClaimGeneration(9U));
+  // The run ended: still attributable until its Reset.
+  ASSERT_TRUE(apply(status, State::terminal_awaiting_reset, 5U, 9U));
+  EXPECT_EQ(status.LastActiveCycle(), active);
+  ASSERT_TRUE(apply(status, State::resetting, 5U, 9U));
+  EXPECT_FALSE(status.LastActiveCycle().has_value());
+  ASSERT_TRUE(apply(status, State::running, 6U, 10U));
+  const auto next = status.LastActiveCycle();
+  ASSERT_TRUE(next.has_value());
+  EXPECT_EQ(next->program_run_id, core::ProgramRunNumber(6U));
+  // The Runner died: its link ends, the run stays known.
+  status.Lose(LinkError{});
+  EXPECT_FALSE(status.KernelCycleStatus().has_value());
+  EXPECT_EQ(status.LastActiveCycle(), next);
+}
+
 TEST(ManagerRunRelay, AnAbsentEngineIsUnavailableWithItsCause) {
   const TemporaryRoot root;
   ManagerRunRelay relay(root.path(), 200ms, std::string(kManagerStart));

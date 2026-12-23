@@ -147,6 +147,11 @@ class ProgramStatus final {
   /// std::runtime_error for a status the Kernel would refuse (as
   /// RequiredProgramCycleStatus did).
   [[nodiscard]] std::optional<core::ProgramCycleStatusDTO> KernelCycleStatus() const;
+  /// The claimed run's last starting, running or stopping cycle: the run a
+  /// Runner loss is attributed to when no heartbeat has seen it yet. Kept
+  /// after the run's end and after `Lose`; none once a Reset or another cycle
+  /// follows.
+  [[nodiscard]] std::optional<core::ProgramCycleStatusDTO> LastActiveCycle() const;
   /// The run-readiness cycle facts {state, resume_halt_allowed}; unknown
   /// `program_control_state_synchronizing` before the first snapshot,
   /// `program_control_source_unavailable` once the link is lost.

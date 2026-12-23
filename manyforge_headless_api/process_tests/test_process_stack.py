@@ -1491,6 +1491,7 @@ def test_real_assistant_callback_uses_headless_source_facts_and_only_edits_draft
                 "authoring_not_ready",
                 "composer_authoring_recovery_blocked",
                 "composer_draft_revision_stale",
+                "composer_workspace_stale",
                 "node_environment_projection_invalid",
                 "source_model_projection_invalid",
                 "stale_generation",

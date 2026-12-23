@@ -385,9 +385,12 @@ jobs:
       - name: Unpack the build tree
         run: |
           mkdir -p build && zstd -dc engine-build.tar.zst | tar -C build -xf -
-          # The checkout is newer than the unpacked objects: date every
-          # tracked source before them, or ninja rebuilds the library.
+          # The checkout is newer than the unpacked objects, and the cached
+          # FlatBuffers may come from a job that built it later: date every
+          # tracked source and FlatBuffers before them, or ninja rebuilds the
+          # library.
           git ls-files -z | xargs -0 touch -d '2000-01-01 00:00:00'
+          find .flatbuffers-25.12.19 -type f -exec touch -d '2000-01-01 00:00:00' {} +
       - name: Restore ccache
         uses: actions/cache/restore@v4
         with:

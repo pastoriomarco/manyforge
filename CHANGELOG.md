@@ -605,6 +605,10 @@ formats; such changes are listed explicitly.
 
 ### Fixed
 
+- When the Program Runner failed or lost its model link in the first moments
+  of a run (before the Manager's next check, up to 250 ms), the run ended as
+  failed but the "program runner lost" alarm and the Stop that goes with it
+  were missing. Both now follow for every run.
 - Stop now brakes smoothly on the path during straight constant-speed moves.
   The planned positions did not quite match their velocities between path
   points, which read as too much jerk, so the smooth Stop was refused and the
@@ -631,6 +635,11 @@ formats; such changes are listed explicitly.
   "Resume with the new TCP?". It now continues with the new TCP to the same
   remaining targets, planned again from where the robot is. A move with a
   fixed TCP keeps that TCP.
+- **A camera or its bracket is no longer shown as the robot's tool.** With a
+  camera on the flange, or a gripper on the D435 bracket, a robot's page in
+  Components named the camera or bracket as its tool and TCP, and could warn
+  that Programs can't run. It now shows the gripper. Motion always used the
+  right TCP.
 - **History covers what was only in a log, or nowhere.** It now records:
   - every time the cell is blocked and released, with the times and causes;
   - alarms for a component's e-stop, a component that is offline and a Program

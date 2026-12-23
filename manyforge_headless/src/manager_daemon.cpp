@@ -6373,14 +6373,30 @@ private:
     ClearCarriedObjectLostOnReset(snapshot);
   }
 
+  /// `fault_cycle`: a Runner fault's own cycle; the fault counts only for its
+  /// run. None for a lost contact.
   void RetainRunnerContactFailure(
       const std::string_view predicate,
-      std::optional<core::ErrorDTO> fault = std::nullopt) noexcept {
+      std::optional<core::ErrorDTO> fault = std::nullopt,
+      const std::optional<core::ProgramCycleStatusDTO> &fault_cycle =
+          std::nullopt) noexcept {
     try {
-      if (program_runner_contact_loss_ || !established_program_cycle_status_)
+      if (program_runner_contact_loss_)
         return;
-      program_runner_contact_loss_ = MakeProgramRunnerContactLoss(
-          established_program_cycle_status_, predicate, std::move(fault));
+      // Kept: the next attempts report the same loss.
+      established_program_cycle_status_ = RunnerLossCycle(
+          established_program_cycle_status_,
+          program_state_ != nullptr ? program_state_->LastActiveCycle()
+                                    : std::nullopt);
+      const auto &cycle = established_program_cycle_status_;
+      if (!cycle ||
+          (fault_cycle &&
+           (fault_cycle->program_run_id != cycle->program_run_id ||
+            fault_cycle->cycle_claim_generation !=
+                cycle->cycle_claim_generation)))
+        return;
+      program_runner_contact_loss_ =
+          MakeProgramRunnerContactLoss(cycle, predicate, std::move(fault));
     } catch (...) {
       // Failure reporting cannot terminate the host-liveness lane.
     }
@@ -6855,14 +6871,8 @@ private:
         // worker has failed; reuse required-owner containment without
         // manufacturing process death.
         track_failure("program_runner_fault", "cell-role:program_runner");
-        const auto &cycle = *failure.fault_cycle;
-        if (established_program_cycle_status_ &&
-            cycle.program_run_id ==
-                established_program_cycle_status_->program_run_id &&
-            cycle.cycle_claim_generation ==
-                established_program_cycle_status_->cycle_claim_generation) {
-          RetainRunnerContactFailure(failure_predicate, *failure.fault);
-        }
+        RetainRunnerContactFailure(failure_predicate, *failure.fault,
+                                   failure.fault_cycle);
         SubmitFailClosedReadiness(probed_cycle_status);
         warn_failure(failure.cause);
         return outcome;

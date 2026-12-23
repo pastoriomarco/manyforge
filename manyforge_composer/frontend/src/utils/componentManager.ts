@@ -132,9 +132,42 @@ export function withoutRobotController(
   };
 }
 
-/** The tool mounted on a component's `flange` in the Draft, or null. */
-export function toolOnFlange(document: Record<string, JsonValue> | null, componentId: string): string | null {
-  return fromDraft(document).toolOn(componentId, 'flange');
+/**
+ * The tool that carries a component's End-effector TCP in the Draft, or null
+ * (the GUI form of C++ `CellKinematicIndex::tool_on`): the primary child of
+ * its `flange`, else the first with a TCP, else the first. A camera is never
+ * the tool; a tool that carries a tool on its own `flange` (the D435 bracket)
+ * passes through to it.
+ */
+export function toolOnFlange(
+  document: Record<string, JsonValue> | null,
+  componentId: string,
+  profiles: Readonly<Record<string, ComponentProfileFacts>>,
+): string | null {
+  const factsOf = new Map(draftComponents(document).map((row) => [
+    row.component_id as string,
+    typeof row.component_profile_id === 'string' ? profiles[row.component_profile_id] : undefined,
+  ]));
+  const rows = draftAttachments(document).filter((row) => (
+    row.parent.interface === 'flange' && !factsOf.get(row.child.componentId)?.tags.includes('camera')
+  ));
+  // A Draft is unvalidated; `above` only ends a chain that loops.
+  const toolOn = (parent: string, above: readonly string[]): string | null => {
+    let first: string | null = null;
+    let withTcp: string | null = null;
+    for (const row of rows) {
+      if (row.parent.componentId !== parent) continue;
+      let child = row.child.componentId;
+      if (factsOf.get(child)?.tags.includes('tool') && !above.includes(child)) {
+        child = toolOn(child, [...above, child]) ?? child;
+      }
+      if (row.primary) return child;
+      first ??= child;
+      if (withTcp === null && (factsOf.get(child)?.tcpTargets.length ?? 0) > 0) withTcp = child;
+    }
+    return withTcp ?? first;
+  };
+  return toolOn(componentId, [componentId]);
 }
 
 /**
@@ -172,8 +205,9 @@ export function resolvedRobotTcp(
   document: Record<string, JsonValue> | null,
   componentId: string,
   appliedFrames: ReadonlyArray<{ frame_role_id: string; source_link_name: string | null }> | null,
+  profiles: Readonly<Record<string, ComponentProfileFacts>>,
 ): string | null {
-  const tool = toolOnFlange(document, componentId);
+  const tool = toolOnFlange(document, componentId, profiles);
   if (tool !== null) return `${tool} default TCP`;
   if (appliedFrames === null || !appliedFrames.some((frame) => frame.frame_role_id === 'base')) return null;
   const link = (role: string) => appliedFrames.find((frame) => frame.frame_role_id === role)?.source_link_name ?? null;
@@ -424,6 +458,7 @@ export function componentFrameTargets(
   targets: readonly SourceModelTarget[] | null,
   document: Record<string, JsonValue> | null,
   componentId: string,
+  profiles: Readonly<Record<string, ComponentProfileFacts>>,
 ): ComponentFrameTarget[] {
   return (targets ?? []).filter((target) => target.component_id === componentId).map((target) => {
     const frames = target.frames.map((frame) => ({
@@ -432,7 +467,7 @@ export function componentFrameTargets(
     return {
       targetId: target.target_id,
       frames,
-      resolvedTcp: resolvedRobotTcp(document, componentId, target.frames),
+      resolvedTcp: resolvedRobotTcp(document, componentId, target.frames, profiles),
     };
   }).sort((left, right) => left.targetId.localeCompare(right.targetId));
 }

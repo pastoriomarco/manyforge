@@ -324,6 +324,8 @@ bool IsStatusRead(const link::P1Command command) noexcept {
 struct ProgramStatus::State {
   /// The held `program_cycle`; null until the snapshot (and after a loss).
   std::unique_ptr<link::P2ProgramCycleT> cycle;
+  /// `LastActiveCycle`.
+  std::optional<core::ProgramCycleStatusDTO> last_active_cycle;
   /// The shown run's node ids (P2RunOpened / P2Snapshot), by rank.
   std::vector<std::string> node_ids;
   std::uint64_t sequence{0U};
@@ -344,6 +346,34 @@ struct ProgramStatus::State {
     while (!retained.empty() &&
            retained.size() + (next_shown ? 1U : 0U) > kMaximumRetainedRunStatuses)
       retained.erase(retained.begin());
+  }
+
+  /// After each applied frame: `last_active_cycle` of the held cycle.
+  void NoteActiveCycle() {
+    const link::P2CycleScalarsT &held = *cycle->cycle;
+    const auto cycle_state = CycleStateOf(held.state);
+    const bool active = cycle_state == core::ProgramCycleStateDTO::kStarting ||
+                        cycle_state == core::ProgramCycleStateDTO::kRunning ||
+                        cycle_state == core::ProgramCycleStateDTO::kStopping;
+    if (held.claimed_program_run_id.has_value() && held.cycle_claim_generation.has_value() &&
+        held.accepted_reset == nullptr) {
+      if (active) {
+        core::ProgramCycleStatusDTO status;
+        status.cycle_generation = held.cycle_generation;
+        status.state = cycle_state;
+        status.program_run_id = core::ProgramRunNumber(*held.claimed_program_run_id);
+        status.cycle_claim_generation =
+            core::CellAdmissionClaimGeneration(*held.cycle_claim_generation);
+        last_active_cycle = std::move(status);
+        return;
+      }
+      // The same run, ended: its last active cycle stays.
+      if (cycle_state != core::ProgramCycleStateDTO::kResetting && last_active_cycle.has_value() &&
+          last_active_cycle->program_run_id->value() == *held.claimed_program_run_id &&
+          last_active_cycle->cycle_claim_generation->value() == *held.cycle_claim_generation)
+        return;
+    }
+    last_active_cycle.reset();
   }
 
   /// The five copies of `program_cycle` and the projection's run revision
@@ -626,9 +656,11 @@ void ProgramStatus::Opened(std::string application_start_id) {
 bool ProgramStatus::Apply(const link::P2Frame &frame) {
   const std::lock_guard lock(mutex_);
   if (state_->lost.has_value()) return false;
-  if (const auto *snapshot = frame.message_as_snapshot()) return state_->Snapshot(*snapshot);
-  if (const auto *delta = frame.message_as_delta()) return state_->Delta(*delta);
-  return false;
+  bool applied = false;
+  if (const auto *snapshot = frame.message_as_snapshot()) applied = state_->Snapshot(*snapshot);
+  else if (const auto *delta = frame.message_as_delta()) applied = state_->Delta(*delta);
+  if (applied) state_->NoteActiveCycle();
+  return applied;
 }
 
 void ProgramStatus::Lose(LinkError error) {
@@ -715,6 +747,11 @@ std::optional<core::ProgramCycleStatusDTO> ProgramStatus::KernelCycleStatus() co
                                    codes::kProgramRunnerResponseInvalid,
                                    link::ErrorReason::program_cycle_status_state, kRunnerProducer));
   return status;
+}
+
+std::optional<core::ProgramCycleStatusDTO> ProgramStatus::LastActiveCycle() const {
+  const std::lock_guard lock(mutex_);
+  return state_->last_active_cycle;
 }
 
 RunReadinessCycle ProgramStatus::RunCycle() const {

@@ -27,6 +27,23 @@ struct ManagerCellAdmissionReadinessFacts final {
   std::uint32_t unsettled_effect_count{};
 };
 
+/// The cycle a Runner loss is attributed to. `established`: the last cycle a
+/// healthy heartbeat published. `last_active`: the claimed run's last active
+/// cycle from the Runner's own status. A run no heartbeat has seen yet (the
+/// Runner failed right after its start) is `last_active`'s; for a run a
+/// heartbeat has seen, `established` stays, also once it shows the run's end.
+[[nodiscard]] inline std::optional<manyforge::core::ProgramCycleStatusDTO>
+RunnerLossCycle(
+    const std::optional<manyforge::core::ProgramCycleStatusDTO> &established,
+    const std::optional<manyforge::core::ProgramCycleStatusDTO> &last_active) {
+  if (!last_active || (established &&
+                       established->program_run_id == last_active->program_run_id &&
+                       established->cycle_claim_generation ==
+                           last_active->cycle_claim_generation))
+    return established;
+  return last_active;
+}
+
 /// Attribute one failed contact to a previously qualified active cycle.
 /// Does not classify readiness, liveness expiry, or physical settlement.
 /// `fault` is the Runner's own typed error for `program_runner_fault` (its

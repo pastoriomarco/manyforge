@@ -7,7 +7,7 @@
   "producer": "generate_program_cycle_fixtures",
   "schema_version": "manyforge.real_producer_fixture_manifest.v1",
   "sources": {
-    "manyforge_headless/src/manager_program_state_internal.cpp": "sha256:e16cefde579aafeee789ae3d6461223a7fcf89abc31be1d83309acae2d66712b",
+    "manyforge_headless/src/manager_program_state_internal.cpp": "sha256:e5a7d8467c0de3046154a06952beccf6f6281cd7dfeb59888a6ea6bc212f77e2",
     "manyforge_headless/test/generate_program_cycle_fixtures.cpp": "sha256:83073c5abacd82401ad43b6289a20aebf1a9fe065655218201f5a43a45787bdb",
     "manyforge_program_engine/src/cycle_owner.cpp": "sha256:1449a5a5997e228f06f2235db4cb4fbfeaccd3c8f569bcdedd71e1f748faf1f9",
     "manyforge_program_engine/src/engine_surface.cpp": "sha256:104c57ed5dc3f166ad05d58a9bb898d09b8b84c53b25d85319b0d7b7e2fd2975",

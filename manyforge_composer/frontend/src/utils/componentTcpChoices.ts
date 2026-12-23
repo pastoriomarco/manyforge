@@ -1,7 +1,7 @@
 import type { JsonValue } from '../types/api';
 import type { ComponentProfileFacts } from '../types/componentCatalog';
-import { draftAttachments, fromDraft } from '../state/kinematicIndex';
-import { draftComponents } from './componentManager';
+import { draftAttachments } from '../state/kinematicIndex';
+import { draftComponents, toolOnFlange } from './componentManager';
 import { componentRowIndex, customTcpsOf } from './customTcps';
 
 /**
@@ -125,10 +125,9 @@ export function toolsWithoutTcp(
   document: Record<string, JsonValue> | null,
   profiles: Profiles,
 ): ToolWithoutTcp[] {
-  const index = fromDraft(document);
   return draftComponents(document).flatMap((row) => {
     const robotId = row.component_id as string;
-    const toolId = index.toolOn(robotId, 'flange');
+    const toolId = toolOnFlange(document, robotId, profiles);
     const facts = toolId === null ? undefined : factsOf(document, toolId, profiles);
     return toolId !== null && facts?.tcpTargets.length === 0 ? [{ robotId, toolId }] : [];
   });
