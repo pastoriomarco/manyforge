@@ -42,7 +42,12 @@ from .models import (
     StopIntentRequest,
     TargetObservationQuery,
 )
-from .activity_history import component_action_record, record_activity, request_caller
+from .activity_history import (
+    ComponentActionCallers,
+    component_action_record,
+    record_activity,
+    request_caller,
+)
 from .error_render import error_json, typed_error
 from .global_rule_status import GlobalRuleStatusModel
 from .native import HeadlessApiError, HeadlessCorePort, program_run_details
@@ -1314,7 +1319,10 @@ class StreamedExecutionEvents:
 
     def _require_connected(self) -> dict[str, Any]:
         self._take_delivered()
-        if not self._connected or self._state is None:
+        # A disconnect counts only behind the rows received before it: a host
+        # that seals its journal and exits sends its last rows and the end of
+        # the stream together, and no later connection sends them again.
+        if self._state is None or not (self._connected or self._events):
             raise HeadlessApiError(
                 "execution_owner_unavailable", "execution event stream is not connected"
             )
@@ -1392,6 +1400,7 @@ class ExecutionEventPump:
         poll_seconds: float = 0.1,
         page_limit: int = 16,
         set_history_room_subscription: Callable[[Any], None] | None = None,
+        action_callers: ComponentActionCallers | None = None,
     ) -> None:
         if not 0.01 <= poll_seconds <= 5.0:
             raise ValueError("operation event polling period is outside [0.01, 5]")
@@ -1404,6 +1413,8 @@ class ExecutionEventPump:
         self._events = events
         self._set_history_room_subscription = set_history_room_subscription
         self._application_start_id = application_start_id
+        # Who asked for each accepted component action (the service's).
+        self._action_callers = action_callers or ComponentActionCallers()
         self._poll_seconds = poll_seconds
         self._stop = threading.Event()
         self._stream: StreamedExecutionEvents | None = None
@@ -1633,12 +1644,12 @@ class ExecutionEventPump:
             return
         for component_id, last in current.items():
             if recorded.get(component_id) != last:
-                record_activity(
-                    self._core,
-                    component_action_record(
-                        component_id, last["action"], last["outcome"], last.get("error")
-                    ),
+                record = component_action_record(
+                    component_id, last["action"], last["outcome"], last.get("error")
                 )
+                if (named := self._action_callers.take(component_id, last)) is not None:
+                    record["caller"] = named
+                record_activity(self._core, record)
 
     @staticmethod
     def _idle_application_start_id(response: dict[str, Any]) -> str | None:
@@ -1684,12 +1695,15 @@ class ExecutionEventPump:
             self._notify_change()
 
     def _observe_component_faults(self, model: dict[str, Any]) -> None:
-        """OD-247: one operator alarm per component in fault.
+        """OD-247: one operator alarm per component in fault, in an e-stop or
+        offline unasked.
 
         Passes every component whose published state shows a fault, except
         the simulators (`sim_reset`), as they are left out of the cell latch
-        too. The core raises and returns the alarms on edges only. A model
-        without component states (no host) is not observed.
+        too, and every component's state, with its `stop` (an e-stop) unless it
+        is a simulator. The core
+        raises and returns the alarms on edges only. A model without component
+        states (no host) is not observed.
         """
 
         states = model.get("component_states")
@@ -1701,7 +1715,7 @@ class ExecutionEventPump:
                 "fault": {
                     key: value
                     for key, value in state["fault"].items()
-                    if key not in ("since_ns", "since_utc_ns", "details")
+                    if key not in ("since_ns", "since_utc_ns")
                 },
             }
             for state in states
@@ -1715,6 +1729,11 @@ class ExecutionEventPump:
                     "component_id": state["component_id"],
                     "lifecycle": state["lifecycle"],
                     "reason": (state.get("reason") or {}).get("code"),
+                    **({"stop": {
+                        key: value for key, value in state["stop"].items()
+                        if key not in ("since_ns", "since_utc_ns")
+                    }} if isinstance(state.get("stop"), dict)
+                        and "sim_reset" not in state.get("capabilities", ()) else {}),
                 }
                 for state in states
             ]).decode("utf-8"),

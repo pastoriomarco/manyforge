@@ -24,6 +24,8 @@ namespace {
     link::ErrorDetailsComponentFaultT details;
     details.pid = observed.process_exit->pid;
     details.core_dumped = observed.process_exit->core_dumped;
+    details.exit_status = observed.process_exit->exit_status;
+    details.signal = observed.process_exit->signal;
     details.robot_description_sha256 = observed.process_exit->robot_description_sha256;
     details.controllers_sha256 = observed.process_exit->controllers_sha256;
     out.details.Set(std::move(details));

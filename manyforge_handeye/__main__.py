@@ -12,6 +12,7 @@ import os
 import rclpy
 import uvicorn
 
+from .history import solve_recorder
 from .ros_capture import spin_in_thread
 from .run_observer import RunObserver
 from .service import create_app
@@ -28,9 +29,10 @@ class _HandEyeServer(uvicorn.Server):
 
 
 def main() -> None:
-    registry = Registry()
+    control_url = os.environ.get("MANYFORGE_HANDEYE_CONTROL_URL", "ws://127.0.0.1:9010/ws/control")
+    registry = Registry(solve_recorder(control_url))
     node, ros_thread = spin_in_thread(registry)
-    observer = RunObserver(os.environ.get("MANYFORGE_HANDEYE_CONTROL_URL", "ws://127.0.0.1:9010/ws/control"))
+    observer = RunObserver(control_url)
     try:
         server = _HandEyeServer(uvicorn.Config(
             create_app(registry, observer), host=os.environ.get("MANYFORGE_HANDEYE_HOST", "127.0.0.1"),

@@ -401,6 +401,9 @@ struct ApplicationEnd final {
   /// (OD-541 (5)).
   std::string_view ended_by;
   std::optional<ApplicationEndProcess> process;
+  /// Why, when no process exit says it: the typed failure, for its History
+  /// record (`application_end_cause`).
+  std::optional<core::ErrorDTO> cause;
   /// UTC, ISO-8601 with milliseconds and `Z` (the launcher reads the
   /// marker file's text and converts it).
   std::string ended_at_wall;
@@ -822,6 +825,32 @@ enum class CommandKind {
   kRunStartRead,
   kShutdownRuntime,
 };
+
+/// The command's name in its refusal's record (a run-start read is named by
+/// its own kind).
+[[nodiscard]] constexpr std::string_view CommandName(const CommandKind kind) noexcept {
+  switch (kind) {
+    case CommandKind::kDeploymentCandidatePreview: return "deployment_candidate_preview";
+    case CommandKind::kApply: return "apply";
+    case CommandKind::kApplyStatus: return "apply_status";
+    case CommandKind::kApplyAcknowledge: return "apply_acknowledge";
+    case CommandKind::kApplyReleaseForNew: return "apply_release_for_new";
+    case CommandKind::kSceneCommit: return "scene_commit";
+    case CommandKind::kSceneOwnerRead: return "scene_owner_read";
+    case CommandKind::kSceneCandidatePreview: return "scene_candidate_preview";
+    case CommandKind::kScenePoseQuery: return "scene_pose_query";
+    case CommandKind::kSceneRuntimeOwnerRead: return "scene_runtime_owner_read";
+    case CommandKind::kSceneRuntimeObserverOpen: return "scene_runtime_observer_open";
+    case CommandKind::kSceneRuntimeObserve: return "scene_runtime_observe";
+    case CommandKind::kSceneRuntimeLatchBeforePlanning:
+      return "scene_runtime_latch_before_planning";
+    case CommandKind::kSceneRuntimeLatchBetweenNodes:
+      return "scene_runtime_latch_between_nodes";
+    case CommandKind::kRunStartRead: return "run_start_read";
+    case CommandKind::kShutdownRuntime: return "shutdown_runtime";
+  }
+  return {};
+}
 
 /// The run-start read kinds of manager_command v5 (contract §7, O21), on
 /// manager-command.sock and on the engine link's `manager` element.
@@ -3358,9 +3387,17 @@ public:
   [[nodiscard]] core::ErrorDTO Keep(const core::ErrorDTO &error) const {
     auto named = error;
     if (named.producer.empty()) named.producer = std::string(kManagerProducer);
+    // A state read answered "nothing applied" is an answer, no failure: it
+    // has no record of its own.
+    if (detail::IsNothingAppliedAnswer(command_, named.code)) return named;
     return errors_.Keep(named, link_ != nullptr
                                    ? detail::RefusedRequest{request_id_, element_, command_}
-                                   : detail::RefusedRequest{});
+                                   : detail::RefusedRequest{std::nullopt, {}, command_});
+  }
+
+  /// The one-shot request's command, known once it is decoded.
+  void NameCommand(const std::string_view command) {
+    if (link_ == nullptr) command_ = command;
   }
 
   /// The engine request this reply answers; nullopt for a one-shot client.
@@ -4114,8 +4151,10 @@ public:
             site_facts_,
             // OD-547 (1): the Manager records a terminal Apply failure whole
             // once; the retained failure carries the reference.
-            [this](const core::ErrorDTO &error) {
-              return ErrorWriter().Keep(error, {}, "apply_terminal_failure");
+            [this](const core::ErrorDTO &error, const std::string_view event_type) {
+              // Each Apply's failure is its own, never a repeat.
+              return detail::ManagerErrorWriter(error_references_, historian_.get())
+                  .Keep(error, {}, event_type);
             }),
         scene_runtime_owner_([] { return HostMonotonicNs(); },
                              [] { return RandomToken("scene-init-"); }),
@@ -4170,8 +4209,11 @@ public:
     } catch (...) {
       g_abandon_signal_fd.store(-1, std::memory_order_release);
       g_stop_forced_fd.store(-1);
-      CloseHistory();
-      DrainAndCloseStores();
+      // Why this start failed, while History is open (a stop request during
+      // the start is no failure); main prints it as well.
+      if (historian_ != nullptr && g_stop_requested == 0)
+        RecordFailure(CaughtFailure(), "application_start_failed");
+      CloseRecords();
       throw;
     }
   }
@@ -4181,8 +4223,7 @@ public:
   ~ManagerDaemon() {
     g_abandon_signal_fd.store(-1, std::memory_order_release);
     g_stop_forced_fd.store(-1);
-    CloseHistory();
-    DrainAndCloseStores();
+    CloseRecords();
   }
 
   /// OD-298 (a): the main thread only ticks and supervises. It keeps the
@@ -4272,6 +4313,8 @@ public:
           status_board_.AdvanceTick();
           PublishOutstandingExchanges();
           status_board_.NotifyIfChanged();
+          if (historian_ != nullptr)
+            refusal_episodes_.Flush(*historian_, HostHistorianRecordTime());
           if (SuperviseApplication()) {
             EndApplication();
             return kApplicationComponentExitStatus;
@@ -4308,7 +4351,8 @@ public:
                           core::LogText("execution_host event stream lost: ",
                                         core::ErrorJson(*host_event_stream_lost)),
                           host_event_stream_lost->code);
-            RecordApplicationEnd("execution_host_stream_lost", std::nullopt);
+            RecordApplicationEnd("execution_host_stream_lost", std::nullopt,
+                                 host_event_stream_lost);
           }
           EndApplication();
           return kApplicationComponentExitStatus;
@@ -4324,7 +4368,7 @@ public:
                           core::LogText("urgent-control link lost: ",
                                         core::ErrorJson(*urgent_link_lost)),
                           urgent_link_lost->code);
-            RecordApplicationEnd("urgent_link_lost", std::nullopt);
+            RecordApplicationEnd("urgent_link_lost", std::nullopt, urgent_link_lost);
           }
           EndApplication();
           return kApplicationComponentExitStatus;
@@ -4354,7 +4398,7 @@ public:
     } catch (...) {
       // A Manager-internal failure (memory only; the stop sequence's last
       // step writes it).
-      RecordApplicationEnd("manager_failure", std::nullopt);
+      RecordApplicationEnd("manager_failure", std::nullopt, CaughtFailure());
       EndApplication();
       throw;
     }
@@ -5153,7 +5197,8 @@ public:
         } catch (const std::exception &error) {
           core::LogLine(core::LogSeverity::kError, core::LogText("application process launch failed: ",
                                           error.what()));
-          RecordApplicationEnd("manager_failure", std::nullopt);
+          RecordApplicationEnd("manager_failure", std::nullopt,
+                               BoundaryErrorOf(error, "manager_startup_failed"));
           return true;
         }
       }
@@ -5198,6 +5243,9 @@ public:
     // answers on the Stop's change (OD-499 (48)).
     if (!RequestPlannedStopAndWait() && execution_host_adapter_.HasHostChild())
       stop_incomplete_ = true;
+    // After the Halt, which it must not delay.
+    if (application_end_.has_value() && application_end_->cause.has_value())
+      RecordFailure(*application_end_->cause, "application_end_cause");
     // OD-541: the urgent-control link's reader ends after the Halt, before
     // the processes and the host stop (their closes are then no loss).
     if (urgent_link_ != nullptr) urgent_link_->Stop();
@@ -5209,15 +5257,19 @@ public:
           LogStopForced("application_processes");
         }, core::ApplicationRole::kHeadless))
       stop_incomplete_ = true;
+    for (const auto &[role, pid] : application_processes_.TakeKilled())
+      RecordKilledProcess(role, pid);
     try {
       static_cast<void>(active_runtime_.Shutdown());
     } catch (const std::exception &error) {
       stop_incomplete_ = true;
       core::LogLine(core::LogSeverity::kError, core::LogText("execution host shutdown failed: ",
                                       error.what()));
+      RecordFailure(CaughtFailure(), "application_stop_incomplete");
     } catch (...) {
       stop_incomplete_ = true;
       core::LogLine(core::LogSeverity::kError, "execution host shutdown failed");
+      RecordFailure(CaughtFailure(), "application_stop_incomplete");
     }
     // The adapter's stop records the kill of the host (a second stop
     // request); the Manager prints its lines here.
@@ -5228,11 +5280,24 @@ public:
                    "\"execution_host\",\"pid\":"
                 << *killed << "}\n";
       stop_incomplete_ = true;
+      RecordKilledProcess(core::ApplicationRole::kExecutionHost, *killed);
     }
     RecordStreamLostHostExit();
     const auto host_exit = execution_host_adapter_.HostExit();
-    if (host_exit.has_value() && (host_exit->signaled || host_exit->value != 0))
+    if (host_exit.has_value() && (host_exit->signaled || host_exit->value != 0)) {
       stop_incomplete_ = true;
+      // Unless it was killed above, or its exit is what ended the application.
+      if (!killed && !(application_end_.has_value() && application_end_->process.has_value() &&
+                       application_end_->process->pid == host_exit->pid))
+        RecordFailure(
+            core::MakeError("kernel_owner_unavailable",
+                            component_manager::execution_host_child_exit_reason(
+                                host_exit->signaled ? std::nullopt
+                                                    : std::optional<int>(host_exit->value))),
+            "application_stop_incomplete",
+            {.component_id = core::ApplicationRoleText(core::ApplicationRole::kExecutionHost),
+             .pid = host_exit->pid});
+    }
     // The host is reaped: its stream ends with its terminal message (the
     // seal, or a loss) read first; it is then joined.
     AwaitHostEventStreamEnd();
@@ -5249,6 +5314,8 @@ public:
           LogStopForced("application_processes");
         }))
       stop_incomplete_ = true;
+    for (const auto &[role, pid] : application_processes_.TakeKilled())
+      RecordKilledProcess(role, pid);
     StopApplyProgressLane();
     StopNativeManagerLivenessLane();
     // Every step above is done (the Halt request, the processes, the
@@ -5484,13 +5551,72 @@ public:
         exit->pid, exit->signaled, exit->value, exit->core_dumped};
   }
 
+  /// In a catch block: the caught failure of the Manager itself, typed.
+  [[nodiscard]] static core::ErrorDTO CaughtFailure() {
+    try {
+      throw;
+    } catch (const std::exception &error) {
+      return BoundaryErrorOf<link::ErrorDetailsExecutionTimingT>(error, "internal_error");
+    } catch (...) {
+      auto error = core::MakeError("internal_error");
+      error.producer = std::string(kManagerProducer);
+      return error;
+    }
+  }
+
+  /// A failure of the Manager's own that no reply carries, whole in History
+  /// as `event_type` (repeats counted, ErrorWriter); without History one log
+  /// line. Memory only, any lane.
+  void RecordFailure(core::ErrorDTO error, const std::string_view event_type,
+                     const detail::RefusedRequest &concerns = {}) noexcept {
+    try {
+      if (error.producer.empty()) error.producer = std::string(kManagerProducer);
+      if (error.reference == nullptr &&
+          ErrorWriter().Keep(error, concerns, event_type).reference != nullptr)
+        return;
+      core::LogLine(core::LogSeverity::kError,
+                    core::LogText(event_type, ": ", core::ErrorJson(error)), error.code);
+    } catch (...) {
+      // Allocation only: recording never changes what the caller does.
+    }
+  }
+
+  /// A process the stop had to kill, in History (its typed line is printed).
+  void RecordKilledProcess(const core::ApplicationRole role, const pid_t pid) noexcept {
+    try {
+      link::ErrorDetailsHostEventT details;
+      details.component_id = std::string(core::ApplicationRoleText(role));
+      details.pid = pid;
+      RecordFailure(core::MakeError("component_process_killed", std::move(details)),
+                    "application_stop_incomplete",
+                    {.component_id = core::ApplicationRoleText(role), .pid = pid});
+    } catch (...) {
+      // Allocation only, as RecordFailure.
+    }
+  }
+
+  /// RecordFailure once while the same error lasts; the caller resets `last`
+  /// on its next success.
+  void RecordFailureOnChange(std::optional<std::string> &last, core::ErrorDTO error,
+                             const std::string_view event_type) noexcept {
+    try {
+      auto text = core::ErrorJson(error);
+      if (last == text) return;
+      last = std::move(text);
+    } catch (...) {
+      return;  // Allocation only, as RecordFailure.
+    }
+    RecordFailure(std::move(error), event_type);
+  }
+
   /// Main thread, memory only: keeps the first application-ending event
   /// (OD-382). A later event, such as an exit during the stop, is not kept.
   void RecordApplicationEnd(const std::string_view ended_by,
-                            std::optional<ApplicationEndProcess> process) {
+                            std::optional<ApplicationEndProcess> process,
+                            std::optional<core::ErrorDTO> cause = std::nullopt) {
     if (application_end_.has_value()) return;
     application_end_ = ApplicationEnd{
-        ended_by, std::move(process),
+        ended_by, std::move(process), std::move(cause),
         MarkerUtcText(std::chrono::system_clock::now())};
   }
 
@@ -5596,17 +5722,30 @@ public:
   }
 
 private:
-  /// The one shutdown point of the stores: write every queued record, then
-  /// close the Apply journal, the publication store and the bootstrap
-  /// journal. Called only once nothing posts any more. The drain has
-  /// no time limit (OD-187 (1)): it ends when the queue is written; a second
-  /// stop request does not cut it. A close failure is ignored, as the
-  /// stores' destructors ignore it.
-  void DrainAndCloseStores() noexcept {
+  /// The queued store records first: an Apply terminal they commit still
+  /// becomes its History record. Then History, then the stores.
+  void CloseRecords() noexcept {
     core::LogLine(core::LogSeverity::kInfo, "application stop: waiting at manager_records: the "
                       "queued store records to be written");
     record_writer_.DrainAndStop();
     core::LogLine(core::LogSeverity::kInfo, "application stop: manager_records written");
+    // Nothing posts any more: the lanes ended and the writer is drained.
+    std::vector<component_manager::PersistedManagerApplyStatus> apply_records;
+    {
+      std::lock_guard lock(apply_progress_lane_mutex_);
+      apply_records.swap(pending_apply_records_);
+    }
+    for (const auto &status : apply_records) WriteApplyRecord(status);
+    CloseHistory();
+    CloseStores();
+  }
+
+  /// The one shutdown point of the stores, every queued record written: close
+  /// the Apply journal, the publication store and the bootstrap journal.
+  /// Called only once nothing posts any more. The drain before it has no time
+  /// limit (OD-187 (1)): a second stop request does not cut it. A close
+  /// failure is ignored, as the stores' destructors ignore it.
+  void CloseStores() noexcept {
     const auto close_store = [](auto &store) noexcept {
       try {
         store.Close();
@@ -5953,17 +6092,8 @@ private:
           scene_owner_.ReconcileAuthoredSceneAdmissionClaims();
       if (!reconciled.ok()) {
         scene_admission_reconciled_.store(false, std::memory_order_release);
-        const auto error_json = core::ErrorJson(reconciled.error());
-        const auto warning =
-            std::string(reconciled.error().code) + ": " +
-            std::string(link::CutToCeiling(error_json, 1024U).text);
-        if (scene_admission_last_warning_ != warning) {
-          core::LogLine(core::LogSeverity::kWarning,
-                        "Scene admission reconciliation remains closed: " +
-                            warning,
-                        reconciled.error().code);
-          scene_admission_last_warning_ = warning;
-        }
+        RecordFailureOnChange(scene_admission_last_warning_, reconciled.error(),
+                              "scene_admission_closed");
       } else {
         scene_admission_last_warning_.reset();
       }
@@ -6388,17 +6518,29 @@ private:
     return std::move(*status);
   }
 
+  /// The silent engine as the Manager section's `fault` (the Headless API's
+  /// alarm), until a Reset clears it.
+  void PublishEngineSilence(const bool silent) {
+    std::lock_guard source_lock(manager_source_mutex_);
+    engine_silent_fault_.reset();
+    if (silent) {
+      auto fault = core::MakeError(detail::kEngineSilentCode, core::ErrorReason::silent);
+      fault.producer = std::string(detail::kSilenceProducer);
+      engine_silent_fault_ = core::ErrorCanonicalValue(fault);
+    }
+    if (last_manager_payload_ != nullptr)
+      static_cast<void>(PublishManagerValueLocked(static_cast<std::int64_t>(ElapsedNs())));
+  }
+
   /// OD-418 (3): a liveness answer's progress, judged where it arrives (the
-  /// runner lane; no timer). A change is logged once.
+  /// runner lane; no timer). The silence and its clearing are the alarm's
+  /// edges; that the engine answers again is one log line.
   void ObserveEngineProgress(const ProgramEngineProgress &progress) noexcept {
     try {
       switch (engine_silence_.Observe(progress.counter, progress.work_pending,
                                       detail::EngineSilence::Clock::now())) {
         case detail::EngineSilence::Change::kSilent:
-          core::LogLine(core::LogSeverity::kError,
-                        "the Program engine has work waiting but made no progress for 5 s; "
-                        "new run commands are refused until a Reset",
-                        detail::kEngineSilentCode);
+          PublishEngineSilence(true);
           break;
         case detail::EngineSilence::Change::kAnswering:
           core::LogLine(core::LogSeverity::kInfo,
@@ -6409,11 +6551,9 @@ private:
         case detail::EngineSilence::Change::kCleared:
           break;
       }
-      if (engine_silence_.TakeCleared())
-        core::LogLine(core::LogSeverity::kInfo, "a Reset cleared the Program engine's silence",
-                      detail::kEngineSilentCode);
+      if (engine_silence_.TakeCleared()) PublishEngineSilence(false);
     } catch (...) {
-      // Logging availability never changes the judged state.
+      // Publication availability never changes the judged state.
     }
   }
 
@@ -7096,15 +7236,9 @@ private:
               RequestApplySettlementProgress(*pending);
           }
           heartbeat_settlement_last_warning_.reset();
-        } catch (const std::exception &error) {
-          LogOnChange(heartbeat_settlement_last_warning_, core::LogSeverity::kError,
-                      core::LogText("Manager Apply heartbeat settlement "
-                                    "stopped fail-closed: ",
-                                    error.what()));
         } catch (...) {
-          LogOnChange(heartbeat_settlement_last_warning_, core::LogSeverity::kError,
-                      "Manager Apply heartbeat settlement stopped fail-closed "
-                      "after an unknown error");
+          RecordFailureOnChange(heartbeat_settlement_last_warning_, CaughtFailure(),
+                                "apply_settlement_deferred");
         }
       }
       lock.lock();
@@ -7123,16 +7257,18 @@ private:
   /// Under manager_source_mutex_, with a last base value; the Manager's
   /// fault (OD-529) joins every value once raised.
   std::uint64_t PublishManagerValueLocked(const std::int64_t observed_at) {
-    if (outstanding_exchanges_.empty() && !manager_fault_.has_value())
+    // One `fault` at a time: the listener's outranks the engine's.
+    const auto &fault = manager_fault_.has_value() ? manager_fault_ : engine_silent_fault_;
+    if (outstanding_exchanges_.empty() && !fault.has_value())
       return HoldOwnManagerSectionLocked(
           status_board_.Publish(ManagerStatusSection::kManager, observed_at,
                                 *last_manager_payload_),
           last_manager_payload_);
     auto value = outstanding_exchanges_.empty() ? *last_manager_payload_
                                                 : WithOutstandingExchangesLocked();
-    if (manager_fault_.has_value()) {
+    if (fault.has_value()) {
       auto object = std::move(value).take_object();
-      object.emplace_back("fault", *manager_fault_);
+      object.emplace_back("fault", *fault);
       value = CanonicalValue(std::move(object));
     }
     const auto generation =
@@ -7565,17 +7701,10 @@ private:
       static_cast<void>(ObserveRuntimeAndPublish(true));
       periodic_reconcile_last_warning_.reset();
       return !SceneAdmissionReconciliationPending();
-    } catch (const std::exception &error) {
-      TrySubmitFailClosedReadiness();
-      LogOnChange(periodic_reconcile_last_warning_, core::LogSeverity::kError,
-                  core::LogText("Manager daemon periodic reconciliation "
-                                "failed: ",
-                                error.what()));
     } catch (...) {
       TrySubmitFailClosedReadiness();
-      LogOnChange(periodic_reconcile_last_warning_, core::LogSeverity::kError,
-                  "Manager daemon periodic reconciliation failed with an "
-                  "unknown error");
+      RecordFailureOnChange(periodic_reconcile_last_warning_, CaughtFailure(),
+                            "manager_reconcile_failed");
     }
     return false;
   }
@@ -7631,14 +7760,9 @@ private:
       static_cast<void>(PublishSceneRuntimeIfChanged(static_cast<std::int64_t>(ElapsedNs())));
       WakeSceneLane();
       return true;
-    } catch (const std::exception &error) {
-      LogOnChange(periodic_reconcile_last_warning_, core::LogSeverity::kError,
-                  core::LogText("Manager daemon scene runtime publication failed: ",
-                                error.what()));
     } catch (...) {
-      LogOnChange(periodic_reconcile_last_warning_, core::LogSeverity::kError,
-                  "Manager daemon scene runtime publication failed with an "
-                  "unknown error");
+      RecordFailureOnChange(periodic_reconcile_last_warning_, CaughtFailure(),
+                            "manager_reconcile_failed");
     }
     return false;
   }
@@ -7775,21 +7899,15 @@ private:
   /// the record writer's thread, after the terminal committed): it only
   /// posts the status; the lane reads the content and enqueues the records
   /// (design:208). Memory only, never waits on a lane pass. A terminal that
-  /// committed after the lane stopped (History closes after the lane, so
-  /// its writer is not touched here) is not recorded: one line says so.
+  /// committed after the lane stopped is written when the records close
+  /// (CloseRecords).
   void PostApplyRecord(
       const component_manager::PersistedManagerApplyStatus &status) noexcept {
     {
       std::lock_guard lock(apply_progress_lane_mutex_);
-      if (!apply_progress_lane_stop_) {
-        pending_apply_records_.push_back(status);
-        apply_progress_lane_condition_.notify_one();
-        return;
-      }
+      pending_apply_records_.push_back(status);
     }
-    core::LogLine(core::LogSeverity::kWarning,
-                  "Apply record not written to History: the Apply terminal "
-                  "committed after the Apply lane stopped");
+    apply_progress_lane_condition_.notify_one();
   }
 
   /// The durable intent of the Apply that installed `publication`; none for
@@ -8537,6 +8655,8 @@ private:
       }
     } catch (const LocalExchangeStopped &) {
       LogStopForced("halt");
+      RecordFailure(core::MakeError(core::error_codes::kManagerPlannedStopOverrun),
+                    "application_stop_incomplete");
       return false;
     } catch (const std::exception &error) {
       // The host cannot be reached or closed the connection: typed cause.
@@ -8549,6 +8669,16 @@ private:
       }
     }
     if (!outcome.empty()) {
+      try {
+        auto failure = core::MakeError(core::error_codes::kManagerPlannedStopOverrun);
+        if (cause.has_value() && cause->code == failure.code)
+          failure = *cause;
+        else if (cause.has_value())
+          core::SetCause(failure, *cause);
+        RecordFailure(std::move(failure), "application_stop_incomplete");
+      } catch (...) {
+        // Allocation only: the line below still says it.
+      }
       try {
         core::LogLine(core::LogSeverity::kError,
                       core::LogText("application stop: halt not confirmed: outcome=", outcome,
@@ -8625,19 +8755,16 @@ private:
   }
 
   // `false` for one gripper: its next attach, a Program detach, or Reset.
-  // Best effort; a refusal is logged (the host keeps the last level).
+  // Best effort; a refusal is recorded (the host keeps the last level).
   void ClearCarriedObjectLost(const core::ControllableComponentId &component,
                               const core::CommandTargetId &target) noexcept {
     try {
       if (const auto refused =
               ClearCarriedObjectLostLevel(component, target);
-          refused && refused->code != "io_signal_service_unavailable")
-        core::LogLine(core::LogSeverity::kWarning,
-                      core::LogText("carried-object-lost signal was not "
-                                    "cleared for ",
-                                    component.value(), "/", target.value(),
-                                    ": ", refused->code),
-                      refused->code);
+          refused && refused->code != "io_signal_service_unavailable") {
+        RecordFailure(*refused, "carried_object_lost_not_cleared",
+                      {.component_id = component.value(), .command_target_id = target.value()});
+      }
     } catch (...) {
     }
   }
@@ -9161,6 +9288,9 @@ private:
                   error, core::kErrorRequestInvalidCode));
         }
       }();
+      reply.NameCommand(command.kind == CommandKind::kRunStartRead
+                            ? std::string_view(command.run_start_read)
+                            : CommandName(command.kind));
       switch (command.kind) {
       case CommandKind::kDeploymentCandidatePreview: {
         Require(command.deployment_revision.has_value() &&
@@ -9827,6 +9957,8 @@ private:
   // OD-547 (1): the references of the errors the Manager sends, its writer
   // epoch the application start id (nonzero), its sequence from 1.
   core::ErrorReferenceSource error_references_{application_start_id_.value};
+  // The Manager's refusals that repeat: one whole record, then a count.
+  detail::RefusalEpisodes refusal_episodes_{"manager:" + application_start_text_};
   // Counters minted per start (contracts 1.4, 1.16.1); memory only, no lock.
   std::atomic<std::uint64_t> next_apply_number_{0U};
   std::atomic<std::uint64_t> next_request_key_sequence_{0U};
@@ -9876,6 +10008,8 @@ private:
   std::shared_ptr<const CanonicalValue> last_manager_payload_;
   /// OD-529: the Manager's own fault, raised once (`fault` member).
   std::optional<CanonicalValue> manager_fault_;
+  /// The Program engine is silent (PublishEngineSilence), until a Reset.
+  std::optional<CanonicalValue> engine_silent_fault_;
   CanonicalValue::Array outstanding_exchanges_;
   std::shared_ptr<const deployment::RetainedBundle> last_active_bundle_;
   /// OD-641: `last_active_bundle_`'s alarm resource inventory
@@ -9969,7 +10103,7 @@ private:
   /// The writer of the errors the Manager sends (OD-547 (1)): History's
   /// writer, null without History.
   [[nodiscard]] detail::ManagerErrorWriter ErrorWriter() noexcept {
-    return {error_references_, historian_.get()};
+    return {error_references_, historian_.get(), &refusal_episodes_};
   }
 
   /// A Manager change record that could not be made or queued: counted and
@@ -10025,10 +10159,13 @@ private:
       std::optional<AppliedDocument> settings;
       if (site_settings_document_.has_value())
         settings = AppliedDocument{"site_settings", "application/json", *site_settings_document_};
+      const auto software = SoftwareDocument();
       static_cast<void>(historian_->TryEnqueue(
-          ApplicationStartedEvent(application_start_text_, settings, time)));
-      if (settings.has_value())
-        for (auto &event : AppliedContentEvents(*settings, time))
+          ApplicationStartedEvent(application_start_text_, settings, software, time)));
+      std::vector<AppliedDocument> documents{software};
+      if (settings.has_value()) documents.push_back(*settings);
+      for (const auto &document : documents)
+        for (auto &event : AppliedContentEvents(document, time))
           static_cast<void>(historian_->TryEnqueue(std::move(event)));
     } catch (const std::exception &error) {
       // Counted as a lost record, as a queue overflow is.
@@ -10054,13 +10191,11 @@ private:
     // snapshot before starting either writer, even if no new rows arrive.
     if (const auto last = history_store_->LastCommittedSequence(); last != 0U)
       publish(last);
-    history_losses_ = std::make_shared<ManagerHistoryStore>(history_store_);
-    historian_ = std::make_unique<AsyncEventHistorian>(history_losses_);
+    historian_ = std::make_unique<AsyncEventHistorian>(history_store_);
     history_socket_ = std::make_unique<CommandSocket>(config_.manager_run_root,
                                                       kManagerHistorySocketName);
     history_server_ = std::make_unique<HistoryServer>(
-        history_socket_->get(), history_store_, *historian_, application_start_text_,
-        history_losses_);
+        history_socket_->get(), history_store_, *historian_, application_start_text_);
     // OD-589 (c), (f): the writer's progress (W moved, room for a held
     // operation record, a chain failure) wakes the writes connections (W
     // answers, held records) and the stop sequence's delivery step; outside
@@ -10097,11 +10232,17 @@ private:
     if (records_reader_ != nullptr) records_reader_->Close();
     records_reader_.reset();
     if (history_server_ != nullptr) history_server_->Close();
-    if (historian_ != nullptr) historian_->Shutdown();
+    if (historian_ != nullptr) {
+      try {
+        refusal_episodes_.Flush(*historian_, HostHistorianRecordTime(), true);
+      } catch (...) {
+        // Allocation only: each episode's first refusal is recorded.
+      }
+      historian_->Shutdown();
+    }
     history_server_.reset();
     history_socket_.reset();
     historian_.reset();
-    history_losses_.reset();
     if (history_store_ != nullptr) {
       try {
         history_store_->Close();
@@ -10769,7 +10910,6 @@ private:
   // opened in the constructor, closed in the destructor).
   std::shared_ptr<SqliteEventHistoryStore> history_store_;
   // The historian's store: both writers' losses mark the coverage.
-  std::shared_ptr<ManagerHistoryStore> history_losses_;
   std::unique_ptr<AsyncEventHistorian> historian_;
   std::unique_ptr<CommandSocket> history_socket_;
   std::unique_ptr<HistoryServer> history_server_;

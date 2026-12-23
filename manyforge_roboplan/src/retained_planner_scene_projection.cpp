@@ -13,6 +13,7 @@
 #include <manyforge_core/logical_scene_identity.hpp>
 #include <manyforge_core/logical_scene_projection.hpp>
 #include <manyforge_core/execution_event_change_signal.hpp>
+#include <manyforge_roboplan/host_error_report.hpp>
 #include <manyforge_roboplan/retained_planner_scene_projection.hpp>
 #include <manyforge_core/process_diagnostics.hpp>
 #include <manyforge_roboplan/occupancy_mask_authority.hpp>
@@ -170,8 +171,13 @@ std::uint64_t HostProjectionHealthRevision() noexcept {
 
 void RetainedPlannerSceneProjection::HealthPublishingMutex::unlock() noexcept {
   const bool changed = std::exchange(health_changed_, false);
+  auto lost = std::exchange(lost_, std::nullopt);
+  const bool healthy = std::exchange(healthy_, false);
+  if (lost || healthy) lost_reported_ = lost.has_value();
   mutex_.unlock();
   if (changed) PublishProjectionHealthChange();
+  if (lost) condition_.Raise(std::move(*lost));
+  else if (healthy) condition_.Clear();
 }
 
 void RetainedPlannerSceneProjection::NoteHealthLocked(
@@ -181,6 +187,11 @@ void RetainedPlannerSceneProjection::NoteHealthLocked(
       before.active_projection_revision != health_.active_projection_revision ||
       before.error != health_.error)
     mutex_.NoteHealthChanged();
+  // A rebuild that fails is its caller's refusal, not another loss.
+  if (before.state == core::ProjectionHealthState::kHealthy &&
+      health_.state == core::ProjectionHealthState::kDesynchronized && health_.error)
+    mutex_.NoteWorldLost(*health_.error);
+  if (health_.state == core::ProjectionHealthState::kHealthy) mutex_.NoteHealthy();
 }
 
 RetainedPlannerSceneProjection::RetainedPlannerSceneProjection(
@@ -194,6 +205,7 @@ RetainedPlannerSceneProjection::RetainedPlannerSceneProjection(
       frame_resolver_(std::move(frame_resolver)),
       execution_host_binding_(std::move(execution_host_binding)),
       config_(std::move(config)), clock_(std::move(clock)),
+      mutex_("scene_projection:" + execution_host_binding_.provider_binding_id.value()),
       health_{execution_host_binding_,
               1U,
               core::ProjectionHealthState::kUninitialized,

@@ -43,6 +43,9 @@ struct PreparedMotionDiagnosticsDTO final {
   std::optional<PreparedGoalBaseFrameDTO> goal_base_frame{};
   std::optional<ControlledStateDTO> planner_start_state{};
   std::optional<std::uint32_t> planning_attempt_index{};
+  /// Why the first path was rejected and planned again; absent when it was
+  /// not. `planning_attempt_index` counts the attempts.
+  std::optional<ErrorDTO> replan_error{};
 
   friend bool operator==(const PreparedMotionDiagnosticsDTO&,
                          const PreparedMotionDiagnosticsDTO&) = default;

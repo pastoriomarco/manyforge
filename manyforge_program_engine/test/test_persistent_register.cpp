@@ -6,6 +6,7 @@
 // The writer is exercised on a real directory; the one stall (a FIFO where
 // the writer's temporary file goes) is released by the test itself.
 
+#include "history_capture_support.hpp"
 #include "value_test_support.hpp"
 
 #include "manyforge_program_engine/json_text.hpp"
@@ -17,9 +18,12 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <span>
 #include <sstream>
 #include <thread>
 
@@ -533,6 +537,126 @@ TEST_F(RegisterTest, ARunWriteOfAPersistentKeyReachesTheRegisterAtItsResult) {
       store->ResetToInitial("count", OperatorOrigin())));
   EXPECT_EQ(std::get<CanonicalValue>(store->Read("count")), Int(0));
   EXPECT_TRUE(registry->Values(kProject).empty());
+}
+
+/// The writer's records, with the wait a test needs.
+class SaveRecords final : public RecordSubmitter {
+ public:
+  bool SubmitAttempt(const AttemptRecordFacts &) noexcept override { return true; }
+  void SubmitRunEvent(RunEventFacts &&) noexcept override {}
+  void SubmitTriggerAnswer(const TriggerAnswerFacts &) noexcept override {}
+  void CountLost(std::uint64_t) noexcept override {}
+  void SubmitRecord(const std::span<const std::uint8_t> frame) noexcept override {
+    const std::lock_guard lock(mutex_);
+    records_.push_back(history_test::StoredRecord(frame));
+    changed_.notify_all();
+  }
+  [[nodiscard]] std::vector<CanonicalValue> Await(const std::size_t count) {
+    std::unique_lock lock(mutex_);
+    changed_.wait_for(lock, std::chrono::seconds(5), [&] { return records_.size() >= count; });
+    return records_;
+  }
+
+ private:
+  std::mutex mutex_;
+  std::condition_variable changed_;
+  std::vector<CanonicalValue> records_;
+};
+
+// Values that are not on the disk are lost at the next start: History gets the
+// first failed write whole and, once they stayed saved, one end with the count.
+TEST_F(RegisterTest, FailedSavesAreOneRecordAndOneEndWithTheirCount) {
+  const auto temporary = directory_ / ("." + std::string(kRegisterFileName) + ".tmp");
+  SaveRecords records;
+  auto opened = PersistentRegister::Open(directory_, std::string(kStart), log_, &records, std::chrono::milliseconds(200));
+  ASSERT_TRUE(std::holds_alternative<std::unique_ptr<PersistentRegister>>(opened));
+  auto registry = std::get<std::unique_ptr<PersistentRegister>>(std::move(opened));
+  KeyDeclaration key;
+  key.key = "count";
+  key.type = "int64";
+  key.persistence = KeyPersistence::kPersistent;
+  const auto written = [this](const std::size_t lines) {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < until) {
+      {
+        const std::lock_guard lock(log_.mutex);
+        if (log_.lines.size() >= lines)
+          return true;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+  };
+  std::filesystem::create_directories(temporary);  // its open fails
+  for (int i = 1; i <= 5; ++i) {
+    ASSERT_FALSE(registry->Commit("/projects/cell", key, CanonicalValue(static_cast<double>(i)), {}).has_value());
+    ASSERT_TRUE(written(static_cast<std::size_t>(i)));
+  }
+  auto found = records.Await(1U);
+  ASSERT_EQ(found.size(), 1U);
+  EXPECT_EQ(*found[0].find_object_member("command"), CanonicalValue("stored_values_save"));
+  EXPECT_EQ(*found[0].find_object_member("outcome"), CanonicalValue("failed"));
+  EXPECT_EQ(*found[0].find_object_member("keys"), CanonicalValue("count"));
+  EXPECT_EQ(*found[0].find_object_member("error")->find_object_member("code"),
+            CanonicalValue("persistent_key_storage_unavailable"));
+  EXPECT_NE(found[0].find_object_member("error")->find_object_member("external_text"), nullptr);
+  std::filesystem::remove_all(temporary);
+  ASSERT_FALSE(registry->Commit("/projects/cell", key, CanonicalValue(9.0), {}).has_value());
+  found = records.Await(2U);
+  ASSERT_EQ(found.size(), 2U);
+  EXPECT_EQ(*found[1].find_object_member("outcome"), CanonicalValue("succeeded"));
+  EXPECT_EQ(*found[1].find_object_member("failed_writes"), CanonicalValue(5.0));
+  EXPECT_NE(found[1].find_object_member("duration_ms"), nullptr);
+}
+
+// The engine ends while the values are not saved, and its last try saves them.
+TEST_F(RegisterTest, ALastTryThatSavesTheValuesIsRecorded) {
+  const auto temporary = directory_ / ("." + std::string(kRegisterFileName) + ".tmp");
+  SaveRecords records;
+  auto opened = PersistentRegister::Open(directory_, std::string(kStart), log_, &records);
+  ASSERT_TRUE(std::holds_alternative<std::unique_ptr<PersistentRegister>>(opened));
+  auto registry = std::get<std::unique_ptr<PersistentRegister>>(std::move(opened));
+  KeyDeclaration key;
+  key.key = "count";
+  key.type = "int64";
+  key.persistence = KeyPersistence::kPersistent;
+  std::filesystem::create_directories(temporary);  // its open fails
+  ASSERT_FALSE(registry->Commit("/projects/cell", key, CanonicalValue(1.0), {}).has_value());
+  ASSERT_EQ(records.Await(1U).size(), 1U);
+  std::filesystem::remove_all(temporary);
+  registry.reset();
+  const auto found = records.Await(2U);
+  ASSERT_EQ(found.size(), 2U);
+  EXPECT_EQ(*found[1].find_object_member("outcome"), CanonicalValue("succeeded"));
+  EXPECT_EQ(*found[1].find_object_member("failed_writes"), CanonicalValue(1.0));
+}
+
+// Values that keep changing do not hold the end of the episode back.
+TEST_F(RegisterTest, TheFailedSavesEndWhileChangesKeepComing) {
+  const auto temporary = directory_ / ("." + std::string(kRegisterFileName) + ".tmp");
+  constexpr auto kQuiet = std::chrono::milliseconds(300);
+  SaveRecords records;
+  auto opened = PersistentRegister::Open(directory_, std::string(kStart), log_, &records, kQuiet);
+  ASSERT_TRUE(std::holds_alternative<std::unique_ptr<PersistentRegister>>(opened));
+  auto registry = std::get<std::unique_ptr<PersistentRegister>>(std::move(opened));
+  KeyDeclaration key;
+  key.key = "count";
+  key.type = "int64";
+  key.persistence = KeyPersistence::kPersistent;
+  std::filesystem::create_directories(temporary);  // its open fails
+  ASSERT_FALSE(registry->Commit("/projects/cell", key, CanonicalValue(0.0), {}).has_value());
+  ASSERT_EQ(records.Await(1U).size(), 1U);
+  std::filesystem::remove_all(temporary);
+  std::size_t found = 1U;
+  const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  for (int i = 1; found < 2U && std::chrono::steady_clock::now() < until; ++i) {
+    ASSERT_FALSE(registry->Commit("/projects/cell", key, CanonicalValue(static_cast<double>(i)), {}).has_value());
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    found = records.Await(0U).size();
+  }
+  EXPECT_EQ(found, 2U);
+  registry.reset();
+  EXPECT_EQ(records.Await(0U).size(), 2U);  // ended once
 }
 
 }  // namespace

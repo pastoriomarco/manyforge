@@ -360,6 +360,8 @@ struct Arms {
     case L1Request::simulator_cancel: return {C::NONE, A::NONE, R::simulator_cancel};
     case L1Request::run_open_run: return {C::register_program_run_capture, A::NONE, R::run_open_run};
     case L1Request::run_close_run: return {C::NONE, A::run_close_run, R::run_close_run};
+    case L1Request::run_release_manual_operations:
+      return {C::NONE, A::NONE, R::run_release_manual_operations};
     case L1Request::run_start_program_selection:
       return {C::start_program_selection, A::NONE, R::run_start_program_selection};
     case L1Request::run_release_program_selection:
@@ -1013,6 +1015,12 @@ bool EngineElements::Pump() {
     if (probe.kind == OpenedKind::kOperation) {
       auto end = host_.MotionEnd(probe.id);
       if (!end) continue;
+      // A completed operation is answered once the Kernel has retired it: the
+      // next node's motion on this robot would otherwise meet it and be
+      // refused as busy. Its retirement wakes this pass.
+      if (end->resident && end->state && end->state->state == core::OperationStateKind::kCompleted &&
+          !end->state->stop_event_id)
+        continue;
       auto opened = Take(probe.request_id, false);
       if (!opened || !opened->reply) continue;  // armed, cancelled or closed meanwhile
       EndMock(probe.request_id);
@@ -1236,6 +1244,9 @@ void EngineElements::Serve(RoutedRequest request, Reply reply, const std::stop_t
       case L1Request::perception_mark_part: Perceive(request, std::move(reply), stop); return;
       case L1Request::run_open_run: OpenRun(request, std::move(reply)); return;
       case L1Request::run_close_run: CloseRun(request, std::move(reply), stop); return;
+      case L1Request::run_release_manual_operations:
+        ReleaseManualOperations(request, std::move(reply), stop);
+        return;
       case L1Request::io_register_io_watch: RegisterIoWatch(request, std::move(reply)); return;
       case L1Request::io_release_io_watch: ReleaseIoWatch(request, std::move(reply)); return;
       case L1Request::rules_watch_value: WatchValue(request, std::move(reply)); return;
@@ -1493,8 +1504,8 @@ void EngineElements::PrepareTarget(const RoutedRequest &request, Reply reply,
     miss = link::P2BlendReasonCode::joined_path_unavailable;
   else if (join == core::PreparedJoin::kMissedDeadline)
     miss = link::P2BlendReasonCode::not_prepared_in_time;
-  // The join's typed refusal travels with joined_path_unavailable.
-  const auto join_error = join == core::PreparedJoin::kUnavailable && refusal
+  // The join's typed refusal travels with its miss.
+  const auto join_error = miss && refusal
       ? typed_values::WriteLinkError(builder, *refusal, Producer()) : flatbuffers::Offset<link::LinkError>{};
   const auto result = link::CreatePrepareResult(
       builder, id, link::PreparationStatus::ready, join == core::PreparedJoin::kReady, join_error, miss,
@@ -2480,6 +2491,23 @@ void EngineElements::CloseRun(const RoutedRequest &request, Reply reply, const s
   // R4: the run's frame slots, after its result is handed over (removed
   // from the link once that result is on it).
   if (!slots.empty()) facts_.remove_frame_slots(slots.mapped().frames);
+}
+
+void EngineElements::ReleaseManualOperations(const RoutedRequest &request, Reply reply, const std::stop_token stop) {
+  const auto &context = *request.frame().body_as_run_release_manual_operations()->request_context();
+  const auto key = core::ParseRequestKey(context.request_key()->string_view());
+  if (!key) {
+    Refuse(reply, Invalid("release_manual_operations.request_key", core::ProblemKind::invalid_identifier));
+    return;
+  }
+  if (auto refused = host_.ReleaseManualOperations({*key, context.source_label()->str()}, stop)) {
+    Refuse(reply, *refused);
+    return;
+  }
+  auto &encoder = AnswerEncoder();
+  encoder.Begin();
+  Result(reply, encoder, link::L1Result::run_release_manual_operations,
+         link::CreateReleaseManualOperationsResult(encoder.builder()).Union());
 }
 
 // ---------------------------------------------------------------------------

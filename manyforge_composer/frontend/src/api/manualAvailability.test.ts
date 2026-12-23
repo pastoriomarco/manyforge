@@ -15,6 +15,8 @@ const reply = {
   intent_digest: `sha256:${'a'.repeat(64)}`,
   availability: { available: true, cleanup_required: true, unavailable_reason: null },
   manual_handover: context,
+  // Added by Headless to every reply that names a request key.
+  application_start_id: START, display: '3f9a/k12233445',
 };
 
 afterEach(() => vi.unstubAllGlobals());
@@ -31,6 +33,7 @@ it('keeps opaque held context, including revision zero, separate from availabili
 it.each([
   { ...reply, handover: { producer_node_indices: [0] } },
   { ...reply, manual_handover: null },
+  { ...reply, application_start_id: undefined },
   { ...reply, availability: { ...reply.availability, available: false } },
   { ...reply, manual_handover: { ...context, hold_revision: -1 } },
   { ...reply, manual_handover: { ...context, claim_generation: 0 } },

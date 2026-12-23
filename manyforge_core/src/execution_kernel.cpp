@@ -4755,6 +4755,7 @@ std::unique_ptr<ExecutionKernel::JoinedPath> ExecutionKernel::prepare_joined_pat
         knot.accelerations_rad_s2 != seam.value().accelerations_rad_s2 ||
         !cached_trajectory_matches_request_goal(kinematics_, path, request).compatible)
       return {};
+    path.cartesian_waypoint_times_s = detail::joined_waypoint_times(b, path, rejoin_s);
     auto projection = inventory;
     bool collision = false;
     auto validated = validate_trajectory(
@@ -4767,7 +4768,7 @@ std::unique_ptr<ExecutionKernel::JoinedPath> ExecutionKernel::prepare_joined_pat
     if (stop.stop_requested() || validation->is_cancel_requested()) return {};
     if (!validated.ok()) {
       if (collision) {
-        miss = {PreparedJoin::kCollision};
+        miss = {PreparedJoin::kCollision, std::nullopt, validated.error()};
       } else {
         const auto failure = join_failure(validated.error(), JoinFailure::continuity);
         miss = {PreparedJoin::kUnavailable, failure, join_refusal(validated.error(), failure)};
@@ -6115,7 +6116,9 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
         source->trajectory.waypoints.empty() ||
         divergence >= source->trajectory.waypoints.back().time_from_start_s)
       return Result<void>::Err(failed(ErrorReason::motion_replacement_future_lead_unavailable));
-    auto prefix = slice_future_trajectory(source->trajectory, cursor);
+    // A blended source's waypoint times only serve its own Resume.
+    auto prefix = slice_future_trajectory(source->trajectory, cursor,
+                                          !source->blend_cut_s.has_value());
     auto cut = sample_trajectory(source->trajectory, divergence);
     auto start = sample_trajectory(source->trajectory, cursor);
     if (!prefix.ok()) return Result<void>::Err(prefix.error());
@@ -6942,10 +6945,10 @@ Result<ResolvedPreparedMotionExecutionSnapshotDTO> ExecutionKernel::ObservePrepa
     if (const auto cursor = snapshot.stopped_trajectory_time_s) {
       const auto* motion = std::get_if<PreparedMotionExecutionDTO>(
           &snapshot.last_dispatched_participant->payload);
+      // A position off the dispatched path says nothing: progress unknown.
       if (!std::isfinite(*cursor) || *cursor < 0.0 || !motion || motion->trajectory.waypoints.empty() ||
           *cursor > motion->trajectory.waypoints.back().time_from_start_s)
-        return Result<ResolvedPreparedMotionExecutionSnapshotDTO>::Err(
-            MakeError(kErrorInvariantViolation, ErrorReason::prepared_motion_cursor_invalid));
+        snapshot.stopped_trajectory_time_s.reset();
     }
   }
   return Result<ResolvedPreparedMotionExecutionSnapshotDTO>::Ok(std::move(snapshot));
@@ -9144,9 +9147,23 @@ void ExecutionKernel::emit_runtime_monitor_fault(ErrorDTO error) {
 
 void ExecutionKernel::report_runtime_collision_late_episode(
     const RuntimeCollisionMonitorLateEpisode& episode) {
-  // Runs on the robot's check thread: only copies and one schedule call; the
-  // Monitoring lane writes the line. Values only, so the line never touches
-  // this engine.
+  // Runs on the robot's check thread, or where monitoring is stopped: only
+  // copies and one schedule call; the Monitoring lane reports. Values only, so
+  // the report never touches this engine.
+  if (config_.late_collision_checks) {
+    const auto scheduled = schedule_scoped_deadline_if_attached(
+        clock_.now(),
+        [report = config_.late_collision_checks, label = config_.log_label,
+         period_ns = config_.collision_monitor_period_ns,
+         episode]() { report(label, period_ns, episode); },
+        SchedulerPriority::Monitoring);
+    // While this engine is taken down it schedules nothing more.
+    if (!scheduled)
+      config_.late_collision_checks(config_.log_label, config_.collision_monitor_period_ns,
+                                    episode);
+    return;
+  }
+  if (!episode.run_started) return;  // one line per monitoring run
   (void)schedule_scoped_deadline_if_attached(
       clock_.now(),
       [label = config_.log_label, period_ns = config_.collision_monitor_period_ns, episode]() {
@@ -9404,18 +9421,21 @@ Result<void> ExecutionKernel::collision_check_tick() {
             ? CollisionPairClassificationMember::blocking_collision
             : CollisionPairClassificationMember::diagnostic_incomplete;
   }
+  const auto raw = [&](std::string_view key, std::string_view value) {
+    auto item = std::make_unique<link::ErrorDetailsExecutionAbortCollisionResultRawDiagnosticsItemT>();
+    item->key = std::string(key);
+    item->value = std::string(value);
+    record().raw_diagnostics.push_back(std::move(item));
+  };
+  // The same diagnostic a path check gives for a snapshot its engine refused.
+  if (!outcome.engine_failure_text.empty())
+    raw("snapshot_sync_error",
+        link::CutToCeiling(outcome.engine_failure_text, 256U).text);
   const auto* rule = outcome.contact_rule;
   const auto* rule_contact = rule != nullptr ? rule->contact() : nullptr;
   const auto* rule_release = rule != nullptr ? rule->release() : nullptr;
   if (outcome.contact_rule_violation != RuntimeContactRuleViolation::kNone) {
     // The query's own violation record, as the validation engine reports it.
-    auto& result = record();
-    const auto raw = [&](std::string_view key, std::string_view value) {
-      auto item = std::make_unique<link::ErrorDetailsExecutionAbortCollisionResultRawDiagnosticsItemT>();
-      item->key = std::string(key);
-      item->value = std::string(value);
-      result.raw_diagnostics.push_back(std::move(item));
-    };
     if (rule != nullptr) raw("contact_rule_id", rule->rule_id);
     raw("contact_rule_violation",
         outcome.contact_rule_violation == RuntimeContactRuleViolation::kMissingClearance

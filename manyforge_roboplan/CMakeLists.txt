@@ -200,7 +200,9 @@ target_compile_definitions(manyforge_roboplan_collision_projection PRIVATE
 target_link_libraries(manyforge_roboplan_collision_projection PUBLIC
   manyforge_collision
   manyforge_core
-  PRIVATE manyforge::content_identity
+  manyforge_roboplan_host_error_report
+  PRIVATE
+  manyforge::content_identity
   manyforge_occupancy_map::manyforge_occupancy_map)
 
 add_library(manyforge_roboplan_native_state_projection
@@ -273,6 +275,16 @@ target_include_directories(manyforge_geometric_contact_input_provider PUBLIC
 target_link_libraries(manyforge_geometric_contact_input_provider PUBLIC
   manyforge_core PRIVATE Threads::Threads)
 
+# The host's failures for its History records, reported from any of its
+# libraries (memory only; the host installs the writer).
+add_library(manyforge_roboplan_host_error_report
+  src/host_error_report.cpp)
+target_include_directories(manyforge_roboplan_host_error_report PUBLIC
+  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+  $<INSTALL_INTERFACE:include>)
+target_link_libraries(manyforge_roboplan_host_error_report
+  PUBLIC manyforge_core)
+
 add_library(manyforge_roboplan_execution_host_support
   src/execution_host_support.cpp
   src/host_component_runtime.cpp
@@ -281,7 +293,7 @@ target_include_directories(manyforge_roboplan_execution_host_support PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
 target_link_libraries(manyforge_roboplan_execution_host_support
-  PUBLIC manyforge_core
+  PUBLIC manyforge_core manyforge_roboplan_host_error_report
   PRIVATE Threads::Threads)
 
 # The ROS-free mapping of a ros2_control connection's
@@ -337,7 +349,7 @@ target_include_directories(manyforge_roboplan_controller_launch_process
     $<INSTALL_INTERFACE:include>)
 target_link_libraries(manyforge_roboplan_controller_launch_process
   PUBLIC manyforge_roboplan_controller_launch_artifacts manyforge::content_identity
-  PRIVATE manyforge_roboplan_child_spawn_thread Threads::Threads)
+  PRIVATE manyforge_roboplan_child_spawn_thread manyforge_roboplan_host_error_report Threads::Threads)
 
 add_library(manyforge_roboplan_native_focused_adapters
   src/retained_focused_adapters.cpp)
@@ -397,7 +409,8 @@ target_include_directories(manyforge_roboplan_planner_backend PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
 target_link_libraries(manyforge_roboplan_planner_backend PUBLIC
-  manyforge_roboplan_native_candidate)
+  manyforge_roboplan_native_candidate
+  manyforge_roboplan_host_error_report)
 
 # The host's seams with the occupancy map (OD-649): the bundle carried with
 # a map control and the planner's encoding.
@@ -807,7 +820,7 @@ add_library(manyforge_roboplan_cell_admission_command_codec
 target_include_directories(manyforge_roboplan_cell_admission_command_codec
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(manyforge_roboplan_cell_admission_command_codec
-  PUBLIC manyforge_component_manager manyforge::content_identity
+  PUBLIC manyforge_component_manager manyforge_roboplan_host_error_report manyforge::content_identity
   PRIVATE SQLite::SQLite3)
 
 install(TARGETS manyforge_roboplan_candidate_worker RUNTIME DESTINATION bin)
@@ -848,7 +861,8 @@ target_include_directories(manyforge_roboplan_engine_routing
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_link_libraries(manyforge_roboplan_engine_routing
-  PUBLIC manyforge_core manyforge::engine_link manyforge::link_schema
+  PUBLIC manyforge_core manyforge_roboplan_host_error_report
+    manyforge::engine_link manyforge::link_schema
     manyforge::link_schema_canonical manyforge::content_identity Threads::Threads)
 
 if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
@@ -1975,6 +1989,7 @@ if(BUILD_TESTING)
     target_include_directories(test_execution_event_stream PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(test_execution_event_stream PRIVATE
+      manyforge_roboplan_host_error_report
       manyforge_core manyforge::content_identity manyforge::private_stream
       manyforge::link_schema Threads::Threads GTest::gtest_main)
 
@@ -1985,6 +2000,7 @@ if(BUILD_TESTING)
     target_include_directories(test_signal_recorder_lane PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(test_signal_recorder_lane PRIVATE
+      manyforge_roboplan_host_error_report
       manyforge_ros2_control_execution manyforge_core manyforge::content_identity
       manyforge::private_stream manyforge::link_schema Threads::Threads GTest::gtest_main)
 
@@ -1994,6 +2010,7 @@ if(BUILD_TESTING)
     target_include_directories(test_execution_host_history_record PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(test_execution_host_history_record PRIVATE
+      manyforge_roboplan_host_error_report
       manyforge_core manyforge::content_identity manyforge::private_stream
       manyforge::link_schema GTest::gtest_main)
 

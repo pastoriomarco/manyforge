@@ -10,7 +10,9 @@
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/motion_interrupt/stop_profile_mapper.hpp>
 #include <manyforge_core/program_frame_identity.hpp>
+#include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_roboplan/host_error_report.hpp>
 #include <manyforge_roboplan/retained_execution_host.hpp>
 #include <manyforge_roboplan/retained_cell_runtime.hpp>
 #include <manyforge_roboplan/retained_gripper_runtime.hpp>
@@ -1443,6 +1445,18 @@ create_retained_execution_host_participants(
                                    input.cell_model_state};
   config.kernel.log_label =
       runtime->motion_binding.value().controllable_component_id.value();
+  config.kernel.late_collision_checks =
+      [](const std::string &component_id, const core::Duration period_ns,
+         const core::RuntimeCollisionMonitorLateEpisode &late) {
+        link::ErrorDetailsHostEventT details;
+        details.component_id = component_id;
+        details.late_by_ns = late.late_by_ns;
+        details.period_ns = static_cast<std::uint64_t>(period_ns);
+        RecordHostCondition(
+            "collision_checks:" + component_id,
+            core::MakeError(core::error_codes::kRuntimeCollisionChecksLate, std::move(details)),
+            core::LogSeverity::kWarning, std::nullopt, late.late_checks);
+      };
   runtime->participant_engine = std::make_shared<core::ExecutionKernel>(
       runtime->planner, ports, runtime->execution, runtime->clock,
       *runtime->scheduler, runtime->cache, std::move(config.kernel));

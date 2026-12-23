@@ -1380,9 +1380,11 @@ struct StopStaticFacts final {
   return std::nullopt;
 }
 
-/// A participant's terminal error known only by its status code.
+/// A participant's terminal error known only by its status code. One that
+/// ended badly and names no error broke its contract; "success" is no error.
 [[nodiscard]] inline ErrorDTO status_error(ErrorCode code) {
-  return MakeError(code, ErrorReason::subordinate_terminal_error);
+  return MakeError(code == ErrorCode::kSuccess ? ErrorCode::kInvariantViolation : code,
+                   ErrorReason::subordinate_terminal_error);
 }
 
 /// The initial status of an operation seeded with `scale` (initial_scale_status).
@@ -1604,13 +1606,24 @@ struct ResourceAddressedExecutionKernel::ProgramCycleClaimRun::MotionContinuatio
   RuntimeParticipantBinding binding;
   std::shared_ptr<const detail::MotionResumeIntent> intent;
   ResolvedFrameDTO base_frame;
-  ResolvedFrameDTO tcp_frame;
   PlannerCapabilityBindingDTO planner_capability;
   std::size_t authored_motion_kind{};
-  /// Set, with no intent, when a sent take-over newcomer's rest cannot be
-  /// captured: its next attempt is refused as Resume refuses a stopped
-  /// motion whose continuation cannot be captured (OD-269).
-  std::optional<ErrorDTO> resume_refusal{};
+
+  /// Whether the node's new attempt continues this motion. Its TCP may differ:
+  /// a move at the Active TCP goes on to the same targets with the TCP
+  /// selected now, which the attempt resolved itself. The endpoint is all of
+  /// the binding that the TCP selection determines; the rest stays exact.
+  [[nodiscard]] bool continued_by(const ProgramNodeExecutionScopeDTO& attempt,
+                                  const RuntimeParticipantBindingDTO& attempt_binding,
+                                  const ExecuteRequestDTO& request) const {
+    auto expected = binding.value();
+    expected.motion_endpoint = attempt_binding.motion_endpoint;
+    return origin.node_instance_id == attempt.node_instance_id &&
+           origin.node_attempt_id != attempt.node_attempt_id && expected == attempt_binding &&
+           base_frame == request.binding.base_frame &&
+           planner_capability == request.binding.planner_capability_binding &&
+           authored_motion_kind == request.motion.index();
+  }
 };
 
 /// A runtime collision the monitor or look-ahead proved: in contact, by a
@@ -1703,6 +1716,9 @@ struct StopParticipantAttempt final {
   /// The Kernel's own watchdog: a controlled stage's own deadline, and the
   /// software-hard stage's deadline (P7, F4); absent for a gripper cancel.
   std::optional<std::int64_t> stage_deadline_ns;
+  /// Why the Kernel gave the stage up itself (deadline, no budget, no usable
+  /// result); the stage's own error stays in its result until the attempt ends.
+  std::optional<ErrorDTO> failure;
 };
 
 /// The working data of one participant's Stop attempt (§2.2): member
@@ -1713,7 +1729,15 @@ struct StopParticipantAttempt final {
 /// port, engines, the executed plan through `stop.plan`) is read there, never
 /// copied. Its per-participant progress logic is today's `ProgressStop`.
 struct StopParticipantWork final {
-  StopParticipantWork() { retained_results.reserve(kMaxStopEscalationStages * 2U); }
+  StopParticipantWork() {
+    retained_results.reserve(kMaxStopEscalationStages * 2U);
+    deviation = prepare_deviation();
+  }
+  [[nodiscard]] static std::shared_ptr<StopDeviation> prepare_deviation() {
+    auto prepared = std::make_shared<StopDeviation>();
+    prepared->failed_stages.reserve(kMaxStopEscalationStages);
+    return prepared;
+  }
 
   /// The operation revision after this attempt's acceptance (E4).
   OperationRevision accepted_operation_revision{0U};
@@ -1756,6 +1780,11 @@ struct StopParticipantWork final {
   std::optional<ErrorDTO> terminal_error;
   std::array<StopParticipantAttempt, kMaxStopEscalationStages> attempts;
   std::vector<StopRetainedStageResult> retained_results;
+  /// The stage whose `failure` is held by `terminal_error` (then by
+  /// `escalation_cause`) until the attempt ends, so the Stop copies no error.
+  std::optional<std::size_t> first_given_up_stage;
+  /// Empty storage for `take_stop_deviation`, prepared with the participant.
+  std::shared_ptr<StopDeviation> deviation;
   bool participant_settlement_requested{};
   bool participant_settlement_complete{};
   /// The capability participant settles at Stop. A motion participant
@@ -1779,6 +1808,8 @@ struct StopParticipantWork final {
   /// input under the existing cascade rule (strongest authorized stage).
   bool collision_escalation_pending{};
   std::optional<ErrorDTO> collision_escalation_error;
+  /// The first loss of the runtime collision checks during this Stop.
+  std::optional<ErrorDTO> monitoring_lost;
   /// First collision observed on this participant's Stop path. Containment
   /// with a collision on the Stop path ends InterventionRequired carrying it.
   std::optional<ErrorDTO> stop_path_collision;
@@ -1840,6 +1871,7 @@ struct StopParticipantWork final {
     terminal_error.reset();
     for (auto& attempt : attempts) attempt = StopParticipantAttempt{};
     retained_results.clear();
+    first_given_up_stage.reset();
     participant_settlement_requested = false;
     participant_settlement_complete = false;
     retirement_recovery.reset();
@@ -1850,6 +1882,7 @@ struct StopParticipantWork final {
     prepared_classification_requested = false;
     collision_escalation_pending = false;
     collision_escalation_error.reset();
+    monitoring_lost.reset();
     stop_path_collision.reset();
     escalation_cause.reset();
     controlled_stop_unsettled = false;
@@ -1859,6 +1892,53 @@ struct StopParticipantWork final {
     participant_failure_preserved = false;
   }
 };
+
+/// Why the ended attempt ran differently than asked, for its Stop events; null
+/// when it ran as asked. Moves the errors out of `work`, which keeps that they
+/// were there; every decision on them has been made. Fills the storage prepared
+/// with the participant; only a further attempt after one that handed it over
+/// allocates its own here.
+[[nodiscard]] inline std::shared_ptr<StopDeviation> take_stop_deviation(
+    StopParticipantWork& work, const VerifiedParticipantStopPlan& plan) {
+  if (!work.deviation) work.deviation = StopParticipantWork::prepare_deviation();
+  auto& deviation = *work.deviation;
+  bool deviated = false;
+  // The first given-up stage's error served as the attempt's own until now.
+  if (work.first_given_up_stage) {
+    auto& first = work.escalation_cause ? work.escalation_cause : work.terminal_error;
+    work.attempts[*work.first_given_up_stage].failure = std::move(first);
+  }
+  for (auto& retained : work.retained_results) {
+    // A superseded stage already has its failure; its late result is none.
+    if (!retained.authoritative) continue;
+    auto& result = retained.result;
+    if (result.outcome == ParticipantStopStageOutcomeDTO::kFailed && result.error)
+      work.attempts[result.request.stage_index].failure = std::move(*result.error);
+    if (!result.refused_modes.empty()) {
+      deviation.refused_modes = std::move(result.refused_modes);
+      deviation.executed_mode = result.executed_mode;
+      deviated = true;
+    }
+    if (result.brake_fallback) {
+      deviation.brake_fallback = std::move(result.brake_fallback);
+      deviated = true;
+    }
+  }
+  // At most one failure per stage, in stage order.
+  for (std::size_t stage = 0U; stage < plan->stage_commands.size(); ++stage) {
+    auto& failure = work.attempts[stage].failure;
+    if (!failure) continue;
+    deviation.failed_stages.push_back(
+        StopFailedStage{static_cast<std::uint8_t>(stage),
+                        plan->stage_commands[stage].resolved_stage.stage_kind, std::move(*failure)});
+    deviated = true;
+  }
+  if (work.monitoring_lost) {
+    deviation.monitoring_lost = std::exchange(work.monitoring_lost, std::nullopt);
+    deviated = true;
+  }
+  return deviated ? std::move(work.deviation) : nullptr;
+}
 
 inline void fail_prepared_cancellation(StopParticipantWork& work, ErrorDTO failure) {
   if (work.terminal) return;
@@ -1958,6 +2038,9 @@ struct ActiveOperationParticipant final {
   std::uint64_t handover_source_execution_id{};
   std::shared_ptr<const detail::MotionResumeIntent> continuation{};
   std::size_t continuation_node_index{};
+  /// The first rejection that made its preparation plan another path, for the
+  /// prepared row's diagnostics.
+  std::optional<ErrorDTO> replan_error{};
   /// Runtime collision observed outside an active Stop; that containment Stop
   /// ends this participant with this cause (InterventionRequired unless a
   /// clean collision Stop) and its recovery class is `runtime_collision`.
@@ -3406,22 +3489,32 @@ struct ResourceAddressedExecutionKernel::PreviewSession final : IAddressedMotion
 
   [[nodiscard]] Result<RuntimeParticipantBindingDTO> resolve_binding(
       const OperationIntentDTO& intent) const override {
-    auto resolved = resolve_registration(intent);
+    auto resolved = resolve_participant(intent);
     if (!resolved.ok()) return Result<RuntimeParticipantBindingDTO>::Err(resolved.error());
     return Result<RuntimeParticipantBindingDTO>::Ok(resolved.value().binding.value());
   }
 
  private:
-  [[nodiscard]] Result<RuntimeParticipantExecutionRegistration> resolve_registration(
+  /// Any participant of the sequence. A tool has its own engine and policy.
+  [[nodiscard]] Result<RuntimeParticipantExecutionRegistration> resolve_participant(
       const OperationIntentDTO& intent) const {
     auto validation = validate_operation_intent(intent);
     if (!validation.ok()) {
       return Result<RuntimeParticipantExecutionRegistration>::Err(validation.error());
     }
     auto resolved = owner_.resolve_registration(intent, 0U);
-    if (!resolved.ok()) {
-      return Result<RuntimeParticipantExecutionRegistration>::Err(resolved.error());
-    }
+    if (!resolved.ok()) return resolved;
+    const auto available = owner_.validate_preview_participant(intent, resolved.value());
+    if (!available.ok())
+      return Result<RuntimeParticipantExecutionRegistration>::Err(available.error());
+    return resolved;
+  }
+
+  /// A previewed motion: the participant with the session's own engine and policy.
+  [[nodiscard]] Result<RuntimeParticipantExecutionRegistration> resolve_registration(
+      const OperationIntentDTO& intent) const {
+    auto resolved = resolve_participant(intent);
+    if (!resolved.ok()) return resolved;
     if (resolved.value().engine != &primary_engine_) {
       return reject<RuntimeParticipantExecutionRegistration>(ErrorReason::motion_preview_engine_changed, ErrorCode::kInvariantViolation);
     }
@@ -3429,9 +3522,6 @@ struct ResourceAddressedExecutionKernel::PreviewSession final : IAddressedMotion
         resolved.value().participant_policy->value() != primary_participant_policy_.value()) {
       return reject<RuntimeParticipantExecutionRegistration>(ErrorReason::motion_preview_participant_policy_changed, ErrorCode::kInvariantViolation);
     }
-    const auto available = owner_.validate_preview_participant(intent, resolved.value());
-    if (!available.ok())
-      return Result<RuntimeParticipantExecutionRegistration>::Err(available.error());
     return resolved;
   }
 

@@ -212,9 +212,13 @@ class ProgramRecordsPublisher {
   /// Ends the subscription, ends a waiting Send and removes the socket.
   /// Idempotent.
   void Close();
+  /// From now on Send takes only the room there is, and a waiting one ends:
+  /// the engine's last records go out without a wait. No new subscriber is
+  /// admitted; the held one stays until Close. Any thread.
+  void EndWaits() noexcept;
 
   /// Sends one message to the subscriber, waiting only for socket room
-  /// (no time limit, OD-240; Close ends the wait). False when no subscriber
+  /// (no time limit, OD-240; Close and EndWaits end the wait). False when no subscriber
   /// is connected, it went away, the message is empty or above its bound,
   /// or the publisher is closed: the caller counts the record lost
   /// (OD-215). One caller at a time (the records writer's thread).

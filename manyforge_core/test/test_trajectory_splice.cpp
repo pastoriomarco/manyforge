@@ -334,6 +334,10 @@ TEST(TrajectorySplice, FutureViewPreservesMilestonesWithoutInventingAnOrigin) {
     EXPECT_DOUBLE_EQ(future.value().cartesian_waypoint_times_s[index],
                      delivery.value().cartesian_waypoint_times_s[index] - 0.2);
   EXPECT_FALSE(slice_future_trajectory(delivery.value(), 1.1).ok());
+  // Without milestones the same cut is free.
+  const auto bare = slice_future_trajectory(delivery.value(), 1.1, false);
+  ASSERT_TRUE(bare.ok());
+  EXPECT_TRUE(bare.value().cartesian_waypoint_times_s.empty());
 }
 
 TEST(TrajectorySplice, FutureViewRejectsInvalidCutsAndUnrepresentableTranslations) {

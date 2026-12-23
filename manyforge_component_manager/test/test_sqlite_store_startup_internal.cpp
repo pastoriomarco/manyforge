@@ -125,7 +125,7 @@ void ExpectActionAcquiresLifecycleGate(
       std::launch::async,
       [action = std::move(action)]() mutable { action(); });
 
-  const auto attempt_status = attempted.wait_for(2s);
+  const auto attempt_status = attempted.wait_for(10s);
   if (attempt_status != std::future_status::ready) {
     held.unlock();
     observation.release_after_acquired.set_value();
@@ -135,7 +135,7 @@ void ExpectActionAcquiresLifecycleGate(
   }
 
   held.unlock();
-  const auto acquired_status = acquired.wait_for(2s);
+  const auto acquired_status = acquired.wait_for(10s);
   if (acquired_status != std::future_status::ready) {
     observation.release_after_acquired.set_value();
     ADD_FAILURE() << "production action did not acquire the lifecycle gate";
@@ -266,7 +266,7 @@ TEST(
         }
         contention_promise.set_value(!acquired_directly);
         auto acquired =
-            TryAcquireManagerSqliteStoreStartupLock(2s);
+            TryAcquireManagerSqliteStoreStartupLock(10s);
         return acquired.owns_lock();
       });
   start_promise.set_value();

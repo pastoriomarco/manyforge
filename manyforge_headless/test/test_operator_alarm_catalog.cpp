@@ -149,10 +149,10 @@ TEST(OperatorAlarmCatalog,
 TEST(OperatorAlarmCatalog, LoadsThePackagedDigestVerifiedClosedCatalog) {
   const auto catalog = OperatorAlarmCatalog::Load(PackagedCatalog());
   EXPECT_EQ(catalog.schema_version(), "manyforge.operator_alarm_catalog.v1");
-  EXPECT_EQ(catalog.catalog_version(), "2.14.0");
+  EXPECT_EQ(catalog.catalog_version(), "2.15.0");
   EXPECT_EQ(catalog.descriptor_digest(),
             "sha256:"
-            "18d95bfffd75f75fc6cd0ea15239eed714341f90dece76993ae4ceb4f9de1e9e");
+            "97295e79593e308c4859640db1639c47b92d812971406cd346c6b418c8202c49");
   ASSERT_FALSE(catalog.definitions().empty());
   // The dedicated carried-object alarm repeats its error row's compact text,
   // needs acknowledgement and gates no motion.
@@ -203,6 +203,24 @@ TEST(OperatorAlarmCatalog, LoadsThePackagedDigestVerifiedClosedCatalog) {
   EXPECT_EQ(component_fault->clear_authority, component_fault->set_authority);
   EXPECT_EQ(component_fault->runtime_modes, (std::vector<std::string>{"all"}));
   EXPECT_EQ(component_fault->max_evidence_refs, 1U);
+  // An e-stop, an unexpected offline and a silent Program engine: shown until
+  // acknowledged, never a motion gate of their own.
+  for (const auto &[id, authority] :
+       {std::pair{"manyforge.runtime.component_estop",
+                  "manyforge.component_coordinator.fault_condition"},
+        std::pair{"manyforge.runtime.component_offline",
+                  "manyforge.component_coordinator.fault_condition"},
+        std::pair{"manyforge.runtime.program_engine_silent",
+                  "manyforge.headless.manager_fault_condition"}}) {
+    const auto *definition = catalog.Find(id);
+    ASSERT_NE(definition, nullptr) << id;
+    EXPECT_EQ(definition->priority, "high") << id;
+    EXPECT_TRUE(definition->acknowledgement_required) << id;
+    EXPECT_FALSE(definition->requires_motion_attention) << id;
+    EXPECT_EQ(definition->set_authority, authority) << id;
+    EXPECT_EQ(definition->clear_authority, authority) << id;
+    EXPECT_EQ(definition->adapter_id, "manyforge.alarm_adapter.runtime_health_condition") << id;
+  }
   // The three I/O anomaly alarms: runtime health, acknowledged, no motion gate,
   // set and cleared by Headless's I/O anomaly authority.
   // OD-579: evidence carries the error reference and the History event ID.

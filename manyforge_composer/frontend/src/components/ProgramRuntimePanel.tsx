@@ -60,6 +60,7 @@ import { PendingApplyNote, SettingsSubheading } from './SettingsScope';
 import { ProgramRunSetup, type AdmittedSpeedsView } from './ProgramRunSetup';
 import { api } from '../api/client';
 import { errorMessage } from '../state/structuralResource';
+import { requestOpenSettings } from '../state/settingsNavigation';
 import { ERROR_CATALOG } from '../api/errorCatalog.generated';
 import {
   isAutomaticRetryAuditEvent,
@@ -78,6 +79,8 @@ import { blendMissCauses, blendReasonWithNode, isBlendReasonCode } from './progr
 import { useHistoryFollow, type HistoryMark } from './ExecutionHistoryPanel';
 import type { HistorianListQuery } from '../api/client';
 import type { HistorianDetail, HistorianPage } from '../types/headless';
+import type { RosDiscoveryStatus } from '../types/api';
+import { RosNetworkSection } from './RosNetworkSection';
 import { PersistentKeyResetNotice, PersistentKeyValuesSection } from './PersistentKeyValues';
 import {
   BRIEF_NOTICE_MS,
@@ -1651,7 +1654,7 @@ export function deriveTransportGuidance({
       message: `${target?.controllableComponentId} / ${target?.commandTargetId}. ${
         (operation.terminalError === null ? null : typedErrorText(operation.terminalError))
           ?? operation.state.replaceAll('_', ' ')
-      }. Program Run remains blocked. Use Robot control → Reset operation.`,
+      }. Program Run remains blocked. Use Robot control → Reset operation, or Reset in the Program controls.`,
       actions: onOpenManualRecovery === undefined ? undefined : [{
         id: 'open-recovery',
         label: `Open ${gripper ? 'gripper' : 'robot'} recovery`,
@@ -2045,6 +2048,7 @@ export const ProgramTransportControls = memo(function ProgramTransportControls({
   onOpenRuntimeHistory,
   onOpenRobotControls,
   onOpenViewerSettings,
+  rosDiscovery,
   viewerPreviewActive = false,
   resetReloadRequest = 0,
 }: {
@@ -2058,6 +2062,8 @@ export const ProgramTransportControls = memo(function ProgramTransportControls({
   onOpenRobotControls?: () => void;
   /** The gear opens the 3D viewer settings (which include these controls). */
   onOpenViewerSettings?: () => void;
+  /** The running session's ROS network; absent when unknown. */
+  rosDiscovery?: RosDiscoveryStatus;
   /** A Draft scene or target preview is visible in the viewer. */
   viewerPreviewActive?: boolean;
   resetReloadRequest?: number;
@@ -2422,7 +2428,8 @@ export const ProgramTransportControls = memo(function ProgramTransportControls({
   const requestProgramReset = async () => {
     if (!canReset) return;
     setResetSelection(NO_RESET_OPTIONS);
-    if (idleReset) {
+    // A stopped manual move always asks: the window offers its own reset.
+    if (idleReset || (stoppedManualMoves.length > 0 && !executionActive)) {
       setResetIntent('confirm');
       return;
     }
@@ -2465,6 +2472,12 @@ export const ProgramTransportControls = memo(function ProgramTransportControls({
     resetRequired,
   } = transportRecoveryFacts(program, robot);
   const recoveryRequired = manualRecovery.length > 0 || cellLatch !== null || programRecovery;
+  const stoppedManualMoves = manualRecovery.map((operation) => {
+    const { target } = manualRecoveryTarget(robot, operation);
+    return { operation, name: target === undefined
+      ? `operation ${operation.operationId}`
+      : `${target.controllableComponentId} / ${target.commandTargetId}` };
+  });
   const groupScaleStopAffects = (groupId: string): boolean => {
     if (['stopping', 'halting'].includes(state.run?.state ?? '') || state.pending === 'stop-all') return true;
     if (selections.some((group) => group.groupId === groupId && group.state === 'stopping')) {
@@ -2480,7 +2493,7 @@ export const ProgramTransportControls = memo(function ProgramTransportControls({
   const blockedReason = !enabled
     ? 'Control status unavailable. Commands are disabled until a current backend status is received.'
     : manualRecovery.length > 0
-      ? 'A manual operation requires recovery. Open Robot recovery and Reset operation.'
+      ? 'A stopped manual operation blocks the cell. Press Reset operation in Robot control, or Reset here.'
       : cellLatch !== null
         ? latchSummary(cellLatch)
         : programRecovery
@@ -2493,6 +2506,8 @@ export const ProgramTransportControls = memo(function ProgramTransportControls({
   const openManualRecovery = (operation: ManualRecoveryOperation) => {
     selectManualRecoveryTarget(robot, operation);
     onOpenRobotControls?.();
+    // Once the panel is shown, put the focus on its Reset operation.
+    requestAnimationFrame(() => requestOpenSettings('robot-recovery'));
   };
   const briefRetry = useBriefAutomaticRetry(
     program.state.run?.capture.programRunId ?? null,
@@ -2873,7 +2888,9 @@ export const ProgramTransportControls = memo(function ProgramTransportControls({
             className={canReset ? 'transport-reset transport-unique-control meaningful' : 'transport-reset transport-unique-control'}
             disabled={!canReset || resetIntent !== null}
             title={busyReason(runtimeOperation) ?? (canReset
-              ? resetRequired ? 'Reset the completed Program cycle.'
+              ? stoppedManualMoves.length > 0 && !executionActive
+                ? 'Clear the stopped manual operation, or reset the Program too.'
+                : resetRequired ? 'Reset the completed Program cycle.'
                 : executionActive
                   ? 'Stop all Program motion, then confirm ending this run and resetting the Program.'
                   : idleReset ? 'Reload the initial Scene or reset robot positions.'
@@ -3102,6 +3119,7 @@ export const ProgramTransportControls = memo(function ProgramTransportControls({
             })}
           />
         </details>
+        {rosDiscovery !== undefined && <RosNetworkSection status={rosDiscovery} />}
         {onOpenRuntimeHistory && (
           <button
             type="button"
@@ -3192,6 +3210,22 @@ export const ProgramTransportControls = memo(function ProgramTransportControls({
                 <li>the next Execute starts the tree from the beginning.</li>
               </ul>
             </>}
+          {stoppedManualMoves.length > 0 && (
+            <div className="notice severity-warning transport-reset-manual">
+              <p>
+                <strong>A stopped manual operation blocks the cell</strong>
+                {' '}({stoppedManualMoves.map(({ name }) => name).join(', ')}).
+                {' '}Reset Program clears it too. To clear only the manual operation, use Reset operation in
+                {' '}Robot control.
+              </p>
+              {onOpenRobotControls !== undefined && (
+                <button type="button" onClick={() => {
+                  setResetIntent(null);
+                  openManualRecovery(stoppedManualMoves[0].operation);
+                }}>Go to Reset operation</button>
+              )}
+            </div>
+          )}
           <fieldset className="transport-reset-options">
             <label className="toggle-control" title={reloadUnavailableReason ?? undefined}>
               <input

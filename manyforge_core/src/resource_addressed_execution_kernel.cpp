@@ -182,6 +182,8 @@ void reference_record_errors(JournalRecord& record, const std::uint64_t writer_e
         } else if constexpr (std::is_same_v<Payload, JournalOperationState>) {
           reference_state_errors(payload.state, reference);
           if (payload.scale_status) reference_scale_errors(*payload.scale_status, reference);
+          for (auto& diagnostic : payload.prepared_motion_diagnostics)
+            reference_row_error(diagnostic.replan_error, reference);
         } else if constexpr (std::is_same_v<Payload, JournalRuntimeScaleAccepted>) {
           reference_state_errors(payload.state, reference);
           reference_scale_errors(payload.scale_status, reference);
@@ -189,6 +191,16 @@ void reference_record_errors(JournalRecord& record, const std::uint64_t writer_e
           reference_row_error(payload.rule.unavailable_reason, reference);
         } else if constexpr (std::is_same_v<Payload, JournalIoAnomalyRecorded>) {
           if (!payload.error.reference) SetReference(payload.error, reference);
+        } else if constexpr (std::is_same_v<Payload, JournalStopEventRow>) {
+          // The first completed event that covers the attempt holds the error.
+          if (!payload.completed || payload.record == nullptr) return;
+          for (std::size_t index = 0U; index < payload.record->covered_count; ++index) {
+            const auto& deviation = payload.record->covered[index].deviation;
+            if (deviation == nullptr) continue;
+            for (auto& failed : deviation->failed_stages)
+              if (!failed.error.reference) SetReference(failed.error, reference);
+            reference_row_error(deviation->monitoring_lost, reference);
+          }
         } else if constexpr (std::is_same_v<Payload, JournalDataExchangeCompleted>) {
           reference_row_error(payload.error, reference);
         }
@@ -348,6 +360,7 @@ bool ResourceAddressedExecutionKernel::write_journal_batch(
     posted_through = journal_posted_count_.load(std::memory_order_relaxed);
   }
   dropped += copy_journal_stop_rows(taken);
+  dropped += copy_journal_cell_latch_rows(taken);
   JournalBatchResult result;
   const auto fail_all = [&](ErrorDTO failure) {
     result.failures.clear();

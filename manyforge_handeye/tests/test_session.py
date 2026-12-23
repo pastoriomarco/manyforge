@@ -9,6 +9,7 @@ import numpy as np
 
 from manyforge_handeye.board import BoardPose, Detection
 from manyforge_handeye.geometry import R_from_rotvec, inv_T, make_T, project
+from manyforge_handeye.history import outcome_body
 from manyforge_handeye.models import SessionRequest
 from manyforge_handeye.planning import board_T_camera, flange_from_view, moving_side
 from manyforge_handeye.session import Refusal, Session, StaticFrames, View
@@ -168,3 +169,25 @@ def test_program_keeps_only_the_previewed_poses():
     moves = [c for c in subtree["children"] if c["node_id"] == "motion.move_to_pose"]
     assert [m["instance_id"] for m in moves] == [f"handeye_pose_{i:02d}" for i in kept]
     assert s.status()["kept_indices"] == kept
+
+
+def test_every_solve_end_is_recorded_once_with_its_cause(monkeypatch):
+    ends = []
+    s = ready_session()
+    s._record_solve = lambda *end: ends.append(end)
+    s._spawn = lambda run: run()
+    s.start_solve("daniilidis")  # no samples: refused by the solver
+    [(session_id, method, code, text)] = ends
+    assert (session_id, method, text) == ("s1", "daniilidis", None)
+    assert code == s._solve["code"]
+
+    def broken(*_args):
+        raise RuntimeError("singular matrix")
+
+    monkeypatch.setattr("manyforge_handeye.session.solve", broken)
+    s.start_solve("daniilidis")
+    assert ends[1] == ("s1", "daniilidis", "method_failed", "RuntimeError")
+    body = outcome_body(*ends[1])
+    assert (body["command"], body["outcome"]) == ("handeye_solve", "failed")
+    assert body["error"]["external_text"] == {"text": "RuntimeError", "cut": False}
+    assert outcome_body("s1", "daniilidis", None, None)["error"] is None

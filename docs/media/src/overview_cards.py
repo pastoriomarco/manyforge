@@ -191,34 +191,34 @@ for lab, bg, fg in HEADER["pills"]:
 
 y = 356
 section(y, AUTHOR["num"], AUTHOR["title"], AUTHOR["color"])
-y = grid(y + 62, AUTHOR["items"], 2, 96, 16, AUTHOR["color"], ts=25, ss=19)
-y += 16
-rect(M - 2, y - 2, CW + 4, 100, "url(#hi)", "none", 18)
-card(M, y, CW, 96, *AUTHOR["highlight"][:3], AUTHOR["color"], 25, 19, fill=CARD_HI, bar=False)
-y += 96 + 52
+y = grid(y + 62, AUTHOR["items"], 2, 88, 12, AUTHOR["color"], ts=25, ss=19)
+y += 14
+rect(M - 2, y - 2, CW + 4, 92, "url(#hi)", "none", 18)
+card(M, y, CW, 88, *AUTHOR["highlight"][:3], AUTHOR["color"], 25, 19, fill=CARD_HI, bar=False)
+y += 88 + 48
 
 section(y, BLOCKS["num"], BLOCKS["title"], BLOCKS["color"])
-grid(y + 62, BLOCKS["items"], 2, 78, 12, BLOCKS["color"], ts=24, ss=18)
+grid(y + 62, BLOCKS["items"], 2, 70, 10, BLOCKS["color"], ts=24, ss=18)
 end(f"{OUT}/manyforge-overview-1.svg")
 
 # ======================= Card 2: run =======================
 begin(1, "ManyForge: how it runs")
 y = 56
 section(y, RUNTIME["num"], RUNTIME["title"], RUNTIME["color"], RUNTIME["tag"])
-y = grid(y + 58, RUNTIME["items"], 2, 66, 10, RUNTIME["color"], ts=22, ss=17)
-y += 40
+y = grid(y + 58, RUNTIME["items"], 2, 62, 8, RUNTIME["color"], ts=22, ss=17)
+y += 32
 
 section(y, LANES["num"], LANES["title"], LANES["color"])
-ph = 58
+ph = 52
 px, py = M, y + 58
 rect(px, py, CW, ph, CARD_HI, LIGHT, 16, 2.2)
-icon(LANES["program"][0], W / 2 - 100, py + 13, 32, LIGHT)
-text(W / 2 - 58, py + 39, LANES["program"][1], 26, TXT, 600)
+icon(LANES["program"][0], W / 2 - 100, py + 10, 32, LIGHT)
+text(W / 2 - 58, py + 35, LANES["program"][1], 26, TXT, 600)
 lanes = LANES["lanes"]
 lw = (CW - 2 * 22) / 3
-ly = py + ph + 32
+ly = py + ph + 28
 lh = 108
-rly = ly + lh + 32
+rly = ly + lh + 28
 
 
 def arrow(cx, y0, y1, col):
@@ -241,7 +241,7 @@ for i, (name, ic, l1, l2, col) in enumerate(lanes):
     text(ccx, ly + 73, l1, 18, SUB, 400, "middle")
     text(ccx, ly + 96, l2, 18, SUB, 400, "middle")
 # ROS 2 control layer: thin full-width card with the ROS dots mark
-rh = 52
+rh = 48
 rect(M, rly, CW, rh, CARD_HI, LIGHT, 16, 2.2)
 label = LANES["layer"]
 tw = 0.5 * 20 * len(label)
@@ -252,7 +252,7 @@ for r in range(3):
             f'<circle cx="{gx + 6 + c * 10:.1f}" cy="{rly + rh / 2 - 10 + r * 10:.1f}" r="3.4" fill="{LIGHT}"/>'
         )
 text(gx + 44, rly + rh / 2 + 7, label, 20, TXT, 500)
-y = rly + rh + 40
+y = rly + rh + 32
 
 section(y, POSE["num"], "", POSE["color"], POSE["tag"])
 add(
@@ -293,7 +293,7 @@ for i, (ic, t, s) in enumerate(steps):
             f'<path d="M{ax:.1f} {y + 61} h14 M{ax + 8:.1f} {y + 54} l7 7 -7 7" fill="none" stroke="{NV}" '
             f'stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>'
         )
-y += 122 + 40
+y += 122 + 32
 
 section(y, HARDWARE["num"], HARDWARE["title"], HARDWARE["color"])
 y += 56
@@ -303,13 +303,13 @@ cw = (CW - 3 * gap) / 4
 for i, (brand, models, dashed) in enumerate(hw):
     x = M + i * (cw + gap)
     if dashed:
-        rect(x, y, cw, 132, "none", DIM, 16, 1.8, 'stroke-dasharray="7 6"')
+        rect(x, y, cw, 126, "none", DIM, 16, 1.8, 'stroke-dasharray="7 6"')
     else:
-        rect(x, y, cw, 132)
+        rect(x, y, cw, 126)
     text(x + 20, y + 40, brand, 22, LIGHT if dashed else TXT, 700)
     for j, m in enumerate(models):
         text(x + 20, y + 70 + j * 23, m, 17, SUB)
-y += 132 + 42
+y += 126 + 40
 
 text(M, y, INTERFACES[0], 21, TXT, 600)
 x = M + 124

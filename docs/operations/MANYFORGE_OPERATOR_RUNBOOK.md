@@ -393,7 +393,8 @@ Open `http://<advertised-host>:9000/` once `start` or `status` reports
    **Reset** as needed. A group's **Stop** stops that group, the **All
    groups** row's **Stop** stops all motion in the cell (Stop all), and
    **Halt** also pauses the Program and blocks new manual moves until
-   **Execute** or **Reset**; see
+   **Execute** or **Reset**. If a stopped manual operation blocks the cell,
+   press **Reset operation** in Robot control, or Program **Reset**; see
    [Stop, Stop all and Halt](DEVELOPMENT_WORKBENCH.md#stop-stop-all-and-halt).
    These are operational stops; emergency stops belong to the cell's own
    safety system.

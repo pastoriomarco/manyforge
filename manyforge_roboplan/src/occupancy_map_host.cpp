@@ -1,13 +1,14 @@
 #include <manyforge_roboplan/occupancy_map_host.hpp>
 
+#include <manyforge_roboplan/host_error_report.hpp>
 #include <manyforge_roboplan/process_contained_candidate_client.hpp>
 
-#include <manyforge_core/process_diagnostics.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 
 #include <exception>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace manyforge::roboplan_backend {
@@ -125,7 +126,8 @@ PlannerOccupancyMap PlannerOccupancyMapFeed::Current() {
   }  // An unchanged revision's pin goes here.
   PlannerOccupancyMap replaced;  // Its memfd is closed after the lock.
   PlannerOccupancyMap result;
-  bool log = false;
+  bool raise = false;
+  bool clear = false;
   {
     std::lock_guard lock(mutex_);
     encoding_ = false;
@@ -134,23 +136,21 @@ PlannerOccupancyMap PlannerOccupancyMapFeed::Current() {
       replaced = Before(current_, encoded->value())
                      ? std::exchange(current_, std::move(encoded->value()))
                      : std::move(encoded->value());
-      failure_logged_ = false;
-    } else if (encoded && !failure_logged_) {
-      failure_logged_ = log = true;
+      clear = std::exchange(failure_raised_, false);
+    } else if (encoded && !failure_raised_) {
+      failure_raised_ = raise = true;
     }
     result = current_;
   }
-  if (log) {
-    // A live update: the planner keeps its previous map.
-    const auto error = InContext(std::move(encoded->error()),
-                                 core::ErrorReason::occupancy_map_update_kept_previous);
-    core::LogLine(core::LogSeverity::kError,
-                  "occupancy map: the planner keeps its previous map, encoding failed: " +
-                      core::ErrorJson(error),
-                  error.code);
-  }
+  // A live update: the planner keeps its previous map until one encodes.
+  if (raise)
+    encoding_condition_.Raise(InContext(std::move(encoded->error()),
+                                        core::ErrorReason::occupancy_map_update_kept_previous));
+  if (clear) encoding_condition_.Clear();
   return result;
 }
+
+PlannerOccupancyMapFeed::~PlannerOccupancyMapFeed() = default;
 
 std::uint64_t PlannerOccupancyMapFeed::AttachInstalled() {
   const auto incarnation = control_->Incarnation();
@@ -193,7 +193,12 @@ std::uint64_t PlannerOccupancyMapSlot::Generation() const noexcept {
 OccupancyMapOfferingClient::OccupancyMapOfferingClient(
     std::unique_ptr<IRoboPlanCandidateClient> inner,
     std::shared_ptr<const PlannerOccupancyMapSlot> slot)
-    : inner_(std::move(inner)), slot_(std::move(slot)) {}
+    : inner_(std::move(inner)), slot_(std::move(slot)),
+      refusal_condition_(std::make_shared<HostCondition>("occupancy_map_offer")) {}
+
+OccupancyMapOfferingClient::~OccupancyMapOfferingClient() {
+  refusal_condition_->End();
+}
 
 std::uint64_t OccupancyMapOfferingClient::before_request() {
   // Prepared with no lock held: the slot's feed (a pointer copy), and its
@@ -240,7 +245,7 @@ OccupancyMapRestore OccupancyMapOfferingClient::restore_occupancy_map_offer() {
     epoch = model_epoch_;
   }
   // The latest prepared map in place of the retired or an earlier offer: no
-  // encoding, no delivery, no logging here (under the caller's projection
+  // encoding, no delivery, no reporting here (under the caller's projection
   // lock).
   OccupancyMapRestore restore;
   const auto restored =
@@ -251,38 +256,37 @@ OccupancyMapRestore OccupancyMapOfferingClient::restore_occupancy_map_offer() {
       // Recorded only when it, or a later offer, ended up live.
       if (restored.value() && epoch == model_epoch_ && (!offered_ || *offered_ < next.key))
         offered_ = next.key;
-      refusal_logged_ = false;
+      restore.refusal_ended = std::exchange(refusal_raised_, false);
     } else {
       refused_ = next.key;
-      if (!std::exchange(refusal_logged_, true)) restore.refusal = restored.error();
+      if (!std::exchange(refusal_raised_, true)) restore.refusal = restored.error();
     }
   }
+  if (restore.refusal || restore.refusal_ended) restore.condition = refusal_condition_;
   // Released by the caller after its lock: possibly the map's last reference.
   restore.held = std::move(next.map);
   return restore;
 }
 
 void OccupancyMapOfferingClient::make_offer(Prepared next, const std::uint64_t epoch) {
-  const auto offer = inner_->offer_occupancy_map(next.map, next.key);
-  bool log = false;
+  auto offer = inner_->offer_occupancy_map(next.map, next.key);
+  bool raise = false;
+  bool clear = false;
   {
     std::lock_guard lock(mutex_);
     if (offer.ok()) {
       // Made across a model replacement: not the worker's; offered again.
       if (epoch == model_epoch_ && (!offered_ || *offered_ < next.key)) offered_ = next.key;
-      refusal_logged_ = false;
+      clear = std::exchange(refusal_raised_, false);
     } else {
       // Not taken: the inner client keeps its previous offer of this
       // generation, or none for a newer one; this one is not offered again.
       refused_ = next.key;
-      log = !std::exchange(refusal_logged_, true);
+      raise = !std::exchange(refusal_raised_, true);
     }
   }
-  if (log)
-    core::LogLine(core::LogSeverity::kError,
-                  "occupancy map: the planner refused the map: " +
-                      core::ErrorJson(offer.error()),
-                  offer.error().code);
+  if (raise) refusal_condition_->Raise(std::move(offer.error()));
+  if (clear) refusal_condition_->Clear();
 }
 
 std::uint64_t OccupancyMapOfferingClient::installed_occupancy_map_generation() const noexcept {

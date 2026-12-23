@@ -105,6 +105,7 @@ import type {
   ProgramSceneResource,
   ProgramViewerDefaultView,
   ProgramViewerMetadata,
+  RosDiscoveryStatus,
   SceneUrdfManifest,
   SceneRuntimePoseSource,
   SceneRuntimeProjection,
@@ -165,6 +166,8 @@ interface SceneAuthoringWorkspaceProps {
   onViewerInspectorMaximize?: () => void;
   onViewerInspectorPanelChange?: (panel: ViewerInspectorPanel) => void;
   onOpenRuntimeHistory?: () => void;
+  /** The running session's ROS network, for the run information. */
+  rosDiscovery?: RosDiscoveryStatus;
   runtimeOverlay?: ReactNode;
 }
 
@@ -1509,6 +1512,7 @@ const SceneViewerBridge = memo(function SceneViewerBridge({
   onInspectorMaximize,
   onInspectorPanelChange,
   onOpenRuntimeHistory,
+  rosDiscovery,
   runtimeOverlay,
   resetReloadRequest,
   executionActive,
@@ -1565,6 +1569,8 @@ const SceneViewerBridge = memo(function SceneViewerBridge({
   onInspectorMaximize?: () => void;
   onInspectorPanelChange?: (panel: ViewerInspectorPanel) => void;
   onOpenRuntimeHistory?: () => void;
+  /** The running session's ROS network, for the run information. */
+  rosDiscovery?: RosDiscoveryStatus;
   runtimeOverlay?: ReactNode;
   executionActive: boolean;
 }) {
@@ -2311,6 +2317,7 @@ const SceneViewerBridge = memo(function SceneViewerBridge({
           observationTransport={observationTransport}
           onOpenRobotControls={openRobotControls}
           onOpenRuntimeHistory={onOpenRuntimeHistory}
+          rosDiscovery={rosDiscovery}
           onOpenViewerSettings={viewerSettings.open}
           viewerPreviewActive={viewerSettings.previewLayerActive}
           resetReloadRequest={resetReloadRequest}
@@ -2369,6 +2376,7 @@ export function SceneAuthoringWorkspace({
   onViewerInspectorMaximize,
   onViewerInspectorPanelChange,
   onOpenRuntimeHistory,
+  rosDiscovery,
   runtimeOverlay,
 }: SceneAuthoringWorkspaceProps) {
   const headlessState = useShellHeadlessState(headlessStateSource);
@@ -2938,6 +2946,7 @@ export function SceneAuthoringWorkspace({
       onInspectorMaximize={onViewerInspectorMaximize}
       onInspectorPanelChange={onViewerInspectorPanelChange}
       onOpenRuntimeHistory={onOpenRuntimeHistory}
+      rosDiscovery={rosDiscovery}
       runtimeOverlay={runtimeOverlay}
     />
   );

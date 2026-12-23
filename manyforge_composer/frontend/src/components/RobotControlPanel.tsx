@@ -32,6 +32,7 @@ import { tcpEntryIdentityKey } from '../types/robotControl';
 import { displayId } from '../api/applicationIdentity';
 import type { LogicalSceneObject, LogicalSceneProjection, ProgramTreeNode, SourceModelProjection } from '../types/api';
 import { previewBodyIdentity } from '../state/runtimeScenePresentation';
+import { onOpenSettingsRequest } from '../state/settingsNavigation';
 import {
   DEFAULT_MOVE_TO_OPTIONS,
   hasBoundProgramTarget,
@@ -471,10 +472,18 @@ export function RobotControlPanelView({
     if (canStop) stopButton.current?.focus();
   }, [canStop]);
   const recoveryRequired = manualOperationRequiresRecovery(state.operation);
+  // "Open robot recovery" points here, also when this panel is already open.
+  const resetButton = useRef<HTMLButtonElement>(null);
+  useEffect(() => onOpenSettingsRequest('robot-recovery', () => {
+    resetButton.current?.scrollIntoView?.({ block: 'nearest' });
+    resetButton.current?.focus({ focusVisible: true } as FocusOptions);
+  }), []);
   const resetOperationControl = (
     <>
       <button
+        ref={resetButton}
         type="button"
+        className="reset-operation-button"
         disabled={!enabled || controller.currentStatus == null || state.operation?.resident !== true
           || !operationStateIsTerminal(state.operation.state) || controlPending !== null}
         aria-label="Reset operation"

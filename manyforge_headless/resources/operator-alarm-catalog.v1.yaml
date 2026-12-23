@@ -1,6 +1,6 @@
 schema_version: manyforge.operator_alarm_catalog.v1
-catalog_version: 2.14.0
-descriptor_digest: sha256:18d95bfffd75f75fc6cd0ea15239eed714341f90dece76993ae4ceb4f9de1e9e
+catalog_version: 2.15.0
+descriptor_digest: sha256:97295e79593e308c4859640db1639c47b92d812971406cd346c6b418c8202c49
 definitions:
   - definition_id: manyforge.runtime.data_exchange_low
     version: 1
@@ -542,6 +542,32 @@ definitions:
     requires_motion_attention: false
     max_evidence_refs: 1
 
+  - definition_id: manyforge.runtime.program_engine_silent
+    version: 1
+    title: Program engine not answering
+    message_template: "The Program engine stopped making progress; new Program commands are refused until a Reset"
+    alarm_class: runtime_health
+    priority: high
+    priority_rationale: >-
+      No Program can be started or continued until the operator resets it.
+    consequence: >-
+      The Program engine had work waiting but made no progress for 5 s. New
+      Program commands are refused until a Reset. Running motions continue and
+      Stop still works.
+    operator_response: >-
+      Wait for the Program engine to answer again, then press Reset. If it
+      stays silent, collect the logs, then stop and start ManyForge.
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.headless.manager_fault_condition
+    clear_authority: manyforge.headless.manager_fault_condition
+    adapter_id: manyforge.alarm_adapter.runtime_health_condition
+    runtime_modes:
+      - all
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 1
+
   - definition_id: manyforge.runtime.kernel_internal_fault
     version: 1
     title: Internal fault
@@ -592,6 +618,63 @@ definitions:
       Read the fault on the component and use the action it names. Some faults
       clear by themselves. The alarm stays listed until you acknowledge it;
       acknowledging clears nothing.
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.component_coordinator.fault_condition
+    clear_authority: manyforge.component_coordinator.fault_condition
+    adapter_id: manyforge.alarm_adapter.runtime_health_condition
+    runtime_modes:
+      - all
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 1
+
+  - definition_id: manyforge.runtime.component_estop
+    version: 1
+    title: E-stop active
+    message_template: "E-stop active on {subject_id}"
+    alarm_class: runtime_health
+    priority: high
+    priority_rationale: >-
+      The robot controller reports an e-stop, so the component cannot move
+      until the operator releases it and enables the component again. Priority
+      does not imply a safety-rated annunciator.
+    consequence: >-
+      Motion of the component is blocked and Execute is blocked. An e-stop
+      while something is executing also latches the cell. The details carry
+      the controller's own code and text when it gives them.
+    operator_response: >-
+      Check why the e-stop was pressed. Release it when it is safe, then
+      Enable or Recover the component. The alarm stays listed until you
+      acknowledge it; acknowledging clears nothing.
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.component_coordinator.fault_condition
+    clear_authority: manyforge.component_coordinator.fault_condition
+    adapter_id: manyforge.alarm_adapter.runtime_health_condition
+    runtime_modes:
+      - all
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
+    max_evidence_refs: 1
+
+  - definition_id: manyforge.runtime.component_offline
+    version: 1
+    title: Component went offline
+    message_template: "{subject_id} went offline"
+    alarm_class: runtime_health
+    priority: high
+    priority_rationale: >-
+      An enabled component became unavailable without an operator action, so
+      it needs prompt attention.
+    consequence: >-
+      The component cannot be used and Execute is blocked while it is
+      offline. If something was executing, the cell is also latched. The
+      details name the reason.
+    operator_response: >-
+      Check the component's power, network and process, then Prepare and
+      Enable it. The alarm returns once the component stayed back for 10 s
+      and stays listed until you acknowledge it.
     scope_fields: [subject_kind, subject_id, resource_ids]
     set_authority: manyforge.component_coordinator.fault_condition
     clear_authority: manyforge.component_coordinator.fault_condition

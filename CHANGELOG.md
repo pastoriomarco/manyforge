@@ -109,7 +109,7 @@ formats; such changes are listed explicitly.
   The generated configuration is made once at start-up and is the same for
   the cell's ROS processes, its component containers and the optional medkit
   sidecar. With Zenoh, the cell runs its own router. The start-up `ROS:`
-  line, `status` and a badge in Composer's header show the effective
+  line, `status` and **ROS network** in Composer's run information show the effective
   middleware, domain and discovery; with the default, the start-up line adds
   a note to restrict it for production. `RMW_IMPLEMENTATION` and `ROS_DOMAIN_ID`
   set in the launching shell override the middleware and the domain of the
@@ -231,7 +231,8 @@ formats; such changes are listed explicitly.
 - **ROS network settings.** The site settings' `ros` section (schema
   `manyforge.site.v4`: `middleware`, `domain_id`, `discovery`, `hosts`,
   `interface`), the per-cell Zenoh router, the peer kits for listed hosts,
-  the start-up `ROS:` line and note, and the badge in Composer's header; see
+  the start-up `ROS:` line and note, and **ROS network** in the run
+  information (**i** next to **Reset**); see
   "Behaviour changes". `GET /api/site-settings` (and its MCP read tool)
   returns the site settings, with the section as `ros`. A guide checklist,
   [Taking a cell to production: ROS network](docs/operations/DEVELOPMENT_WORKBENCH.md#taking-a-cell-to-production-ros-network),
@@ -293,14 +294,13 @@ formats; such changes are listed explicitly.
   PASSED, under the component it concerns. Each fault code is scoped by its
   entity, and its description carries the History record. The bridge
   reconciles with medkit on each connect, writes the gateway's entity
-  manifest from the applied cell and has the gateway reload it
-  (`POST /api/v1/manifest/reload`, so an Apply needs no container restart),
-  and publishes per-entity configuration topics (latched, at Apply) and
-  state topics (on change, while subscribed) as JSON with a schema id. The
-  gateway is built from a pinned ros2_medkit source with the manifest reload
-  and a deployer role (`MANYFORGE_MEDKIT_SOURCE`). The gateway binds
-  127.0.0.1, and its only client is the bridge, with a role that allows the
-  manifest reload and nothing else. See docs/operations/ROS2_MEDKIT.md.
+  manifest from the applied cell and starts the gateway again to read it (an
+  Apply that changes the cell closes the gateway's connections for a moment;
+  medkit's faults stay), and publishes per-entity configuration topics
+  (latched, at Apply) and state topics (on change, while subscribed) as JSON
+  with a schema id. The container is the released ros2_medkit 0.7.2 image
+  plus the bridge. The gateway binds 127.0.0.1 and refuses every write. See
+  docs/operations/ROS2_MEDKIT.md.
 - `GET /api/observability` lists every GET route with its content kind and
   MCP read tool; the MCP adapter has one generated read tool
   (`manyforge_read_<path words>`) for each JSON or image route.
@@ -605,6 +605,102 @@ formats; such changes are listed explicitly.
 
 ### Fixed
 
+- Stop now brakes smoothly on the path during straight constant-speed moves.
+  The planned positions did not quite match their velocities between path
+  points, which read as too much jerk, so the smooth Stop was refused and the
+  hard stop was used instead. A Stop in the first moments of such a move can
+  still use the hard stop. Where a joint limit slows the move, its duration
+  can change slightly. Needs a new ROS image (RoboPlan patch 0021).
+- ManyForge ended itself when it stopped a robot because its position
+  feedback was lost or its collision checks had stopped: the Stop's error
+  could not be sent. It is now reported and the application keeps running.
+  A motion cancelled before it was sent could do the same. An error that does
+  not fit its message format is now logged
+  (`manyforge_typed_error_schema_mismatch`) and sent by its code.
+- A Program could stay "running" for good after ManyForge stopped its robot
+  because the robot's state was lost: a move with automatic retries never
+  got its result. The move now fails with that cause, and the run ends.
+- **Resume works after every kind of Stop.** After a Stop that ended with the
+  hard brake, Resume of a straight-line move was refused
+  (`operation_recovery_invalid`), because the position on its path was
+  unknown. Resume now always plans from where the robot is; the points of a
+  longer path that it already passed are skipped. A refused Resume names its
+  actual reason.
+- **Resume after a change of the Active TCP.** A stopped move that uses the
+  Active TCP was refused (`program_motion_continuation_mismatch`) after
+  "Resume with the new TCP?". It now continues with the new TCP to the same
+  remaining targets, planned again from where the robot is. A move with a
+  fixed TCP keeps that TCP.
+- **History covers what was only in a log, or nowhere.** It now records:
+  - every time the cell is blocked and released, with the times and causes;
+  - alarms for a component's e-stop, a component that is offline and a Program
+    engine that stops answering, raised again if the alarm list was full;
+  - why ManyForge ended or could not start, what the end left open, and files
+    removed to free disk space;
+  - refused and failed commands (Scenario Load, New, Apply, Revert, Save,
+    component actions, Scene preparation, Mock inputs, hand-eye solves) with the
+    cause and who asked. Repeats are one record at the start and one with the
+    count; malformed or oversized requests are counted per client and minute;
+  - an Apply that finished late, and accepted commands that failed later;
+  - why a blended motion stopped instead of blending, and why a motion was
+    planned again;
+  - component and driver processes that ended, were killed or were restarted,
+    a planner process that ended, and a controller that ran late;
+  - blocked I/O inputs, I/O rules that could not be evaluated and late collision
+    checks: the first one, and its end with the count.
+- I/O interrupt rules with a time limit are evaluated again one second after an
+  evaluation failed. Before, the time limit was not checked again until the next
+  input change.
+- Records that the execution host could not deliver to History raise "History
+  records lost" and are counted once, also after the execution host restarts.
+- The Program engine sends its last records before it ends. What it cannot send
+  is counted in the log.
+- **History says why a Stop ran differently than asked.** A completed Stop now
+  records each Stop stage that could not be carried out with its full error, a
+  Stop mode that was replaced by another one, and a hard stop that used the
+  controller's cancel instead of its brake. The History detail shows one line
+  for each.
+- A move right after another on the same robot could be refused as busy
+  (`participant_engine_busy`), mostly on a loaded machine. A move's node now
+  ends when its robot is free for the next one; if freeing it fails, that
+  node reports it.
+- **Plan pick sequence and Plan place sequence work with a gripper.** Planning
+  always failed with `motion_preview_engine_changed` when the gripper was a
+  component of its own, as in the bin picking and vision picking examples.
+- A move stopped by a component fault names the component and its fault, for
+  example "lite6: Connection lost". **Open robot recovery** puts the focus on
+  **Reset operation**, also when Robot control is already open.
+- Program **Reset** also clears a stopped manual operation, which otherwise
+  keeps the cell blocked. Its window names the operation and leads to **Reset
+  operation**, which clears only that. **Reset operation** in Robot control is
+  now orange.
+- After a robot's controller process ended during a move, **Recover** and
+  **Enable** bring the robot back; Enable failed every time before, because it
+  waited for the ended process. **Load**, **New** and editing work again once
+  such a move was reset.
+- A refused motion preview says why, for example "Planning failed: Goal pose is
+  in collision". It showed "headless API returned HTTP 500". A goal that is
+  only closer than the clearance is now named as that, not as a contact.
+- Robot control works again while a Program run is held. It showed "Manual
+  control unavailable" with an invalid response, because Composer refused two
+  members that ManyForge adds to its answer.
+- A motion can take its goal from a field of a stored result, such as a pick
+  plan's approach pose. The goal was refused as `unknown_member`.
+- History now records the scene change of a camera's observed parts
+  (`replace_observed_set`). The record was refused and lost.
+- **A Stop or take-over that arrives just as a motion ends no longer blocks the
+  next ones.** The controller can answer the motion that just ended with an
+  empty result. ManyForge took that for an unknown end and refused later blends,
+  take-overs and spring-back Stops on that robot (`goal_records_unfinished`). It
+  now counts as replaced by the next motion.
+- A Program with a condition on a field of a model's answer starts. The start
+  was refused with `not_publishable`.
+- `no_feasible_candidate` now names, as its cause, why the last candidate of a
+  pick or place plan failed.
+- The bin picking and vision picking examples run to their end on Mock. Their
+  gripper offsets, drop points and motion time limits were wrong, and the prompt
+  `infer_grasp_pose_v1` (now version 2) did not ask for the pose format that
+  ManyForge requires.
 - **No stutter where one motion takes over from another.** The controller could
   replay a few points of the old motion slightly late when a blended or
   higher-priority motion took over. These hand-overs are now timed as Stops
@@ -634,6 +730,9 @@ formats; such changes are listed explicitly.
   with "Prepared motion plan mismatch" and the robot stopped between the moves.
 - A cell without a robot no longer reports errors about planning, the
   execution target, motion Stop, Preview and Execute.
+- Stopping ManyForge no longer hangs now and then. The last records of the
+  session could stay in Headless instead of reaching History, and the
+  stop waited for them until Docker ended the container.
 - Execute accepts every Scenario name that Save accepts. Names with a capital
   letter or a leading digit, "Untitled" included, were refused with "An
   internal check failed".

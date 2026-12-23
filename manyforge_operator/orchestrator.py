@@ -1920,7 +1920,8 @@ class NativeLauncher:
         configuration: LaunchConfiguration,
         on_ready: Callable[[LaunchInstanceStatus], None] | None,
     ) -> LaunchInstanceStatus:
-        self._prepare_disk()
+        removed = run_session.RemovedFiles()
+        self._prepare_disk(removed)
         self._prepare_program_workspace()
         existing = self.store.read()
         if existing is not None:
@@ -2057,6 +2058,7 @@ class NativeLauncher:
             try:
                 marker = run_session.claim_selected(root, run_session.prepare_session(
                     root, uuid.uuid4().hex, lock_fd=root_fd, stable_entries=_CELL_ROOT_ENTRIES,
+                    removed=removed,
                 ))
             except (OSError, ValueError) as error:
                 # The instance folder names the disk; an OS text alone may not.
@@ -2077,6 +2079,8 @@ class NativeLauncher:
             )
             write_application_processes(self.config.application_processes_document, processes)
             exit_status: int | None = None
+            start_failure: dict[str, Any] | None = None
+            removed = run_session.RemovedFiles()
             try:
                 self._write_live(configuration, LaunchInstanceState.STARTING)
                 try:
@@ -2107,14 +2111,18 @@ class NativeLauncher:
                         exit_code=70,
                         status=stopped,
                     ) from error
-                exit_status = self._wait_on_manager(configuration, on_ready, root_fd)
+                exit_status = self._wait_on_manager(configuration, on_ready, root_fd, removed)
+            except LauncherError as error:
+                start_failure = run_session.launch_failure(error.code, str(error))
+                raise
             finally:
                 # The session marker closes on every end, failed starts too.
                 # A failed write leaves the run "started": the next start
                 # treats it as ended uncleanly (OD-229).
                 try:
                     run_session.record_stopped(root, root_fd, marker, verified=exit_status == MANAGER_STOPPED,
-                                               manager_returncode=exit_status)
+                                               manager_returncode=exit_status,
+                                               failure=start_failure, removed=removed)
                 except OSError as error:
                     raise LauncherError(
                         "run_end_not_recorded", f"{root}: {error}"[:1024], exit_code=71,
@@ -2142,13 +2150,13 @@ class NativeLauncher:
             raise LauncherError(failure.reason_code, str(failure.detail), exit_code=73, status=stopped)
         return stopped
 
-    def _prepare_disk(self) -> None:
+    def _prepare_disk(self, removed: run_session.RemovedFiles) -> None:
         """Before anything is written: prune ManyForge's own obsolete files, check the floor."""
 
         root = self.config.instance_root
         root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
         try:
-            run_session.prepare_disk(root, root_fd, self.config.disk_limits)
+            run_session.prepare_disk(root, root_fd, self.config.disk_limits, removed=removed)
         except run_session.DiskBelowFloor as error:
             raise LauncherError(error.code, str(error), exit_code=71) from error
         finally:
@@ -2159,6 +2167,7 @@ class NativeLauncher:
         configuration: LaunchConfiguration,
         on_ready: Callable[[LaunchInstanceStatus], None] | None,
         root_fd: int,
+        removed: run_session.RemovedFiles,
     ) -> int:
         """Wait on the Manager for its whole life; return its exit status.
 
@@ -2194,7 +2203,7 @@ class NativeLauncher:
                 if time.monotonic() >= next_prune:
                     next_prune = time.monotonic() + run_session.DISK_PRUNE_PERIOD_SECONDS
                     run_session.prune_while_running(
-                        self.config.instance_root, root_fd, self.config.disk_limits)
+                        self.config.instance_root, root_fd, self.config.disk_limits, removed=removed)
                 while signalled < stop_requests:
                     manager.send_signal(signal.SIGTERM)
                     signalled += 1

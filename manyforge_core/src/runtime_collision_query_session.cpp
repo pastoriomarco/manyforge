@@ -649,6 +649,7 @@ RuntimeCollisionTickOutcome RuntimeCollisionQuerySession::classify(
   out.query_executed = true;
   out.engine_status = query_result.engine_status;
   out.engine_failure_reason = query_result.failure_reason;
+  out.engine_failure_text = query_result.failure_text;
   const auto pair_bound = capability_->runtime_query_max_collision_pairs;
   if (query_result.collision_pairs.size() > pair_bound ||
       query_result.clearance_pairs.size() > pair_bound) {

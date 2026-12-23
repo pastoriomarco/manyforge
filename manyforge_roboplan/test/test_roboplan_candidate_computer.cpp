@@ -787,7 +787,9 @@ TEST(RoboPlanCandidateComputerTest, VanishingRightAngleCornerIsRefused) {
   ASSERT_FALSE(joined.ok());
   const auto *missing = core::DetailsOf<link::ErrorDetailsPlanningFailureT>(joined.error());
   ASSERT_TRUE(missing && missing->join_failure);
-  EXPECT_EQ(*missing->join_failure, link::ErrorDetailsPlanningFailureJoinFailure::limit);
+  // Rounding in the 1e-15 m corner decides which check refuses first.
+  EXPECT_TRUE(*missing->join_failure == link::ErrorDetailsPlanningFailureJoinFailure::limit ||
+              *missing->join_failure == link::ErrorDetailsPlanningFailureJoinFailure::connector);
   EXPECT_FALSE(cut);
 }
 
@@ -1598,6 +1600,76 @@ TEST(RoboPlanCandidateComputerTest, MeasuresSceneDistanceAndInactivePairBehavior
   // signed distance are not emitted by the start-state refusal.
 }
 
+// A refused goal that is only closer than the clearance is named as that, a
+// goal in contact is not: the preview shows contacts without the clearance.
+TEST(RoboPlanCandidateComputerTest, RefusedGoalTellsAClearanceFromAContact) {
+  auto fixture = make_fixture();
+  auto& scene = *fixture.scene;
+  const auto full_start = scene.toFullJointPositions("arm", fixture.start);
+  const auto full_goal = scene.toFullJointPositions("arm", fixture.goal);
+  const Eigen::Vector3d tool =
+      scene.forwardKinematics(full_goal, "tool0").block<3, 1>(0, 3);
+  Eigen::Matrix4d pose = Eigen::Matrix4d::Identity();
+  pose(0, 3) = 100.0;
+  ASSERT_TRUE(scene.addSphereGeometry("near_goal", "universe", roboplan::Sphere(0.01), pose,
+                                      Eigen::Vector4d(0.2, 0.4, 0.8, 1.0)).has_value());
+  const auto ids = scene.getCollisionGeometryIds("near_goal");
+  ASSERT_TRUE(ids.has_value());
+  const auto& model = scene.getCollisionModel();
+  std::vector<std::size_t> pairs;
+  for (std::size_t i = 0; i < model.collisionPairs.size(); ++i)
+    if (model.collisionPairs[i].first == ids->front() || model.collisionPairs[i].second == ids->front())
+      pairs.push_back(i);
+  ASSERT_FALSE(pairs.empty());
+  const auto nearest = [&](const Eigen::VectorXd& state) {
+    scene.computeCollisionDistances(state);
+    double distance = std::numeric_limits<double>::infinity();
+    for (const auto i : pairs)
+      distance = std::min(distance, scene.getCollisionData().distanceResults[i].min_distance);
+    return distance;
+  };
+  // From outside towards the tool at the goal until the sphere is this near.
+  const Eigen::Vector3d outward = Eigen::Vector3d(tool.x(), tool.y(), 0.0).normalized();
+  const auto approach = [&](double below) {
+    for (double offset = 1.0; offset >= 0.0; offset -= 0.002) {
+      pose.block<3, 1>(0, 3) = tool + offset * outward;
+      EXPECT_TRUE(scene.updateGeometryPlacement("near_goal", "universe", pose).has_value());
+      if (nearest(full_goal) < below) return;
+    }
+  };
+  constexpr double kClearance = 0.02;
+  std::vector<double> margins(model.collisionPairs.size(), 0.0);
+  for (const auto i : pairs) margins[i] = kClearance;
+  ASSERT_TRUE(scene.setCollisionPairMargins(margins).has_value());
+  const auto refused = [&] {
+    RoboPlanCandidateComputer computer(fixture.scene, fixture.binding, {0x1234U, 65'536U, 0.01});
+    const auto result = computer.compute(request(fixture, joint_goal(fixture)));
+    EXPECT_FALSE(result.ok());
+    if (result.ok()) return manyforge::link::ErrorDetailsPlanningFailureT{};
+    EXPECT_TRUE(HasReason(result.error(), ErrorReason::native_goal_state_collision))
+        << ErrorJson(result.error());
+    const auto* details =
+        DetailsOf<manyforge::link::ErrorDetailsPlanningFailureT>(result.error());
+    EXPECT_NE(details, nullptr);
+    return details == nullptr ? manyforge::link::ErrorDetailsPlanningFailureT{} : *details;
+  };
+
+  approach(kClearance / 2);
+  ASSERT_GT(nearest(full_goal), 0.0);
+  ASSERT_GT(nearest(full_start), kClearance);
+  const auto near = refused();
+  EXPECT_EQ(near.classification, "clearance");
+  EXPECT_FALSE(near.collision_body_a.empty());
+  EXPECT_FALSE(near.collision_clearance_m.empty());
+
+  approach(-1e-4);
+  ASSERT_LT(nearest(full_goal), 0.0);
+  ASSERT_GT(nearest(full_start), kClearance);
+  const auto contact = refused();
+  EXPECT_TRUE(contact.classification.empty());
+  EXPECT_FALSE(contact.collision_body_a.empty());
+}
+
 TEST(RoboPlanCandidateComputerTest, CollisionCheckStepMustBePositive) {
   auto fixture = make_fixture();
   // CHANGED-BY: sx-3045 (typed ctor refusal): a failed binding validation is
@@ -2354,6 +2426,96 @@ TEST(RoboPlanCandidateComputerTest,
                                .replacement_trajectory.waypoints.back()
                                .velocities_rad_s)
       EXPECT_NEAR(velocity, 0.0, 1e-10);
+  }
+}
+
+// A straight constant-speed line can be stopped on its path, jerk limits on,
+// anywhere in its cruise. Positions that disagree with the line's own
+// velocities by only 1e-5 rad between 10 ms samples read as hundreds of
+// rad/s^3 of jerk and refuse the on-path Stops (RoboPlan patch 0021).
+TEST(RoboPlanCandidateComputerTest,
+     StopsStayOnThePathAcrossAConstantSpeedStraightLine) {
+  auto fixture = make_fixture();
+  RoboPlanCandidateComputer computer(fixture.scene, fixture.binding,
+                                     {0x1234U, 65'536U, 0.01});
+  const Eigen::VectorXd ready = ready_positions(fixture);
+  const Eigen::Matrix4d start = fixture.scene->forwardKinematics(
+      fixture.scene->toFullJointPositions("arm", ready), "tool0", "base");
+  Eigen::Matrix4d end = start;
+  end(2, 3) -= 0.2;
+  CartesianPathDTO path;
+  path.waypoints = {pose(start), pose(end)};
+  path.blend_radii_m = {0.0, 0.0};
+  path.speed_mode = CartesianSpeedModeDTO::kConstantSpeed;
+  auto input = request(fixture, path, &ready);
+  // 0.05 m/s with a joint sample every 5 mm (half the tolerance). This long
+  // arm bends less per millimetre than a small one, whose jerk at the default
+  // 5 mm tolerance is about the same.
+  input.tolerances.translation_tol_m = 0.01;
+  input.speed_profile = SpeedProfileDTO{0.5, 1.0, 0.1};
+  const auto candidate = computer.compute(input);
+  ASSERT_TRUE(candidate.ok()) << core::ErrorJson(candidate.error());
+  const auto &trajectory = candidate.value();
+  const double duration = trajectory.waypoints.back().time_from_start_s;
+  // Cruise only, with room for the 1 s Stop before the line's own braking.
+  ASSERT_GT(duration, 4.0);
+
+  // The largest jerk of the quintic between samples, in the middle of the
+  // move: about 0.1 rad/s^3 here, about 400 without the patch. The Stop's
+  // default limit below is 74 rad/s^3.
+  double peak_jerk = 0.0;
+  for (std::size_t i = 1U; i < trajectory.waypoints.size(); ++i) {
+    const auto &from = trajectory.waypoints[i - 1U];
+    const auto &to = trajectory.waypoints[i];
+    if (from.time_from_start_s < 0.2 * duration ||
+        to.time_from_start_s > 0.8 * duration)
+      continue;
+    const double h = to.time_from_start_s - from.time_from_start_s;
+    for (std::size_t j = 0U; j < from.positions_rad.size(); ++j) {
+      const double d = to.positions_rad[j] - from.positions_rad[j];
+      const double v0 = h * from.velocities_rad_s[j];
+      const double v1 = h * to.velocities_rad_s[j];
+      const double a0 = h * h * from.accelerations_rad_s2[j];
+      const double a1 = h * h * to.accelerations_rad_s2[j];
+      const double c3 = 10.0 * d - 6.0 * v0 - 4.0 * v1 - 1.5 * a0 + 0.5 * a1;
+      const double c4 = -15.0 * d + 8.0 * v0 + 7.0 * v1 + 1.5 * a0 - a1;
+      const double c5 = 6.0 * d - 3.0 * v0 - 3.0 * v1 - 0.5 * a0 + 0.5 * a1;
+      for (const double r : {0.0, 0.5, 1.0})
+        peak_jerk = std::max(
+            peak_jerk,
+            std::abs(6.0 * c3 + r * (24.0 * c4 + r * 60.0 * c5)) / (h * h * h));
+    }
+  }
+  EXPECT_LT(peak_jerk, 20.0);
+
+  MotionInterruptStopProfileDTO profile;
+  profile.profile_id = "test-stop";
+  profile.stop_mode = MotionInterruptStopMode::kSoftOnPath;
+  profile.deceleration_time_s = 1.0;
+  for (const auto &joint : trajectory.joint_names)
+    profile.per_joint_max_deceleration.emplace(joint,
+                                               AngularAccelerationDTO{10.0});
+  SoftOnPathPlannerConfig config;
+  config.allow_model_velocity_fallback = true;
+  config.jerk_limits_enabled = true;
+  config.stop_traj_delta_s = 0.1;
+  for (int step = 0; step <= 10; ++step) {
+    const double cursor = duration * (0.15 + 0.05 * step);
+    const auto current = sample_trajectory(trajectory, cursor);
+    ASSERT_TRUE(current.ok());
+    SoftOnPathInitialStateDTO initial;
+    initial.state = {trajectory.joint_names, current.value().positions_rad,
+                     current.value().velocities_rad_s};
+    initial.trajectory_time_from_start_s = cursor;
+    initial.velocity_source = SoftOnPathStateSource::kModelDerived;
+    const auto stopped =
+        plan_soft_on_path_stop(trajectory, profile, initial, config);
+    if (!stopped.ok()) {
+      ADD_FAILURE() << "cursor=" << cursor << ": "
+                    << core::ErrorJson(stopped.error());
+      continue;
+    }
+    EXPECT_EQ(stopped.value().jerk_limit_source, "default");
   }
 }
 

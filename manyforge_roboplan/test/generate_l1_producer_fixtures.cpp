@@ -525,6 +525,10 @@ class FixtureHost final : public ee::EngineHost {
   std::optional<core::ErrorDTO> RetireRunOperations(std::uint64_t, std::stop_token) noexcept override {
     return std::nullopt;
   }
+  std::optional<core::ErrorDTO> ReleaseManualOperations(const core::PublicRequestContextDTO &,
+                                                        std::stop_token) noexcept override {
+    return std::nullopt;
+  }
   std::variant<std::uint64_t, core::ErrorDTO> RegisterRuleWatch(std::uint64_t, std::string_view,
                                                                 core::IoGlobalRuleState, bool,
                                                                 bool) noexcept override {
@@ -796,7 +800,7 @@ void EmitMotions() {
   };
   motion("motion_interrupted_resident", core::OperationStateKind::kStopped, true, true);
   motion("motion_interrupted_retired", core::OperationStateKind::kStopped, true, false);
-  motion("motion_succeeded", core::OperationStateKind::kCompleted, false, true);
+  motion("motion_succeeded", core::OperationStateKind::kCompleted, false, false);
 }
 
 void EmitStops() {

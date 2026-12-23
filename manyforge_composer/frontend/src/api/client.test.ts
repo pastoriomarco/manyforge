@@ -1017,6 +1017,18 @@ describe('structural API client', () => {
   });
 });
 
+describe('a refusal without its own text', () => {
+  it('reads as its catalogue text and reason, never as its code or HTTP status', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ detail: {
+      code: 'planning_failed', reason: 'native_goal_state_collision', message: 'planning_failed', details: {},
+    } }), { status: 500 })));
+    await expect(api.programs.currentScenario()).rejects.toMatchObject({
+      message: 'Planning failed: Goal pose is in collision',
+      structuredError: { code: 'planning_failed' },
+    });
+  });
+});
+
 describe('resolveStructuralAssetUrl', () => {
   it('preserves absolute asset URLs and same-origin paths', () => {
     expect(resolveStructuralAssetUrl('https://assets.example/model.glb')).toBe(

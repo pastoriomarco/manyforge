@@ -7,6 +7,7 @@
 #include "execution_host_config.hpp"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <iostream>
@@ -19,6 +20,7 @@
 #include <manyforge_core/time/ischeduler.hpp>
 #include <manyforge_core/types/component_lifecycle.hpp>
 #include <manyforge_deployment/io_signal_catalog.hpp>
+#include <manyforge_roboplan/host_error_report.hpp>
 #include <manyforge_ros2_control_execution/signal_recorder.hpp>
 #include <map>
 #include <memory>
@@ -1337,6 +1339,10 @@ public:
         system_provider_->Shutdown();
     } catch (...) {
     } // Clock/ingress remain pinned until callback teardown completes.
+    // Its conditions end with it; a drain or evaluation still under way
+    // raises them no more.
+    ingress_condition_.End();
+    rules_condition_.End();
   }
 
 private:
@@ -1711,14 +1717,29 @@ private:
                 return;
             }
             const auto drained = self->ingress_->Drain(self->drain_budget_);
-            if (!drained.ok() || drained.value().blocked_error)
-              std::cerr << "native I/O ingress remains blocked by its original "
-                           "admission error\n";
+            if (!drained.ok())
+              self->ingress_condition_.Raise(core::MakeError("io_ingress_blocked"), drained.error());
+            else if (drained.value().blocked_error)
+              self->ingress_condition_.Raise(core::MakeError("io_ingress_blocked"),
+                                             *drained.value().blocked_error);
+            else
+              self->ingress_condition_.Clear();
             // Drain has returned: no ingress/provider/runtime lock is held.
             self->RequestRuleEvidenceProcessing();
           }
         },
         core::SchedulerPriority::RuntimeSafety);
+  }
+  /// How soon a failed rule evaluation runs again without a new sample, so a
+  /// rule's expiry is still seen.
+  static constexpr core::Duration kRuleRetry =
+      std::chrono::nanoseconds(std::chrono::seconds(1)).count();
+  /// The evaluation itself failed: recorded, and armed again (an earlier
+  /// deadline or a new sample still runs it sooner).
+  void RuleEvaluationFailed(core::ErrorDTO error) {
+    rules_condition_.Raise(core::MakeError("io_rule_evaluation_failed"), std::move(error));
+    std::lock_guard lock(mutex_);
+    ScheduleRuleEvidenceLocked(clock_->now() + kRuleRetry);
   }
   void ScheduleRuleEvidenceLocked(core::TimePoint deadline) {
     if (!active_ || !rule_evidence_processor_)
@@ -1745,8 +1766,7 @@ private:
           // The owner lease/callback runs with no provider or runtime locks.
           const auto processed = processor();
           if (!processed.ok()) {
-            std::cerr << "native I/O rule evidence processing failed: "
-                      << core::ErrorJson(processed.error()) << '\n';
+            self->RuleEvaluationFailed(processed.error());
             return;
           }
           if (!processed.value()) return; // actual owner was retired/unavailable
@@ -1754,10 +1774,10 @@ private:
           // registrations cannot create a duplicate predecessor expiry timer.
           const auto next = self->signals_->NextRuleExpiry();
           if (!next.ok()) {
-            std::cerr << "native I/O rule expiry is unavailable: "
-                      << core::ErrorJson(next.error()) << '\n';
+            self->RuleEvaluationFailed(next.error());
             return;
           }
+          self->rules_condition_.Clear();
           if (next.value()) {
             std::lock_guard lock(self->mutex_);
             self->ScheduleRuleEvidenceLocked(*next.value());
@@ -1818,6 +1838,10 @@ private:
   bool started_{};
   std::optional<core::ScheduleHandle> drain_handle_;
   std::function<core::Result<bool>()> rule_evidence_processor_;
+  /// This runtime's conditions in History, raised with no provider or runtime
+  /// lock held.
+  HostCondition ingress_condition_{"io_ingress"};
+  HostCondition rules_condition_{"io_rules"};
   InputLifecycleProcessor input_lifecycle_processor_;
   std::optional<core::ScheduleHandle> rule_evidence_handle_;
   std::optional<core::TimePoint> rule_evidence_deadline_;

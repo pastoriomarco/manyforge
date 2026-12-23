@@ -9,6 +9,7 @@
 #include <Eigen/Geometry>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <barrier>
 #include <chrono>
 #include <condition_variable>
@@ -85,6 +86,7 @@
 #include <vector>
 
 #ifdef MANYFORGE_RETAINED_ROS2_CONTROL_TEST_FACTORY
+#include "fake_host_error_history.hpp"
 #include "host_io_provider_installation.hpp"
 #include "host_io_signal_runtime.hpp"
 #include "host_io_output_channels.hpp"
@@ -7458,7 +7460,7 @@ TEST(RetainedProductCrossConsumer,
       core::RuntimeUnitId("execution-host"),
       core::RuntimeEpoch("execution-host-epoch-1")};
   std::int64_t clock_value = kReceiverTimestampNs + 10;
-  bool fail_clock = false;
+  std::atomic<bool> fail_clock = false;  // The background builder reads it too.
   auto projection_result = RetainedPlannerSceneProjection::CreateInitialized(
       collision_projector, products.planning_collision_model, native_binding,
       initial_scene,
@@ -7679,24 +7681,39 @@ TEST(RetainedProductCrossConsumer,
       core::ContentDigest(std::string(kZeroDigest)),
       core::ResolvedUpsertSceneObjectDTO{third_object},
       core::ContentDigest(std::string(kZeroDigest))};
-  // A commit records the scene only; the collision world is built by its
-  // next consumer, and a failed build desynchronizes the projection.
-  const auto uncertain = projection->ApplyTransaction(uncertain_transaction);
-  EXPECT_EQ(uncertain.result, core::ProjectionCommitResultStateDTO::kCommitted);
-  EXPECT_EQ(*projection->logical_snapshot(), uncertain_scene);
+  // A commit records the scene only; the collision world is built by the
+  // background builder or its next consumer, whichever comes first, and a
+  // failed build desynchronizes the projection. The clock fails from before
+  // the commit, so the build fails in either.
   // OD-470 (bh): a health change raises the host's projection health
   // revision (the event stream's `staging_projection.health_revision`) and
   // the change signal its subscribers' writers wake on.
+  // The lost world is one condition in History, ended by the rebuild.
+  testing_support::ScopedHostErrorHistory history;
   const auto revision_before_desync = HostProjectionHealthRevision();
   const auto signal_before_desync = core::execution_event_change_signal().Generation();
   fail_clock = true;
+  const auto uncertain = projection->ApplyTransaction(uncertain_transaction);
+  EXPECT_EQ(uncertain.result, core::ProjectionCommitResultStateDTO::kCommitted);
+  EXPECT_EQ(*projection->logical_snapshot(), uncertain_scene);
   EXPECT_EQ(projection->snapshot(), nullptr);
   fail_clock = false;
   EXPECT_EQ(projection->ProjectionHealth().state,
             core::ProjectionHealthState::kDesynchronized);
-  EXPECT_GT(HostProjectionHealthRevision(), revision_before_desync);
-  EXPECT_GT(core::execution_event_change_signal().Generation(), signal_before_desync);
+  // Raised by the commit's new active revision, then by the failed build,
+  // each time just after the projection's lock is released.
+  const auto raised_by = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (core::execution_event_change_signal().Generation() < signal_before_desync + 2U &&
+         std::chrono::steady_clock::now() < raised_by)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  EXPECT_GE(HostProjectionHealthRevision(), revision_before_desync + 2U);
+  EXPECT_GE(core::execution_event_change_signal().Generation(), signal_before_desync + 2U);
   const auto revision_after_desync = HostProjectionHealthRevision();
+  while (history->reports().empty() && std::chrono::steady_clock::now() < raised_by)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  ASSERT_EQ(history->reports().size(), 1U);
+  EXPECT_EQ(history->reports().front().kind, HostErrorReport::Kind::kRaised);
+  EXPECT_EQ(history->reports().front().error.code, "projection_state_uncertain");
   ASSERT_TRUE(projection->ProjectionHealth().error.has_value());
   EXPECT_TRUE(core::HasReason(
       *projection->ProjectionHealth().error,
@@ -7719,6 +7736,8 @@ TEST(RetainedProductCrossConsumer,
       recovered.resulting_health.healthy_for_target(candidate_revision));
   // Rebuilding, then healthy: the revision went up again.
   EXPECT_GT(HostProjectionHealthRevision(), revision_after_desync);
+  EXPECT_EQ(history->reports().size(), 2U);
+  EXPECT_EQ(history->count(HostErrorReport::Kind::kCleared), 1U);
   ASSERT_NE(projection->logical_snapshot(), nullptr);
   EXPECT_EQ(*projection->logical_snapshot(), candidate_scene);
   std::optional<core::SceneTransactionDTO> oldest_retained_transaction;

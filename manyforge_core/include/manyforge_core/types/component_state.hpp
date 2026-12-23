@@ -340,6 +340,23 @@ inline constexpr std::string_view kComponentRebootingReason = "component_rebooti
 [[nodiscard]] std::vector<CellLatchCause> cell_latch_causes(
     const std::vector<ComponentState>& states);
 
+/// Receives the latch conditions of component states in place, without a copy.
+class CellLatchCauseVisitor {
+ public:
+  virtual ~CellLatchCauseVisitor() = default;
+  /// The component's last Stop ended uncontained: its activity counts as
+  /// unknown with reason `stop_unconfirmed`, whatever its state says.
+  [[nodiscard]] virtual bool stop_unconfirmed(const std::string&) const noexcept { return false; }
+  /// One condition. `component_id` is the owner for a member offline through
+  /// it: each such member reports it, so an owner can come more than once.
+  virtual void cause(const std::string& component_id, CellLatchCauseKind kind, const Fault* fault,
+                     const ComponentStop* stop, bool unconfirmed) = 0;
+};
+
+/// The walk behind `cell_latch_causes`; it allocates nothing itself.
+void visit_cell_latch_causes(const std::vector<ComponentState>& states,
+                             CellLatchCauseVisitor& visitor);
+
 [[nodiscard]] std::string_view to_string(ComponentLifecycle value) noexcept;
 [[nodiscard]] std::string_view to_string(ComponentActivity value) noexcept;
 [[nodiscard]] std::string_view to_string(StreamFreshness value) noexcept;

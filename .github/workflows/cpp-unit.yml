@@ -372,6 +372,13 @@ jobs:
             ninja-build ccache pkg-config libgtest-dev libgmock-dev \
             libsqlite3-dev libssl-dev libexpat1-dev zlib1g-dev libyaml-dev \
             libdouble-conversion-dev libutf8proc-dev
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pyyaml==6.0.3 rfc8785==0.1.4
+      # The unpacked build files name its CMake package and headers: without
+      # them ninja configures again and fails.
+      - uses: ./.github/actions/pinned-flatbuffers
       - uses: actions/download-artifact@v4
         with:
           name: engine-build

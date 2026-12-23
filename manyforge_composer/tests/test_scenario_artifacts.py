@@ -409,6 +409,9 @@ class _NothingApplied:
 
     program_applied = program_applied_status = _refuse
 
+    def record_command_outcome(self, _body: dict) -> dict:
+        return {"recorded": True}
+
 
 def _started_state(tmp_path: Path) -> ComposerState:
     state = ComposerState(

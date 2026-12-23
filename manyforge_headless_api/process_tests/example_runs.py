@@ -21,7 +21,10 @@ observed: mock_ur5_semantic_object_pick.no_endpoint and
 .model_receiver_lost list program_scene_selection_build among their History
 record kinds (OD-642: the model receiver commits a scene-selection build's
 summary before its node answers; both runs build before the model query
-fails or the receiver is lost).
+fails or the receiver is lost); mock_lite6_io_nodes records its value
+change (record_ack_timeout) as an attempt of its own instead of a count.
+Goldens added in 0.5.0 are that version's own results, checked by hand
+against what the Scenario is meant to show.
 
 A Scenario whose Program queries a model runs with its external edges
 (external_edges): the model receiver as the launcher starts it, and the
@@ -71,7 +74,8 @@ ENDED_RUN_STATES = frozenset({"succeeded", "failed", "stopped"})
 RUN_END_BOUND_S = 300.0
 STEP_BOUND_S = 60.0
 
-# Every shipped mock_* example runs here. The others are covered elsewhere
+# Every shipped mock_* example without a Real component runs here (one with a
+# Real component is hardware acceptance's). The others are covered elsewhere
 # (OD-470 (ba)), by their name's prefix:
 COVERED_ELSEWHERE = {
     "sim_": "the release Isaac live check",
@@ -95,8 +99,14 @@ def shipped_examples() -> list[str]:
     return sorted(path.name.removesuffix(".scenario") for path in EXAMPLES.glob("*.scenario"))
 
 
+def needs_hardware(name: str) -> bool:
+    """A component of the Scenario runs on the Real lane (a camera, a robot)."""
+    deployment = json.loads((EXAMPLES / f"{name}.scenario" / "deployment.yaml").read_text(encoding="utf-8"))
+    return any(component.get("lane") == "real" for component in deployment["components"])
+
+
 def mock_examples() -> list[str]:
-    return [name for name in shipped_examples() if name.startswith("mock_")]
+    return [name for name in shipped_examples() if name.startswith("mock_") and not needs_hardware(name)]
 
 
 def scope() -> str:
@@ -315,7 +325,8 @@ def drive_to_end(client: HeadlessHttpClient, scenario_id: str, program_run_id: i
 
 
 def reset(client: HeadlessHttpClient, program_run_id: int) -> None:
-    """Reset of the ended run: the cycle ends idle after reset."""
+    """Reset of the ended run, back to the initial Scene: the next run starts
+    from the same Scene as this one, whatever the Program did to it."""
 
     cycle = client.program_cycle_status()
     reference = cycle["terminal_or_settlement_reference"]
@@ -328,6 +339,7 @@ def reset(client: HeadlessHttpClient, program_run_id: int) -> None:
         "expected_claim_generation": cycle["cycle_claim_generation"],
         "terminal_reference": reference,
         "settlement_evidence_digest": reference,
+        "reload_initial_scene": True,
     })
     _runner_command_succeeded(client, reply)
     assert client.program_cycle_status()["state"] == "idle_after_reset"
@@ -390,7 +402,10 @@ def observe_run(stack: ProcessStack, program_run_id: int) -> dict[str, Any]:
     History follows the run asynchronously. Wait for all accepted work to end."""
 
     with HeadlessHttpClient(stack.base_url, timeout_seconds=10.0) as headless:
-        run = headless.program_run(program_run_id, application_start_id=stack.application_start_id)
+        # A stopped run is `stopping` until its robots are at rest.
+        run = _until(
+            lambda: headless.program_run(program_run_id, application_start_id=stack.application_start_id),
+            lambda last: last["state"] in ENDED_RUN_STATES, STEP_BOUND_S, "the run to end")
         events = _until(
             lambda: history_of_run(headless, program_run_id),
             lambda rows: _history_closed(headless, rows),
@@ -427,17 +442,21 @@ def observe_run(stack: ProcessStack, program_run_id: int) -> dict[str, Any]:
 
 
 def check_golden(name: str, observed: dict[str, Any], *, keys: tuple[str, ...] | None = None) -> None:
-    """`observed` equals the recorded golden `name` (only `keys` when given)."""
+    """`observed` equals the recorded golden `name` (only `keys` when given).
+    An example's golden (`<example>.run`) is recorded only from a run that
+    succeeded: a failed one would make the example's defect its reference."""
 
     path = GOLDEN_ROOT / f"{name}.json"
     if not path.exists():
         if os.environ.get("MANYFORGE_E2E_RECORD_GOLDEN") == "1" and keys is None:
+            assert not name.endswith(".run") or observed["state"] == "succeeded", (
+                f"{name}: a run that did not succeed is no golden: {json.dumps(observed, sort_keys=True)}")
             path.parent.mkdir(parents=True, exist_ok=True)
             with path.open("x", encoding="utf-8") as file:
                 json.dump(observed, file, indent=2, sort_keys=True)
                 file.write("\n")
             return
-        raise AssertionError(f"no golden {path} (record it on 0.4.1); observed: "
+        raise AssertionError(f"no golden {path} (record it with MANYFORGE_E2E_RECORD_GOLDEN=1 and check it by hand); observed: "
                              f"{json.dumps(observed, sort_keys=True)}")
     golden = json.loads(path.read_text(encoding="utf-8"))
     if keys is not None:

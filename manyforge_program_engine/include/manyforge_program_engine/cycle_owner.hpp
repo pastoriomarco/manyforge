@@ -196,9 +196,10 @@ class RunStarter {
 /// A run's History end (`program_run_finished`, runtime.py
 /// `_record_run_finished`): its end state, the names its final `status`
 /// (`owner.StatusObject()`, `run_end`) gives and, for a failed run, the
-/// owner's reason as its error (no producer). CycleOwner::OnRunEnded's write.
+/// owner's reason as its error (no producer). `late`: its ticks beyond their
+/// budget. CycleOwner::OnRunEnded's write.
 void RecordRunFinished(HistoryRecorder &history, const RunOwner &owner, const CanonicalValue::Object &status,
-                       RunId run, RunState state);
+                       RunId run, RunState state, const LateCounts &late = {});
 
 /// A run's text sizes (`program_run_text_sizes.v1`, OD-642 measurement): the
 /// keys of its value store that held text and the largest text each held,
@@ -307,6 +308,10 @@ class CycleOwner final : public LoopClient,
     std::uint64_t reply_id{};
     std::string kind;
     std::string request_key;
+    /// Who asked and what for, for its History record.
+    std::string source_label;
+    std::optional<std::string> key;
+    std::optional<std::string> node_instance_id;
     /// UTC ns (WallNow).
     std::optional<Nanoseconds> accepted_at;
     std::string step;
@@ -440,8 +445,17 @@ class CycleOwner final : public LoopClient,
   /// not pushed yet).
   [[nodiscard]] std::optional<link::RuleState> LatestRuleState(std::string_view rule) const;
   void RecordReset(const Row &row, const std::optional<TypedError> &refusal);
+  /// An accepted command's end with an error (its reply was the acceptance).
+  void RecordCommandFailed(const Row &row, const TypedError &refusal);
+  /// The stored values dropped since the last command's end.
+  void RecordDroppedValues();
   void StartScene(ScenePreparation::Options options, SceneFor purpose);
   void ResetNext();
+  /// Asks the host to release the ended manual operations, before the
+  /// Reset's effects: true once it has; else its answer moves the Reset on.
+  [[nodiscard]] bool ManualOperationsReleased();
+  /// That request refused or lost: the Reset ends with `cause`.
+  void ManualReleaseFailed(TypedError cause);
   /// The Reset's selected effects in order: the stored values, the scene,
   /// then the position step (ResetNext `kRestoringScene`).
   void ResetEffects();
@@ -612,6 +626,9 @@ class CycleOwner final : public LoopClient,
   /// The host closed this cycle's run (a later Reset of the same run does
   /// not close it again; the claims are released only after it).
   bool host_run_closed_{false};
+  /// This Reset's release of the ended manual operations: in flight / done.
+  std::optional<RequestRef> manual_release_;
+  bool manual_released_{false};
   /// The Reset's containment Stop: its answer settles the containment and is
   /// never one of the releases, however late it arrives.
   std::optional<RequestRef> reset_stop_;

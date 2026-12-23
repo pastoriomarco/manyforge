@@ -2,7 +2,6 @@ import { LANE_LABELS } from './types/deploymentLanes';
 import { useReferenceValidation } from './hooks/useReferenceValidation';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DirectControlMotionStatus } from './types/robotControl';
-import type { RosDiscoveryStatus } from './types/api';
 import type { CSSProperties } from 'react';
 
 import { displayApplyId } from './api/applicationIdentity';
@@ -143,26 +142,6 @@ import {
   WORKBENCH_DIVIDER_WIDTH,
   inspectorWidthMax as centeredInspectorWidthMax,
 } from './state/workbenchLayout';
-
-const ROS_MIDDLEWARE_LABELS: Record<string, string> = {
-  rmw_fastrtps_cpp: 'Fast DDS',
-  rmw_fastrtps_dynamic_cpp: 'Fast DDS',
-  rmw_cyclonedds_cpp: 'Cyclone DDS',
-  rmw_zenoh_cpp: 'Zenoh',
-};
-
-/** The header badge: the session's ROS middleware, domain and discovery. */
-function rosDiscoveryLabel(status: RosDiscoveryStatus): string {
-  const discovery = {
-    this_host: 'this host only',
-    listed_hosts: `${status.hosts.join(', ')} on ${status.interface ?? ''}`,
-    ros_default: status.rmw === 'rmw_zenoh_cpp'
-      ? 'ROS default (router listens on all interfaces; no multicast scouting)'
-      : 'whole subnet (ROS default)',
-    manual: 'manual ROS settings',
-  }[status.discovery];
-  return `${ROS_MIDDLEWARE_LABELS[status.rmw] ?? status.rmw} · domain ${status.domainId} · ${discovery}`;
-}
 
 function isNotFound(error: unknown): boolean {
   return error instanceof ApiError && error.status === 404;
@@ -1501,8 +1480,7 @@ export default function App() {
     ? `Review or discard the invalid Program field edit first. Component status: ${deploymentStatus.accessibleLabel}. ${deploymentStatus.detail}`
     : `${deploymentStatus.accessibleLabel}. ${deploymentStatus.detail}`;
   const componentsStatus = componentsTabStatus(cellState);
-  const discovery = health.status === 'ready' ? health.data.rosDiscovery : undefined;
-  const discoveryLabel = discovery === undefined ? '' : rosDiscoveryLabel(discovery);
+  const rosDiscovery = health.status === 'ready' ? health.data.rosDiscovery : undefined;
   // New/Save/Save as/Load act on the whole Scenario in every workspace.
   const scenarioCommands = (
     <ScenarioDocumentCommands
@@ -1545,14 +1523,6 @@ export default function App() {
           {appliedLane !== null && (
             <span className="applied-lane-badge" aria-label={`Applied lane: ${appliedLane}`}
               title="Applied Deployment lane">{appliedLane}</span>
-          )}
-          {discovery !== undefined && (
-            <span className="ros-discovery-badge"
-              title={`ROS ${discovery.rmw}, domain ${discovery.domainId}: ${discoveryLabel}`
-                + (discovery.peers.length > 0 ? ` (${discovery.peers.join(', ')})` : '')
-                + ` · SHM ${discovery.shm} · restart ManyForge to change`}>
-              {discoveryLabel}
-            </span>
           )}
         </div>
         <nav className="workspace-switcher" aria-label="ManyForge sections">
@@ -1914,6 +1884,7 @@ export default function App() {
                 onViewerInspectorMaximize={maximizeViewerInspector}
                 onViewerInspectorPanelChange={setViewerInspectorPanel}
                 onOpenRuntimeHistory={openRuntimeDetails}
+                rosDiscovery={rosDiscovery}
                 runtimeOverlay={runtimeOverlay}
               />
             </div>

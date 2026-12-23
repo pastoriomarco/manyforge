@@ -722,7 +722,11 @@ TEST_F(StreamFixture, AStreamFailureKeepsItsWholeTextInHistoryAndTheFrameCarries
   const auto request = read();
   EXPECT_EQ(request.find_object_member("command")->as_string(), "writes");
   EXPECT_EQ(request.find_object_member("api_version")->as_string(), history::kHistoryCommandApiVersion);
+  // The first failure found no listener: its loss is told before the record.
+  const auto loss = read();
+  ASSERT_NE(loss.find_object_member("loss"), nullptr);
   const auto message = read();
+  ASSERT_NE(message.find_object_member("event"), nullptr);
   const auto &event = *message.find_object_member("event");
   const auto event_id = event.find_object_member("event_id")->as_string();
   EXPECT_EQ(event.find_object_member("component")->as_string(), "manyforge.execution_host");

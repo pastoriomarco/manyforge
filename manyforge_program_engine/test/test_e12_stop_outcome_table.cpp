@@ -1107,6 +1107,22 @@ void ProgramEndSettles(OwnerRig &rig, const bool posted = false) {
   return options;
 }
 
+// A run's late ticks are one count in its end, absent when none was late.
+TEST(E12StopOutcomeDefects, TheRunsEndCountsItsLateTicks) {
+  OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, Recorded());
+  const auto facts = [&rig](const LateCounts &late) {
+    RecordRunFinished(*rig.history, *rig.owner, rig.owner->StatusObject(), 7U, rig.owner->state(), late);
+    return *rig.records.events.back().find_object_member("facts");
+  };
+  const CanonicalValue late = facts(LateCounts{3U, 12'500'000, 2U});
+  ASSERT_NE(late.find_object_member("late_ticks"), nullptr);
+  EXPECT_EQ(*late.find_object_member("late_ticks"), CanonicalValue(3.0));
+  EXPECT_EQ(*late.find_object_member("longest_tick_ms"), CanonicalValue(12.5));
+  const CanonicalValue none = facts({});
+  EXPECT_EQ(none.find_object_member("late_ticks"), nullptr);
+  EXPECT_EQ(none.find_object_member("longest_tick_ms"), nullptr);
+}
+
 // OD-650 (4a): a value publication fault is the engine's own Forced Program
 // End (its `stop_program_run`, then the host's `program_end`). The engine
 // ended the run: it ends failed with the fault as its typed cause, the

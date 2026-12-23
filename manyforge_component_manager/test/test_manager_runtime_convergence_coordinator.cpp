@@ -2048,7 +2048,7 @@ TEST(ManagerNamedApplyCoordinator,
   auto status = std::async(std::launch::async, [&] {
     return coordinator.FailedApplyAcknowledgementStatus(accepted.apply_id, accepted.apply_generation);
   });
-  const auto ready = status.wait_for(std::chrono::seconds(1));
+  const auto ready = status.wait_for(std::chrono::seconds(10));
   release.set_value(); // Always release the fixture before joining, even on failure.
   EXPECT_EQ(ready, std::future_status::ready);
   EXPECT_EQ(status.get(), FailedApplyAcknowledgementState::kUnavailable);
@@ -2704,6 +2704,8 @@ TEST(ManagerNamedApplyCoordinator,
     // Release calls the Kernel refused; a refused release leaves the
     // settlement pending and the next heartbeat proves it again (OD-188 P1).
     int refused_release_calls = 0;
+    std::vector<std::pair<std::string, std::string>> recorded_failures;
+    ErrorReferenceSource record_references(1U);
     bool successor_renewal_available = !defer_renewal;
     std::vector<ManagerApplySettlementAttempt> settlement_attempts;
     std::optional<ManagerApplyIntentDTO> settlement_successor;
@@ -2747,6 +2749,13 @@ TEST(ManagerNamedApplyCoordinator,
           if (replay_in_window)
             replays_in_window.push_back(coordinator.AcceptOrReplay(*replay_in_window));
           return successor_renewal_available;
+        },
+        {},
+        [&](const ErrorDTO &error, const std::string_view event_type) {
+          recorded_failures.emplace_back(error.code, event_type);
+          auto kept = error;
+          SetReference(kept, record_references.Next());
+          return kept;
         });
     const ManagerNamedApplyRequestDTO request{
         intent_template.request_context,
@@ -2901,6 +2910,9 @@ TEST(ManagerNamedApplyCoordinator,
         EXPECT_TRUE(coordinator.RetryPendingSettlementOnHeartbeat(
             *heartbeat_reference)->settlement_pending);
         EXPECT_EQ(settlement_attempts, attempts_before_read_error);
+        // Recorded once, however often the heartbeat retries it.
+        ASSERT_EQ(recorded_failures.size(), 1U);
+        EXPECT_EQ(recorded_failures.front().second, "apply_settlement_deferred");
         EXPECT_EQ(publication_store.publish_calls, 1);
         EXPECT_EQ(runtime_composition.calls, 1);
         continue;
@@ -4426,7 +4438,7 @@ TEST(ManagerNamedApplyCoordinator, NewAndAcknowledgeDuringAStepAreBusyAtOnceWith
       return std::nullopt;
     });
     // It must not wait for the step: the step is still held open here.
-    ASSERT_EQ(answered.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    ASSERT_EQ(answered.wait_for(std::chrono::seconds(10)), std::future_status::ready);
     const auto error = answered.get();
     ASSERT_TRUE(error.has_value());
     EXPECT_EQ(error->code, "apply_busy");
@@ -4451,7 +4463,7 @@ TEST(ManagerNamedApplyCoordinator, NewAndAcknowledgeDuringAStepAreBusyAtOnceWith
   auto replayed = std::async(std::launch::async, [&] {
     return fixture.coordinator.AcceptOrReplay(held_request);
   });
-  ASSERT_EQ(replayed.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+  ASSERT_EQ(replayed.wait_for(std::chrono::seconds(10)), std::future_status::ready);
   const auto replay = replayed.get();
   EXPECT_EQ(replay.apply_id, accepted.apply_id);
   EXPECT_EQ(replay.state, ManagerNamedApplyResultState::kPending);

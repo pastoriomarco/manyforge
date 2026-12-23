@@ -7,10 +7,13 @@
 #include <control_msgs/msg/speed_scaling_factor.hpp>
 #include <manyforge_core/generation_wake.hpp>
 #include <manyforge_core/ports/iexecution_port.hpp>
+#include <manyforge_core/process_diagnostics.hpp>
 #include <manyforge_core/time/ischeduler.hpp>
 #include <manyforge_ros2_control_execution/ros2_transport_resources.hpp>
 #include <memory>
 #include <condition_variable>
+#include <functional>
+#include <optional>
 #include <manyforge_ros2_control_execution/signal_recorder.hpp>
 #include <mutex>
 #include <rclcpp_action/rclcpp_action.hpp>
@@ -38,6 +41,14 @@ struct JtcExecutionAdapterConfig {
   /// (its action server's controller appearing), for owner waits on
   /// readiness that the graph event may not wake (R1).
   std::shared_ptr<core::GenerationWake> matched_signal{};
+  /// The outcome of a cancel this adapter sends by itself, for a goal whose
+  /// binding was lost or closed: `automatic_goal_cancel_sent` or, for any such
+  /// cancel and a cancel held until acceptance,
+  /// `automatic_goal_cancel_not_sent`, with the goal; the third argument is the
+  /// failure underneath, whole. Called with no lock held, also from a ROS
+  /// callback: it must not wait. Unset: not reported.
+  std::function<void(core::ErrorDTO, core::LogSeverity, std::optional<core::ErrorDTO>)>
+      report_automatic_cancel{};
 };
 
 /// Transport and facts for one owner-verified controller binding. No planner,

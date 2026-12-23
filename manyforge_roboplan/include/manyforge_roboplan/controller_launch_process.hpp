@@ -311,7 +311,8 @@ private:
 
   ControllerLaunchCommand command_;
   std::string controller_manager_;
-  std::shared_ptr<ControllerLoadState> controller_load_{std::make_shared<ControllerLoadState>()};
+  std::shared_ptr<ControllerLoadState> controller_load_{
+      std::make_shared<ControllerLoadState>(command_.controllable_component_id)};
   int pid_{-1};
   std::chrono::steady_clock::time_point started_at_{std::chrono::steady_clock::now()};
   mutable std::mutex mutex_;
@@ -333,6 +334,8 @@ private:
   std::optional<std::chrono::steady_clock::time_point> stop_deadline_;
   bool stop_signal_sent_{false};
   bool stop_kill_sent_{false};
+  /// The kill found members still running (not only an exited leader).
+  bool stop_forced_{false};
   bool stop_escalated_{false};
   bool stop_scanned_drained_{false};
   bool stop_complete_{false};

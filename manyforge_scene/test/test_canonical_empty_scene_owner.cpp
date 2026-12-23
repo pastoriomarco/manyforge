@@ -49,6 +49,10 @@ namespace {
 
 using namespace std::chrono_literals;
 
+// A bounded wait for an owner call that must not block (OD-376): a
+// regression fails fast instead of hanging the suite.
+constexpr auto kOwnerCallBound = 10s;
+
 using core::ActiveBundlePublicationGeneration;
 using core::ActiveBundlePublicationReceiptDTO;
 using core::ActiveBundlePublicationRequestDTO;
@@ -4865,7 +4869,7 @@ TEST(CanonicalEmptySceneOwner,
     return owner.ReadMaintenanceInitialization(
         {request.apply_id, request.apply_generation});
   });
-  const auto status_readiness = status_read.wait_for(1s);
+  const auto status_readiness = status_read.wait_for(kOwnerCallBound);
   rebuild_release.arrive_and_wait();
 
   const auto initialized = initialization.get();
@@ -7296,10 +7300,6 @@ TEST(CanonicalEmptySceneOwner, FailedApplyEndsItsSceneAdoptionAndNewAdoptsTheEmp
     EXPECT_EQ(fixture.owner->CurrentProjectionRevision(), new_ready.target_projection_revision);
   }
 }
-
-// A bounded wait for an owner call that must not block (OD-376): a
-// regression fails fast instead of hanging the suite.
-constexpr auto kOwnerCallBound = 10s;
 
 template <typename Value>
 [[nodiscard]] bool ReadyWithinBound(const std::future<Value> &future) {

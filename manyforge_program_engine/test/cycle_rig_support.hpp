@@ -465,6 +465,7 @@ struct CycleRig {
                owner(engine.clock, engine.loop, requests, starter, replies, frames, scenes),
                audit(owner, engine.loop, frames) {
     frames.Attach(owner);
+    engine.host_answers = [this] { return AnswerManualRelease(); };
     // Every turn of every rig user ends with the frame audit (FrameAudit).
     engine.loop.SetClient(audit);
     engine.loop.AttachLink(LinkId::kManager, manager);
@@ -1054,6 +1055,20 @@ struct CycleRig {
         engine.Settle();
     }
   }
+  /// A Reset's `release_manual_operations`, answered at once as the host
+  /// answers it with no ended manual operation resident; not with
+  /// `hold_manual_release`, for the tests of that request.
+  bool AnswerManualRelease() {
+    if (hold_manual_release)
+      return false;
+    for (const auto &request : engine.host.sent)
+      if (request.command == "release_manual_operations" && released_answers.insert(request.request_id).second) {
+        engine.Answer(request.request_id);
+        return true;
+      }
+    return false;
+  }
+  bool hold_manual_release{false};
   /// The host requests the rig answered (AnswerHost, RefuseHost,
   /// AnswerReleases): AnswerReleases answers each once.
   std::set<std::uint64_t> released_answers;

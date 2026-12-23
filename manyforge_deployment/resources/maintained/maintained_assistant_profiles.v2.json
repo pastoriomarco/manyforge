@@ -188,8 +188,8 @@
       },
       "prompt_templates": {
         "infer_grasp_pose_v1": {
-          "version": "1",
-          "template_text": "You are planning a top-down pick for a UR5 cell. Inspect the attached scene snapshot and choose exactly one visible target: `left_part` or `right_part`. Return JSON only with: - `selected_object_id`: string, one of `left_part` or `right_part` - `approach_pose`: object with `position_m` and `orientation_rpy_deg` - `grasp_pose`: object with `position_m` and `orientation_rpy_deg` - `confidence`: number from 0.0 to 1.0 - `reason`: short string Both poses must be expressed in `base_link`. Use a top-down tool orientation `[180.0, 0.0, -90.0]`. `approach_pose` should be above the part, and `grasp_pose` should be the final descend target.",
+          "version": "2",
+          "template_text": "You are planning a top-down pick for a UR5 cell. Inspect the attached scene snapshot and choose exactly one visible target: `left_part` or `right_part`. Both parts are 0.02 m cubes on the table. In the robot's base frame the centre of `left_part` is at x 0.4, y -0.14, z 0.009 and the centre of `right_part` is at x 0.4, y 0.14, z 0.009 (metres). Return JSON only, with exactly these members: - `selected_object_id`: string, one of `left_part` or `right_part` - `approach_pose`: a pose - `grasp_pose`: a pose - `confidence`: number from 0.0 to 1.0 - `reason`: short string. A pose is an object with exactly three members: `frame_ref`, always {'kind': 'target_frame', 'frame': {'component_id': 'ur5_robot', 'frame_id': 'base'}}; `position_m`, a list [x, y, z] in metres; `orientation`, always {'rpy_deg': [180.0, 0.0, -90.0]} (the tool points down). A pose places the gripper's mounting face, not its fingertips. `grasp_pose` has the x and y of the chosen part and z 0.174. `approach_pose` is straight above it, at z 0.254.",
           "variables": {},
           "response_contract": {
             "response_mode": "json_object"

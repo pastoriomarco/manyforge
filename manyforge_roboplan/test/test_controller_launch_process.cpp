@@ -3,6 +3,7 @@
 #include <manyforge_core/testing/heap_resource_addressed_kernel.hpp>
 #include <manyforge_core/sqlite_operation_journal.hpp>
 #endif
+#include "fake_host_error_history.hpp"
 #include <manyforge_core/types/typed_error.hpp>
 #include <manyforge_core/time/manual_scheduler.hpp>
 #include <manyforge_roboplan/controller_launch_process.hpp>
@@ -2365,7 +2366,7 @@ TEST(ControllerLaunchFaultProjection, RetainsControlledStopSuppression) {
   EXPECT_FALSE(cache.fault_reason);
 }
 
-// S4 (C19): the exit's pid, core dump and digests reach the fault typed,
+// S4 (C19): the exit's pid, signal, core dump and digests reach the fault typed,
 // only while the launch reports a fault.
 TEST(ControllerLaunchFaultProjection, TheExitCarriesItsTypedDetails) {
   ControllerLaunchExitEvidence evidence;
@@ -2373,11 +2374,13 @@ TEST(ControllerLaunchFaultProjection, TheExitCarriesItsTypedDetails) {
   evidence.core_dumped = true;
   evidence.robot_description_sha256 = "description.sha";
   evidence.controllers_sha256 = "controllers.sha";
+  evidence.signal = 11;
   ControllerLaunchCachedFaultState cache{true, false, evidence, std::nullopt};
   EXPECT_FALSE(ControllerLaunchProcessExit(cache));  // a controlled stop
   cache.unexpected_exit_observed = true;
   EXPECT_EQ(ControllerLaunchProcessExit(cache),
-            std::optional(Ros2ControlProcessExit{4242, true, "description.sha", "controllers.sha"}));
+            std::optional(Ros2ControlProcessExit{4242, true, "description.sha", "controllers.sha",
+                                                 std::nullopt, 11}));
   cache.exit_evidence.reset();
   cache.fault_reason = "retained fault";
   EXPECT_EQ(ControllerLaunchProcessExit(cache), std::optional(Ros2ControlProcessExit{}));
@@ -2934,11 +2937,19 @@ TEST(ControllerLaunchSupervisor, StoppedNodeDrainsAfterTheKill) {
   ASSERT_TRUE(fake.wait_for(fake.out(started.process->pid(), ".args")));
   GroupChild hung(started.process->pid());
   ASSERT_TRUE(hung.stop());
+  testing_support::ScopedHostErrorHistory history;
   started.process->stop(200ms);
   const auto cleanup = started.process->cleanup_observation();
   EXPECT_EQ(cleanup.state, ControllerLaunchCleanupState::kDrained);
   EXPECT_TRUE(cleanup.receipt.has_value());
   EXPECT_TRUE(hung.reap_killed());
+  // The kill is reported once, with its process group.
+  started.process->stop(200ms);
+  ASSERT_EQ(history->count(HostErrorReport::Kind::kOccurred, "component_process_killed"), 1U);
+  const auto reports = history->reports();
+  const auto *details = reports.front().error.details.Ashost_event();
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->pid, started.process->pid());
 }
 
 TEST(ControllerLaunchSupervisor, LostLeaderOwnershipNeverSignalsItsOldGroup) {

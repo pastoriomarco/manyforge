@@ -5,6 +5,7 @@
 #include <manyforge_roboplan/process_contained_candidate_client.hpp>
 #include <manyforge_roboplan/roboplan_planner_backend.hpp>
 
+#include "fake_host_error_history.hpp"
 #include "roboplan_planner_backend_test_access.hpp"
 
 #include <chrono>
@@ -706,7 +707,8 @@ TEST(RoboPlanPlannerBackendTest, AdmissionRestoresAnOfferDroppedByAModelReplacem
 
 TEST(RoboPlanPlannerBackendTest, WhatARestoreLeavesIsReleasedAfterTheProjectionLock) {
   // OD-649: the map reference a restore used may be its last one (closing a
-  // descriptor), and a refusal is logged: both after the projection lock.
+  // descriptor), and a refusal is reported: both after the projection lock.
+  testing_support::ScopedHostErrorHistory history;
   BackendFixture fixture;
   auto *backend = fixture.backend.get();
   std::optional<bool> lock_free_at_release;
@@ -720,6 +722,8 @@ TEST(RoboPlanPlannerBackendTest, WhatARestoreLeavesIsReleasedAfterTheProjectionL
       std::shared_ptr<const RoboPlanOccupancyMap>(owner, nullptr);
   fixture.client->restore_result.refusal =
       core::MakeError("occupancy_map_planner_bound_exceeded");
+  const auto condition = std::make_shared<HostCondition>("occupancy_map_offer");
+  fixture.client->restore_result.condition = condition;
   std::weak_ptr<int> watched = owner;
   owner.reset();  // The restore's reference is the last one.
   const auto plan = testing::make_test_plan_request(
@@ -728,6 +732,20 @@ TEST(RoboPlanPlannerBackendTest, WhatARestoreLeavesIsReleasedAfterTheProjectionL
   EXPECT_TRUE(watched.expired());
   ASSERT_TRUE(lock_free_at_release.has_value());
   EXPECT_TRUE(*lock_free_at_release);
+  auto reports = history->reports();
+  ASSERT_EQ(reports.size(), 1U);
+  EXPECT_EQ(reports.front().kind, HostErrorReport::Kind::kRaised);
+  EXPECT_EQ(reports.front().error.code, "occupancy_map_planner_bound_exceeded");
+  // Nothing refused and nothing ended: no report; an ended refusal: its end.
+  ASSERT_TRUE(fixture.backend->plan(plan, {}).trajectory);
+  EXPECT_EQ(history->reports().size(), 1U);
+  fixture.client->restore_result.refusal_ended = true;
+  fixture.client->restore_result.condition = condition;
+  ASSERT_TRUE(fixture.backend->plan(plan, {}).trajectory);
+  reports = history->reports();
+  ASSERT_EQ(reports.size(), 2U);
+  EXPECT_EQ(reports.back().kind, HostErrorReport::Kind::kCleared);
+  EXPECT_EQ(reports.back().key, reports.front().key);
 }
 
 TEST(RoboPlanPlannerBackendTest, AModelReplacementsRetiredMapOfferIsReleasedAfterTheProjectionLock) {

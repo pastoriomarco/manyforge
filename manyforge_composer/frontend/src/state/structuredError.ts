@@ -221,7 +221,9 @@ export function runReason(
  * of its event token (its code alone, OD-561), else its humanized event type.
  */
 export function historianEventText(event: Pick<HistorianEventSummary, 'eventType' | 'code' | 'reason'>): string {
-  return event.code === undefined
-    ? humanizeReasonCode(event.eventType)
-    : codedErrorText({ code: event.code, reason: event.reason });
+  if (event.code === undefined) return humanizeReasonCode(event.eventType);
+  const text = codedErrorText({ code: event.code, reason: event.reason });
+  // A completed Stop's error is its first stage that was not carried out, not the Stop's own end.
+  return event.eventType === 'stop_event_completed'
+    ? `${humanizeReasonCode(event.eventType)} · stage not carried out: ${text}` : text;
 }

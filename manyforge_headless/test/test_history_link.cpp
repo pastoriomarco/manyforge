@@ -4,6 +4,9 @@
 
 #include "manyforge_headless/history_link.hpp"
 
+#include <manyforge_private_stream/history_record.hpp>
+#include <manyforge_private_stream/packet_framing.hpp>
+
 #include <gtest/gtest.h>
 
 #include <poll.h>
@@ -61,7 +64,7 @@ int Listen(const std::filesystem::path &root) {
   const int fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
   if (fd < 0 ||
       ::bind(fd, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) != 0 ||
-      ::listen(fd, 16) != 0)
+      ::listen(fd, 64) != 0)
     throw std::runtime_error("cannot listen");
   return fd;
 }
@@ -75,7 +78,8 @@ HistorianEvent Event(const std::string &type, const std::int64_t at) {
 struct Manager {
   explicit Manager(const std::filesystem::path &root,
                    std::size_t queue_capacity = kDefaultHistorianQueueCapacity,
-                   std::chrono::milliseconds commit_gap = kDefaultHistorianCommitGap)
+                   std::chrono::milliseconds commit_gap = kDefaultHistorianCommitGap,
+                   const bool start = true)
       : store(std::make_shared<SqliteEventHistoryStore>(root / "history", kStart)),
         historian(store, queue_capacity, commit_gap), listening(Listen(root)),
         server(listening, store, historian, kStart) {
@@ -84,7 +88,7 @@ struct Manager {
     const auto wake = [this] { server.WakeWriters(); };
     historian.SetProgressWake(wake);
     historian.SetOperationRoomWake(wake);
-    server.Start();
+    if (start) server.Start();
   }
   ~Manager() {
     server.Close();
@@ -341,6 +345,128 @@ TEST(HistoryLink, OneConnectionPastTheWorkersIsRefusedBusy) {
   }
   EXPECT_TRUE(served);
   remote.Close();
+}
+
+bool SendRaw(const int fd, const CanonicalValue &message) {
+  return private_stream::SendMessage(fd, -1, content_identity::canonical_json(message),
+                                     kMaximumHistoryMessageBytes, std::nullopt) ==
+         private_stream::MessageSent::kSent;
+}
+
+CanonicalValue HostLoss(const char *count, const char *epoch = "11") {
+  return CanonicalValue(Object{{"loss", CanonicalValue(count)},
+                               {"writer", CanonicalValue("manyforge.execution_host")},
+                               {"writer_epoch", CanonicalValue(epoch)}});
+}
+
+int HostConnection(const std::filesystem::path &root) {
+  const int fd = ConnectRaw(root);
+  EXPECT_TRUE(SendRaw(fd, private_stream::history::HistoryWritesRequest()));
+  return fd;
+}
+
+/// Waits until the Manager counted `count` lost records; what it counted.
+std::uint64_t CountedLosses(const Manager &manager, const std::uint64_t count) {
+  for (int attempt = 0;
+       attempt < 200 && manager.historian.Health().delivery_failure_count < count; ++attempt)
+    std::this_thread::sleep_for(10ms);
+  return manager.historian.Health().delivery_failure_count;
+}
+
+std::vector<HistorianStoredEvent> StoredOf(Manager &manager, const char *type) {
+  HistorianQuery query;
+  query.event_types = {type};
+  for (int attempt = 0; attempt < 200; ++attempt) {
+    if (!manager.store->Query(query).events.empty()) break;
+    std::this_thread::sleep_for(10ms);
+  }
+  return manager.store->Query(query).events;
+}
+
+// A remote writer's losses count like the Manager's own, each once, and those
+// of the execution host raise the alarm (health) and get one loss row.
+// Headless's own historian does both for its losses, so here they only count.
+TEST(HistoryLink, RemoteLossesRaiseTheAlarmOnceWithTheirTotal) {
+  const TemporaryRoot root;
+  Manager manager(root.path());
+  RemoteEventHistoryStore headless(root.path());
+  headless.ObserveDeliveryLoss(3U);
+  EXPECT_EQ(CountedLosses(manager, 3U), 3U);
+  EXPECT_TRUE(manager.historian.Health().available);
+
+  // The host's smaller count is not hidden; sent again, it adds nothing.
+  const int host = HostConnection(root.path());
+  ASSERT_TRUE(SendRaw(host, HostLoss("1")));
+  ASSERT_TRUE(SendRaw(host, HostLoss("2")));
+  ASSERT_TRUE(SendRaw(host, HostLoss("2")));
+  EXPECT_EQ(CountedLosses(manager, 5U), 5U);
+  const auto health = manager.historian.Health();
+  EXPECT_FALSE(health.available);  // What raises "History records lost".
+  ASSERT_TRUE(health.error.has_value());
+  EXPECT_EQ(health.error->code, "historian_owner_unavailable");
+
+  // The next record written ends the episode with one row of the host's two.
+  ASSERT_TRUE(SendRaw(host, CanonicalValue(Object{{"event", HistoryEventWire(Event("after", 2))}})));
+  const auto rows = StoredOf(manager, "historian_records_lost");
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows.front().event.payload.find_object_member("lost_count")->as_number(), 2.0);
+  EXPECT_TRUE(manager.historian.Health().available);
+  EXPECT_EQ(manager.historian.Health().delivery_failure_count, 5U);
+  ::close(host);
+  headless.Close();
+}
+
+// A restarted writer counts from zero again: its first loss counts at once,
+// and a late message of its earlier start changes nothing.
+TEST(HistoryLink, ARestartedWritersNewLossesCountAtOnce) {
+  const TemporaryRoot root;
+  Manager manager(root.path());
+  const int late = HostConnection(root.path());
+  const int before = HostConnection(root.path());
+  ASSERT_TRUE(SendRaw(before, HostLoss("5")));
+  EXPECT_EQ(CountedLosses(manager, 5U), 5U);
+  const int restarted = HostConnection(root.path());
+  ASSERT_TRUE(SendRaw(restarted, HostLoss("1", "22")));
+  EXPECT_EQ(CountedLosses(manager, 6U), 6U);
+  ASSERT_TRUE(SendRaw(late, HostLoss("5")));
+  ASSERT_TRUE(SendRaw(late, CanonicalValue(Object{{"event", HistoryEventWire(Event("late", 2))}})));
+  ASSERT_EQ(StoredOf(manager, "late").size(), 1U);  // The late count was read.
+  EXPECT_EQ(manager.historian.Health().delivery_failure_count, 6U);
+  ASSERT_TRUE(SendRaw(restarted, HostLoss("2", "22")));
+  EXPECT_EQ(CountedLosses(manager, 7U), 7U);
+  for (const int fd : {late, before, restarted}) ::close(fd);
+}
+
+// Every worker busy: a host's records already sent are counted lost by the
+// Manager, its own count is taken, and a query refused alike is no loss.
+TEST(HistoryLink, RecordsOfAHostRefusedBusyAreCountedLost) {
+  const TemporaryRoot root;
+  Manager manager(root.path(), kDefaultHistorianQueueCapacity, kDefaultHistorianCommitGap, false);
+  // All wait in the listen backlog, taken in this order once it starts.
+  std::vector<int> held;
+  for (std::size_t index = 0U; index < kMaximumHistoryConnections; ++index)
+    held.push_back(ConnectRaw(root.path()));
+  const int query = ConnectRaw(root.path());
+  ASSERT_TRUE(SendRaw(query, CanonicalValue(Object{
+                                 {"api_version", CanonicalValue(std::string(
+                                                     private_stream::history::kHistoryCommandApiVersion))},
+                                 {"command", CanonicalValue("health")}})));
+  const int host = HostConnection(root.path());
+  ASSERT_TRUE(SendRaw(host, HostLoss("4")));
+  for (const auto *type : {"host_first", "host_second"})
+    ASSERT_TRUE(SendRaw(host, CanonicalValue(Object{{"event", HistoryEventWire(Event(type, 2))}})));
+  EXPECT_TRUE(manager.historian.Health().available);
+  manager.server.Start();
+  EXPECT_EQ(CountedLosses(manager, 6U), 6U);  // Its own four and these two.
+  const auto health = manager.historian.Health();
+  EXPECT_FALSE(health.available);  // What raises "History records lost".
+  ASSERT_TRUE(health.error.has_value());
+  EXPECT_EQ(health.error->code, "historian_owner_busy");
+  // The refused host's next send fails at its side, which counts it.
+  EXPECT_FALSE(SendRaw(host, HostLoss("5")));
+  ::close(host);
+  ::close(query);
+  for (const int fd : held) ::close(fd);
 }
 
 // OD-470 (z) W11: the History workers are fixed at Start; serving requests

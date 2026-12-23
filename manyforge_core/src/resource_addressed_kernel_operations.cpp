@@ -1237,19 +1237,10 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute_motion_or
       if (prepared_request_id && resolved.value().speculation->node != index) prepared_request_id.reset();
       if (index < program_cycle_claim_run_->motion_continuations.size()) {
         const auto& pending = program_cycle_claim_run_->motion_continuations[index];
-        // A sent take-over newcomer whose rest could not be captured (OD-269).
-        if (pending && pending->resume_refusal)
-          return Result<OperationAcceptedDTO>::Err(*pending->resume_refusal);
         if (pending) {
           if (node->owner_api != "kernel.operation" ||
-              pending->origin.node_instance_id != scope.node_instance_id ||
-              pending->origin.node_attempt_id == scope.node_attempt_id ||
-              payload_kind != OperationParticipantPayloadKind::kMotion ||
-              pending->binding.value() != resolved.value().binding.value() || !motion_request ||
-              pending->base_frame != motion_request->binding.base_frame ||
-              pending->tcp_frame != motion_request->binding.tcp_frame ||
-              pending->planner_capability != motion_request->binding.planner_capability_binding ||
-              pending->authored_motion_kind != motion_request->motion.index())
+              payload_kind != OperationParticipantPayloadKind::kMotion || !motion_request ||
+              !pending->continued_by(scope, resolved.value().binding.value(), *motion_request))
             return reject<OperationAcceptedDTO>(ErrorReason::program_motion_continuation_mismatch, ErrorCode::kInvalidRequest);
           continuation = pending->intent;
           auto& participant = prepared_operation.mapped()->participants.front();
@@ -1597,6 +1588,86 @@ void ResourceAddressedExecutionKernel::finish_subordinate_admission(
 Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::reset(
     const OperationControlRequestDTO& request) {
   return apply_control(request, OperationControlKind::kReset);
+}
+
+namespace {
+
+[[nodiscard]] ErrorDTO manual_release_failed(const OperationNumber& operation_id,
+                                             std::optional<ErrorDTO> cause) {
+  link::ErrorDetailsOperationStopT details;
+  details.operation_id = operation_id.value();
+  auto error = MakeError("operation_reset_failed", ErrorReason::operation_still_resident,
+                         std::move(details));
+  if (cause) SetCause(error, std::move(*cause));
+  return error;
+}
+
+}  // namespace
+
+Result<std::vector<OperationNumber>>
+ResourceAddressedExecutionKernel::release_ended_manual_operations(
+    const PublicRequestContextDTO& context) {
+  using Released = Result<std::vector<OperationNumber>>;
+  std::vector<OperationNumber> releasing;
+  std::vector<std::pair<OperationNumber, OperationRevision>> resets;
+  {
+    std::lock_guard submission_lock(submission_mutex_);
+    std::unique_lock state_lock(state_mutex_);
+    for (const auto& [id, operation] : active_operations_) {
+      if (!operation->manual || !terminal(operation->state.state) ||
+          (operation->state.stop_event_id.has_value() &&
+           !operation->terminal_stop_result().has_value()))
+        continue;
+      releasing.push_back(id);
+      // OD-450: the Kernel retires these itself; a control in progress ends
+      // the operation or fails on its own.
+      if (operation->state.state != OperationStateKind::kCompleted &&
+          !operation->pneumatic_final_failure() && !operation->pending_control.has_value())
+        resets.emplace_back(id, operation->state.operation_revision);
+    }
+    // Retired, its manual claim not released yet.
+    if (manual_operation_claim_) {
+      const auto claimed = manual_claim_operation(manual_operation_claim_->intent.owner_transaction_id);
+      if (claimed && !active_operations_.contains(*claimed) &&
+          historical_operations_.contains(*claimed))
+        releasing.push_back(*claimed);
+    }
+    state_lock.unlock();
+    // Its Stop's cancel still in flight: still stopping, left to the Kernel.
+    std::erase_if(releasing, [this](const auto& id) { return stopped_gripper_cancel_pending(id); });
+    std::erase_if(resets, [&releasing](const auto& reset) {
+      return std::find(releasing.begin(), releasing.end(), reset.first) == releasing.end();
+    });
+  }
+  for (const auto& [id, revision] : resets) {
+    const auto reset = apply_control(
+        {context, id, revision, "Program Reset releases the ended manual operation", {}},
+        OperationControlKind::kReset);
+    // A retirement or another Reset may have taken the operation since the read.
+    if (!reset.ok() && !manual_operation_released(id).ok())
+      return Released::Err(manual_release_failed(id, reset.error()));
+  }
+  return Released::Ok(std::move(releasing));
+}
+
+Result<bool> ResourceAddressedExecutionKernel::manual_operation_released(
+    const OperationNumber& operation_id) const {
+  std::lock_guard state_lock(state_mutex_);
+  if (const auto* operation = find_active_operation_locked(operation_id)) {
+    if (operation->pending_control.has_value() ||
+        operation->state.state == OperationStateKind::kCompleted ||
+        operation->pneumatic_final_failure())
+      return Result<bool>::Ok(false);
+    const auto& rows = operation->state.participants;
+    const auto failed = std::find_if(rows.begin(), rows.end(), [](const auto& row) {
+      return row.terminal_error.has_value();
+    });
+    return Result<bool>::Err(manual_release_failed(
+        operation_id, failed != rows.end() ? failed->terminal_error : std::nullopt));
+  }
+  return Result<bool>::Ok(
+      !manual_operation_claim_ ||
+      manual_claim_operation(manual_operation_claim_->intent.owner_transaction_id) != operation_id);
 }
 
 Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::apply_control(

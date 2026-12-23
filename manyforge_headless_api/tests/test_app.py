@@ -3116,10 +3116,9 @@ def test_a_named_rest_route_records_a_runner_unavailable_status_read() -> None:
     assert getattr(recorded[0][1], "code", None) == "program_runner_unavailable"
 
 
-def test_a_named_rest_route_refuses_a_full_lane_typed_without_a_history_row() -> None:
-    """As 0.4.1 (decision 129 keeps it): a named REST route's command that
-    meets a full ordinary lane is refused `execution_control_ingress_busy`
-    and gets no command History row."""
+def test_a_named_rest_route_refuses_a_full_lane_typed_with_its_history_row() -> None:
+    """A named REST route's command that meets a full ordinary lane is
+    refused `execution_control_ingress_busy` and recorded as any refusal."""
 
     entered = threading.Semaphore(0)
     release = threading.Event()
@@ -3135,11 +3134,12 @@ def test_a_named_rest_route_refuses_a_full_lane_typed_without_a_history_row() ->
     core = FakeCore()
     core.applied_program = _applied_for_program_run()
     service = _service(core, FakeManager(), program_runner=HeldRunner())
-    recorded: list[str] = []
+    recorded: list[tuple[str, str | None]] = []
     control_command = service.command_history.control_command
 
     def recording(request: Any, **known: Any) -> bool:
-        recorded.append(request.command_envelope.command_kind)
+        recorded.append((
+            request.command_envelope.command_kind, getattr(known.get("error"), "code", None)))
         return control_command(request, **known)
 
     service.command_history.control_command = recording  # type: ignore[method-assign]
@@ -3152,7 +3152,7 @@ def test_a_named_rest_route_refuses_a_full_lane_typed_without_a_history_row() ->
         "draft_program_revision": core.applied_program["program_revision"],
     }
 
-    async def exercise() -> tuple[Any, list[str]]:
+    async def exercise() -> tuple[Any, list[tuple[str, str | None]]]:
         async with app.router.lifespan_context(app):
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://test"
@@ -3175,7 +3175,7 @@ def test_a_named_rest_route_refuses_a_full_lane_typed_without_a_history_row() ->
     busy, rows_at_busy = asyncio.run(exercise())
     assert busy.json()["detail"]["code"] == "execution_control_ingress_busy"
     assert busy.status_code == _error_status("execution_control_ingress_busy")
-    assert rows_at_busy == []
+    assert rows_at_busy == [("program_run", "execution_control_ingress_busy")]
 
 
 def test_non_executable_program_refuses_execute_but_not_manual_control() -> None:
@@ -4043,8 +4043,15 @@ def _scene_completion_service(runner: _NotifiedRunner):
     core.applied_program_status_projection = status
     core.applied_program = _applied_for_program_run()
     _set_applied_record_digest(core.applied_program, status["record_digest"])
+    core.activity = []
+    core.record_activity = lambda record: core.activity.append(record) or {"recorded": True}
     service = _status_reading_service(core, _CommittingManager("succeeded"), runner)
     return service, core
+
+
+def _scene_preparation_rows(core) -> list[tuple[str, str, str | None]]:
+    return [(row["outcome"], row["error"]["code"], row["error"].get("reason"))
+            for row in core.activity if row["subject"] == "scene_preparation"]
 
 
 def test_committed_apply_prepares_scene_even_if_values_already_reconciled():
@@ -4090,7 +4097,7 @@ def test_apply_completion_releases_its_bookkeeping_lock_before_runner_rpc():
     assert len([row for row in runner.calls if row[0] == "prepare_scene"]) == 1
 
 
-def test_apply_completion_rechecks_current_selection_before_scene_effect(caplog):
+def test_apply_completion_rechecks_current_selection_before_scene_effect():
     runner = _NotifiedRunner()
     service, core = _scene_completion_service(runner)
     original = service.authoring_admission
@@ -4100,7 +4107,8 @@ def test_apply_completion_rechecks_current_selection_before_scene_effect(caplog)
     service.authoring_admission = changed_selection
     service.notify_committed_apply()
     assert not runner.calls
-    assert "program_run_applied_selection_stale" in caplog.text
+    [(_outcome, code, _reason)] = _scene_preparation_rows(core)
+    assert code == "program_run_applied_selection_stale"
 
 
 def test_duplicate_apply_notification_does_not_replace_deliberate_scene_edits():
@@ -4129,9 +4137,9 @@ def test_committed_apply_without_current_scenario_program_does_not_prepare_scene
     assert not runner.calls
 
 
-def test_failed_apply_scene_placement_is_not_retried_by_status_notification(caplog):
+def test_failed_apply_scene_placement_is_not_retried_by_status_notification():
     runner = _NotifiedRunner()
-    service, _core = _scene_completion_service(runner)
+    service, core = _scene_completion_service(runner)
     attempts = []
     def failed(body):
         attempts.append(body)
@@ -4141,7 +4149,7 @@ def test_failed_apply_scene_placement_is_not_retried_by_status_notification(capl
     service.notify_committed_apply()
     service.notify_committed_apply()
     assert len(attempts) == 1
-    assert "program_scene_preparation_failed" in caplog.text
+    assert _scene_preparation_rows(core) == [("unknown", "program_scene_preparation_failed", None)]
 
 
 @pytest.mark.parametrize("state", ["succeeded", "partial", "unknown"])
@@ -4353,10 +4361,10 @@ def test_superseded_empty_apply_cannot_cancel_new_scenario_preparation():
     assert preparations[0]["expected_applied_record_digest"] == current["record_digest"]
 
 
-def test_empty_apply_identity_read_failure_ends_it_and_preserves_newer_attempt(caplog):
+def test_empty_apply_identity_read_failure_ends_it_and_preserves_newer_attempt():
     # OD-239: the clear could not confirm its Apply; it ends `failed`.
     runner = _NotifiedRunner()
-    service, _core = _scene_completion_service(runner)
+    service, core = _scene_completion_service(runner)
     old = (2, 1, "sha256:" + "a" * 64)
     new = (3, 2, "sha256:" + "b" * 64)
     service._empty_scene_applies.add(old[:2])
@@ -4374,7 +4382,10 @@ def test_empty_apply_identity_read_failure_ends_it_and_preserves_newer_attempt(c
                                               "message": "activation unavailable",
                                               "details": {"reason": "scene_owner_unavailable"}}}
     assert old[:2] not in service._empty_scene_applies
-    assert "Cannot confirm committed Apply for Scene clear: activation unavailable" in caplog.text
+    [row] = [row for row in core.activity if row["subject"] == "scene_preparation"]
+    assert row["error"] == {"code": "scene_clear_failed", "cause": {
+        "code": "scene_owner_unavailable", "producer": "headless_api"}}
+    assert (row["command"]["apply_id"], row["command"]["apply_generation"]) == old[:2]
     assert not runner.calls
 
 
@@ -6805,9 +6816,9 @@ def test_apply_scene_waits_for_the_admission_to_open_before_sending():
     assert service._initial_scene_failure is None
 
 
-def test_apply_scene_wait_for_the_admission_ends_when_the_host_is_lost(caplog):
+def test_apply_scene_wait_for_the_admission_ends_when_the_host_is_lost():
     runner = _NotifiedRunner()
-    service, _core = _scene_completion_service(runner)
+    service, core = _scene_completion_service(runner)
     original_admission = service.authoring_admission
     reads = []
 
@@ -6821,7 +6832,7 @@ def test_apply_scene_wait_for_the_admission_ends_when_the_host_is_lost(caplog):
     service._apply_scene_stop = _SceneRetryWait(lambda: None)
     service.notify_committed_apply()
     assert [row for row in runner.calls if row[0] == "prepare_scene"] == []
-    assert "execution_owner_unavailable" in caplog.text
+    assert _scene_preparation_rows(core) == [("failed", "execution_owner_unavailable", None)]
     failure = service._initial_scene_failure
     assert failure is not None and failure["state"] == "failed"
     assert failure["reason"]["code"] == "execution_owner_unavailable"
@@ -7029,9 +7040,9 @@ def test_initial_scene_applied_status_failure_is_attributed_to_confirmed_apply()
     assert failure["reason"] == {"code": "program_status_unavailable", "details": {}, "producer": "headless_api"}
 
 
-def test_initial_scene_failures_with_one_code_stay_apart_in_status_and_log(caplog):
+def test_initial_scene_failures_with_one_code_stay_apart_in_status_and_history():
     runner = _NotifiedRunner()
-    service, _core = _scene_completion_service(runner)
+    service, core = _scene_completion_service(runner)
     reasons = iter(["link_lost", "link_lost", "selection_stale"])
     def failed(_body):
         raise ProgramRunnerClientError(
@@ -7057,10 +7068,9 @@ def test_initial_scene_failures_with_one_code_stay_apart_in_status_and_log(caplo
         "cause": {"code": "program_runner_unavailable", "producer": "program_runner",
                   "reference": {"writer_epoch": 7, "sequence": 40}},
     }
-    # An identical repeat is not logged again; a different reason is.
-    logged = [record.getMessage() for record in caplog.records
-              if "Program scene preparation after committed Apply failed" in record.getMessage()]
-    assert len(logged) == 2
+    # An identical repeat is not recorded again; a different reason is.
+    assert [reason for _outcome, _code, reason in _scene_preparation_rows(core)] == [
+        "link_lost", "selection_stale"]
 
 
 def test_initial_scene_last_confirmed_arrival_wins_for_same_apply():

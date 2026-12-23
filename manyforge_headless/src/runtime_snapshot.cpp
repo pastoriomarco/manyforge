@@ -121,7 +121,8 @@ void ValidateAlarmResourceInventory(const CanonicalValue &inventory) {
 
 void ValidateManagerPayload(const CanonicalValue &payload,
                             const std::string &cell_id) {
-  // OD-529: `fault`, omittable, is the Manager's own fault, raised once.
+  // OD-529: `fault`, omittable, is the Manager's own fault: its descriptor
+  // limit, or the Program engine's silence until a Reset.
   const auto *fault = payload.is_object() ? payload.find_object_member("fault") : nullptr;
   Require(payload.is_object() && payload.as_object().size() == (fault == nullptr ? 6U : 7U),
           "payload", core::ProblemKind::cardinality);
@@ -133,10 +134,13 @@ void ValidateManagerPayload(const CanonicalValue &payload,
     } catch (const std::exception &) {
       Fail("payload.fault", core::ProblemKind::wrong_type);
     }
-    Require(error->code == "manager_descriptors_exhausted", "payload.fault.code",
-            core::ProblemKind::unsupported);
-    Require(core::HasReason(*error, core::ErrorReason::process_descriptor_limit) ||
-                core::HasReason(*error, core::ErrorReason::system_descriptor_limit),
+    const bool engine_silent = error->code == "program_engine_silent";
+    Require(engine_silent || error->code == "manager_descriptors_exhausted",
+            "payload.fault.code", core::ProblemKind::unsupported);
+    Require(engine_silent
+                ? core::HasReason(*error, core::ErrorReason::silent)
+                : core::HasReason(*error, core::ErrorReason::process_descriptor_limit) ||
+                      core::HasReason(*error, core::ErrorReason::system_descriptor_limit),
             "payload.fault.reason", core::ProblemKind::unsupported);
   }
   Require(RequiredString(payload, "api_version") ==

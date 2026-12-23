@@ -41,6 +41,14 @@ inline constexpr std::string_view kDiskCannotKeepRecordsAlarm =
 /// defect; raised once from the Manager section's `fault`.
 inline constexpr std::string_view kManagerDescriptorsExhaustedAlarm =
     "manyforge.runtime.manager_descriptors_exhausted";
+/// The Program engine is silent: raised by the Manager section's `fault`,
+/// returned when the fault ends (a Reset).
+inline constexpr std::string_view kProgramEngineSilentAlarm =
+    "manyforge.runtime.program_engine_silent";
+/// A component's e-stop (`ComponentState.stop`), one per component.
+inline constexpr std::string_view kComponentEstopAlarm = "manyforge.runtime.component_estop";
+/// An enabled component went offline unasked and without a fault.
+inline constexpr std::string_view kComponentOfflineAlarm = "manyforge.runtime.component_offline";
 inline constexpr std::size_t kDefaultAlarmConditionCapacity = 8192U;
 inline constexpr std::size_t kDefaultTerminalAlarmRetention = 4096U;
 inline constexpr std::size_t kMaximumLiveAlarmCapacity = 256U;

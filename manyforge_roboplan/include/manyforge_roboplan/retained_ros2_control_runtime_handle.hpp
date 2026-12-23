@@ -677,6 +677,8 @@ public:
   [[nodiscard]] bool ControllerLaunchSettling() const;
   /// The current launch exhausted its load attempt. Its process may still be alive.
   [[nodiscard]] bool ControllerLoadEnded() const;
+  /// Why it ended; none while it did not, or without a known cause.
+  [[nodiscard]] std::optional<core::ErrorDTO> ControllerLoadEndCause() const;
   /// Whether the installed launch's process has exited by itself (its health
   /// source reports an exit; not during a stop this host ordered). False
   /// without an installed launch. A pure read of the cached exit.

@@ -431,8 +431,8 @@ below). Restrict it before production
 `middleware` is `fast_dds` (default), `cyclone_dds` or `zenoh`; `domain_id`
 is 0 to 232 (default 0). Every ROS machine of the cell must use the same
 middleware and domain. Zenoh always runs the cell's router, whatever
-discovery is chosen. Startup, `status` and the badge in Composer's header
-show the effective middleware, domain and discovery.
+discovery is chosen. Startup, `status` and **ROS network** in Composer's
+run information show the effective middleware, domain and discovery.
 
 Zenoh is not release-tested and not yet suitable for long sessions. The
 router that rmw_zenoh 0.10.6 ships hands out at most 65,535 key-expression
@@ -560,8 +560,8 @@ Checklist:
 3. On each listed machine that restricts its own discovery, source the
    peer kit the cell writes for it ([peer kit](#two-machines-the-peer-kit));
    use the same middleware and domain on every listed machine.
-4. `stop` and `start`; check the start-up `ROS:` line (or `status`, or the
-   badge in Composer's header) shows the chosen discovery and domain, and no
+4. `stop` and `start`; check the start-up `ROS:` line (or `status`, or
+   **ROS network** in Composer's run information **i**, next to **Reset**) shows the chosen discovery and domain, and no
    "default" note.
 5. On each host, raise the UDP buffer limits ([Host UDP buffers](#host-udp-buffers));
    the start-up `ROS:` line has no "Host UDP buffers" note afterwards.
@@ -1265,6 +1265,10 @@ exported references. Do not use Save As as an asset-collection operation.
   group, **Resume** continues it, the **All groups** row's **Stop** stops all
   motion in the cell, **Halt** also pauses the tree, and **Reset** ends the
   run ([Stop, Stop all and Halt](#stop-stop-all-and-halt)).
+- A manual operation that ends on a fault keeps the cell blocked until it is
+  reset. **Reset operation** in Robot control clears only that operation.
+  Program **Reset** clears it too; its window names the operation and has a
+  button to **Reset operation**.
 - **Reset robot position** (a Reset option, and **Reset position** on a robot's
   component page) sets the robots to the Deployment's initial joint positions.
   It is offered where every robot's adapter supports it: Mock and Isaac,

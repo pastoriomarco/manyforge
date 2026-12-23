@@ -83,7 +83,10 @@ union L1Request {
   target_prepare:PrepareMembers (element: "target", command: "prepare", e4: "completes", serving: "element", lane: "planning", disposition: "pool", pool_class: "preparation", capacity_class: "addressed", attribution: "internal"),
   target_discard_preparation:DiscardPreparationMembers (element: "target", command: "discard_preparation", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "addressed", attribution: "none"),
   target_arm:ArmMembers (element: "target", command: "arm", e4: "opens", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "addressed", attribution: "internal"),
-  target_disarm:DisarmMembers (element: "target", command: "disarm", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "addressed", attribution: "none")
+  target_disarm:DisarmMembers (element: "target", command: "disarm", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "addressed", attribution: "none"),
+  // Program Reset releases the ended manual operations; answered once each is
+  // retired. After close_run the host no longer knows the run: cycle-scoped.
+  run_release_manual_operations:ReleaseManualOperationsMembers (element: "run", command: "release_manual_operations", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "line", cycle_scoped: "true", capacity_class: "run_scope", attribution: "none")
 }
 
 // `Element` (the element a request names besides its kind) is in l1_values.fbs,

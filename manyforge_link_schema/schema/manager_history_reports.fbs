@@ -111,7 +111,29 @@ table ManagerHistoryApplicationEnd {
   history_delivery:ManagerHistoryDeliveryFailure (nullable);
 }
 
-/// v5 (0.5.0): v4's 15 members with the v5 body (OD-516 (3.7), OD-520).
+/// How the Manager process itself ended, as the launcher observed it: its
+/// exit status or the signal that ended it, both null when unknown.
+table ManagerHistoryManagerExit {
+  exit_status:long = null (nullable);
+  signal:long = null (nullable);
+}
+
+/// Why the launcher could not start the application.
+table ManagerHistoryLaunchFailure {
+  code:string (required);
+  external_text:ExternalText (omittable);
+}
+
+/// Earlier runs and History files the launcher removed for room: at most 64
+/// named, and how many in all.
+table ManagerHistoryRemovedFiles {
+  items:[string] (required);
+  count:ulong;
+  warning:string (omittable);
+}
+
+/// v5 (0.5.0): v4's 15 members with the v5 body (OD-516 (3.7), OD-520), and
+/// the launcher's own facts, absent when there is none.
 table ManagerHistoryPreviousSessionV5Payload {
   schema_version:ManagerHistoryPreviousSessionV5Schema;
   report:ManagerHistoryPreviousSessionV5Body (required, json_inline);
@@ -120,4 +142,7 @@ table ManagerHistoryPreviousSessionV5Payload {
   archived_older_marker:string (nullable);
   started_at_utc_ns:long = null (nullable);
   reported_at_utc_ns:long;
+  manager_exit:ManagerHistoryManagerExit (omittable);
+  launch_failure:ManagerHistoryLaunchFailure (omittable);
+  removed_files:ManagerHistoryRemovedFiles (omittable);
 }

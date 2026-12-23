@@ -200,17 +200,13 @@ services:
   # the default runtime root is the development workbench's,
   # set MANYFORGE_DEV_RUNTIME_STATE_ROOT for another one (`./manyforge run`:
   # <kit>/.manyforge/runtime/manyforge). The gateway binds 127.0.0.1 and
-  # accepts writes only from the bridge; medkit's own storage is medkit's.
-  # MANYFORGE_MEDKIT_SOURCE is the ros2_medkit source the gateway is built
-  # from: a git URL pinned to a commit (`<url>#<commit>`) or a local checkout
+  # refuses every write; medkit's own storage is medkit's
   # (docs/operations/ROS2_MEDKIT.md).
   medkit:
     image: ${MANYFORGE_MEDKIT_IMAGE:-manyforge-medkit}
     build:
       context: .
       dockerfile: Dockerfile.medkit
-      additional_contexts:
-        ros2_medkit: ${MANYFORGE_MEDKIT_SOURCE:-https://github.com/pastoriomarco/ros2_medkit.git#3c1953a2178b7d31885255a0057f374fd57edc64}
     logging: *default-logging
     restart: unless-stopped
     network_mode: host

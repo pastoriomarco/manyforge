@@ -1083,7 +1083,8 @@ TEST(GripperStatus, GripperStatusReadCarriesTypedGraspEvidence) {
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_pick_no_feasible_candidate_preserves_authored_policy_and_diagnostics
 // Partial: the failure's code and its typed details (the authored policy).
-// The per-candidate reports are the planning result's, not the node's output.
+// The per-candidate reports are the planning result's, not the node's output;
+// the last candidate's failed stage is the failure's cause.
 TEST(PlanningNode, PickNoFeasibleCandidatePreservesAuthoredPolicyAndDiagnostics) {
   Bench bench({Key("plan", "pick_planning_result")}, Targets(Descriptor("linear_m"), Identity()));
   Object parameters = PickParams();
@@ -1110,6 +1111,8 @@ TEST(PlanningNode, PickNoFeasibleCandidatePreservesAuthoredPolicyAndDiagnostics)
   EXPECT_EQ(details->authored_failure_policy()->string_view(), "condition_failure");
   ASSERT_NE(details->authored_failure_policy_parameter(), nullptr);
   EXPECT_EQ(details->authored_failure_policy_parameter()->string_view(), "no_feasible_plan_policy");
+  ASSERT_NE(step.failure()->cause(), nullptr);
+  EXPECT_EQ(step.failure()->cause()->code()->string_view(), "invalid_request");
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_place_intent_preserves_authored_pose_and_has_no_grasp_exception

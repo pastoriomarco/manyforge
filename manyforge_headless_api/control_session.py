@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import json
 import logging
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from fastapi import WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
@@ -40,6 +40,7 @@ from .control_protocol import (
 from .activity_history import (
     CommandHistory,
     bind_request_caller,
+    client_address_text,
     exception_error,
     typed_members,
     unbind_request_caller,
@@ -171,8 +172,11 @@ class ExecutionControlSession:
         clock_ns: Callable[[], int] = time.monotonic_ns,
         command_history: CommandHistory | None = None,
         connection: AdmittedConnection | None = None,
+        rejected: Callable[[str | None, Mapping[str, Any]], None] | None = None,
     ) -> None:
         self._websocket = websocket
+        # Counts a session closed for a broken link rule by its client address.
+        self._rejected = rejected
         # The admitted connection the session's Stops hold their slot on.
         self._connection = connection
         # Each command's History row, once its receipt is queued.
@@ -702,16 +706,20 @@ class ExecutionControlSession:
         its owner calls and its History rows name this session's transport
         (ws) and the client's address."""
 
-        # The client's address: the one Composer forwards, else the peer's.
-        websocket = self._websocket
-        address = websocket.headers.get(CLIENT_ADDRESS_HEADER) or (
-            websocket.client.host if websocket.client else None
-        )
-        token = bind_request_caller(None, "ws", address)
+        token = bind_request_caller(None, "ws", self._client_address())
         try:
             return self._start_command(message)
         finally:
             unbind_request_caller(token)
+
+    def _client_address(self) -> str | None:
+        """The client's address: the one Composer forwards, else the peer's."""
+
+        websocket = self._websocket
+        return client_address_text(
+            websocket.headers.get(CLIENT_ADDRESS_HEADER)
+            or (websocket.client.host if websocket.client else None)
+        )
 
     def _start_command(
         self, message: ExecutionControlCommandDTO
@@ -901,7 +909,7 @@ class ExecutionControlSession:
                 raise ValueError("control client message kind is unsupported")
 
     async def _send_error_frame(
-        self, violation: ControlViolation, tasks: set[asyncio.Task[None]]
+        self, error: dict[str, Any], tasks: set[asyncio.Task[None]]
     ) -> None:
         """The one typed error frame before the close, once, not awaited: the
         session's own tasks stop first so no other send interleaves with it."""
@@ -910,21 +918,7 @@ class ExecutionControlSession:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-        frame = ControlErrorDTO(
-            message_kind="error",
-            error=error_json(
-                TypedFailure(
-                    "control_link_closed",
-                    reason="protocol_violation",
-                    details={
-                        "rule": violation.rule,
-                        "expected": str(violation.expected),
-                        "received": str(violation.received),
-                    },
-                    producer="headless_api",
-                )
-            ),
-        )
+        frame = ControlErrorDTO(message_kind="error", error=error)
         # Hand the frame to the transport without awaiting its drain: the send
         # runs to its first suspension (the frame is written), the close follows.
         send = asyncio.ensure_future(
@@ -964,14 +958,30 @@ class ExecutionControlSession:
             ValidationError,
             ValueError,
         ) as error:
-            if isinstance(error, ControlViolation):
-                await self._send_error_frame(error, tasks)
-            _LOGGER.warning(
-                "control session %s closed fail-closed: %s: %s",
-                self._session_number,
-                type(error).__name__,
-                error,
-            )
+            violation = isinstance(error, ControlViolation)
+            if violation:
+                typed = error_json(
+                    TypedFailure(
+                        "control_link_closed",
+                        reason="protocol_violation",
+                        details={
+                            "rule": error.rule,
+                            "expected": str(error.expected),
+                            "received": str(error.received),
+                        },
+                        producer="headless_api",
+                    )
+                )
+                if self._rejected is not None:
+                    self._rejected(self._client_address(), typed)
+                await self._send_error_frame(typed, tasks)
+            if not violation or self._rejected is None:
+                _LOGGER.warning(
+                    "control session %s closed fail-closed: %s: %s",
+                    self._session_number,
+                    type(error).__name__,
+                    error,
+                )
         finally:
             self._closed = True
             self._slots.close()
@@ -1015,6 +1025,7 @@ async def serve_execution_control(
     *,
     shell_enricher: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     command_history: CommandHistory | None = None,
+    rejected: Callable[[str | None, Mapping[str, Any]], None] | None = None,
 ) -> None:
     await ExecutionControlSession(
         websocket,
@@ -1023,6 +1034,7 @@ async def serve_execution_control(
         shell_enricher=shell_enricher,
         command_history=command_history,
         connection=admitted_connection(websocket.scope),
+        rejected=rejected,
     ).serve()
 
 

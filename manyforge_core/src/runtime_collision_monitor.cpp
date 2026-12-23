@@ -130,6 +130,12 @@ void RuntimeCollisionMonitor::stop(StopWait wait) {
       (void)cv_.wait_for(lock, std::chrono::milliseconds(250),
                          no_callbacks_in_flight);
     }
+    // The run ended between two checks: the late ones not reported yet are
+    // reported here. A check still in flight reports them when it ends.
+    RuntimeCollisionMonitorLateEpisode rest;
+    if (no_callbacks_in_flight()) rest = std::exchange(unreported_late_, {});
+    lock.unlock();
+    report_late_checks(rest);
     return;
   }
 
@@ -182,6 +188,12 @@ void RuntimeCollisionMonitor::note_verified_sample(
              current, received_ns, std::memory_order_relaxed,
              std::memory_order_relaxed)) {
   }
+}
+
+void RuntimeCollisionMonitor::report_late_checks(RuntimeCollisionMonitorLateEpisode report) {
+  if (report.late_checks == 0 || !late_episode_callback_) return;
+  report.totals = timing_metrics();
+  late_episode_callback_(report);
 }
 
 void RuntimeCollisionMonitor::schedule_next_locked(std::uint64_t generation,
@@ -256,25 +268,47 @@ void RuntimeCollisionMonitor::schedule_next_locked(std::uint64_t generation,
                   1, std::memory_order_relaxed) +
               1;
           update_atomic_max(timing_max_consecutive_late_periods_, consecutive);
-          if (consecutive == 1) {
-            // OD-217: the first late check of an episode reports it once.
-            timing_late_episodes_.fetch_add(1, std::memory_order_relaxed);
-            if (late_episode_callback_) {
-              late_episode_callback_(RuntimeCollisionMonitorLateEpisode{
-                  elapsed_after_deadline_ns, missed, callback_duration_ns,
-                  timing_metrics()});
-            }
-          }
+          if (consecutive == 1) timing_late_episodes_.fetch_add(1, std::memory_order_relaxed);
         } else {
           timing_consecutive_late_periods_.store(0,
                                                  std::memory_order_relaxed);
         }
 
+        // Reported below, after the unlock.
+        RuntimeCollisionMonitorLateEpisode previous_run;
+        RuntimeCollisionMonitorLateEpisode this_run;
+        struct ReportGuard {
+          RuntimeCollisionMonitor* self;
+          const RuntimeCollisionMonitorLateEpisode& previous_run;
+          const RuntimeCollisionMonitorLateEpisode& this_run;
+          ~ReportGuard() {
+            self->report_late_checks(previous_run);
+            self->report_late_checks(this_run);
+          }
+        } report_guard{this, previous_run, this_run};
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!active_ || generation_ != generation ||
-            (should_continue_callback_ && !should_continue_callback_())) {
-          return;
+        const bool ended = !active_ || generation_ != generation ||
+                           (should_continue_callback_ && !should_continue_callback_());
+        const bool first_report = late_generation_ != generation;
+        // A run restarted without a stop left these.
+        if (first_report) previous_run = std::exchange(unreported_late_, {});
+        if (missed > 0) {
+          ++unreported_late_.late_checks;
+          if (elapsed_after_deadline_ns > unreported_late_.late_by_ns) {
+            unreported_late_.late_by_ns = elapsed_after_deadline_ns;
+            unreported_late_.missed_periods = missed;
+            unreported_late_.check_duration_ns = callback_duration_ns;
+          }
         }
+        if (unreported_late_.late_checks != 0 &&
+            (first_report || ended ||
+             callback_finished_ns - late_reported_ns_ >= kLateReportInterval)) {
+          this_run = std::exchange(unreported_late_, {});
+          this_run.run_started = first_report;
+          late_generation_ = generation;
+          late_reported_ns_ = callback_finished_ns;
+        }
+        if (ended) return;
         // Keep a fixed-rate cadence without queuing a catch-up burst. Every
         // elapsed deadline is counted above; the next callback is scheduled at
         // the first cadence boundary strictly after this callback completed:

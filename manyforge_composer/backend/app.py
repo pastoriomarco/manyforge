@@ -8,6 +8,7 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -24,15 +25,22 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from manyforge_headless_api.activity_history import client_address_text
 from manyforge_headless_api.client import (
     CLIENT_ADDRESS_HEADER,
     REQUEST_ID_HEADER,
     TRANSPORT_HEADER,
     outbound_headers,
 )
+from manyforge_headless_api.connection_admission import headless_connection_capacity
+from manyforge_headless_api.edge_rejections import (
+    EdgeRejectionWindows,
+    invalid_request_rejection,
+)
 from manyforge_headless_api.execution_control import ExecutionControlClient
 from manyforge_headless_api.request_validation import request_validation_detail
 
+from .command_records import DETAIL_IDENTIFIER, DETAIL_NAME
 from .composer_settings import ComposerSettingsStore
 from .log_throttle import ThrottledLog
 from .models import UnavailableDetail, UnavailableResponse
@@ -67,8 +75,6 @@ _LOGGED_ERROR_CODE = re.compile(r"[a-z][a-z0-9_.-]{0,127}")
 # A refusal's structured details are logged only when every key and value is
 # an identifier list (blocking conditions, operation and resource ids): what a
 # refusal waits for must be recoverable from the log, never free text.
-_LOGGED_DETAIL_KEY = re.compile(r"[a-z][a-z0-9_]{0,63}")
-_LOGGED_DETAIL_VALUE = re.compile(r"[A-Za-z0-9_.:/@,-]{0,1024}")
 _MAXIMUM_LOGGED_DETAILS = 8
 
 
@@ -102,9 +108,9 @@ def _structured_error_details(body: bytes) -> dict[str, str] | None:
         key: value
         for key, value in sorted(details.items())
         if isinstance(key, str)
-        and _LOGGED_DETAIL_KEY.fullmatch(key)
+        and DETAIL_NAME.fullmatch(key)
         and isinstance(value, str)
-        and _LOGGED_DETAIL_VALUE.fullmatch(value)
+        and DETAIL_IDENTIFIER.fullmatch(value)
     }
     return dict(list(logged.items())[:_MAXIMUM_LOGGED_DETAILS]) or None
 
@@ -245,6 +251,9 @@ class ComposerRequestBodyLimitMiddleware:
 
     @staticmethod
     async def _reject(scope: Scope, receive: Receive, send: Send) -> None:
+        count_edge_rejection(scope, {
+            "code": "composer_request_body_oversized", "producer": "composer",
+        })
         response = JSONResponse(
             status_code=413,
             content={
@@ -275,21 +284,37 @@ async def _typed_http_exception_handler(
     return await http_exception_handler(request, error)
 
 
+def count_edge_rejection(scope: Mapping[str, Any], rejection: dict[str, Any]) -> None:
+    """Count one request refused before any owner, by its client address
+    (the MCP client's for a tool call); on the event loop."""
+
+    app = scope.get("app")
+    windows = getattr(app.state, "edge_windows", None) if app is not None else None
+    if windows is None:
+        return
+    mcp_caller = IN_PROCESS_MCP_CALLER.get()
+    client = scope.get("client")
+    address = (
+        mcp_caller.client_address if mcp_caller is not None
+        else client[0] if client else None
+    )
+    windows.rejected(client_address_text(address), rejection)
+
+
 async def _request_validation_response(
     request: Request, error: RequestValidationError
 ) -> Response:
     """The one request-validation refusal shape (see the headless API)."""
 
-    return JSONResponse(
-        status_code=422,
-        content={
-            "detail": request_validation_detail(
-                error.errors(),
-                producer="composer",
-                request_id=getattr(request.state, "request_id", None),
-            )
-        },
+    detail = request_validation_detail(
+        error.errors(),
+        producer="composer",
+        request_id=getattr(request.state, "request_id", None),
     )
+    count_edge_rejection(request.scope, invalid_request_rejection(
+        detail["code"], detail["producer"], detail["message"]
+    ))
+    return JSONResponse(status_code=422, content={"detail": detail})
 
 
 @dataclass(frozen=True, slots=True)
@@ -347,9 +372,18 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        # The requests Composer refuses before any owner, counted per client
+        # in one-minute windows (event loop only).
+        windows = EdgeRejectionWindows(
+            max(1, headless_connection_capacity()), state.command_records.request_rejections
+        )
+        _app.state.edge_windows = windows
         try:
             yield
         finally:
+            _app.state.edge_windows = None
+            windows.close()
+            state.command_records.close()
             if state.execution_observation_source is not None:
                 state.execution_observation_source.close()
             if headless_state_source is not None:
@@ -653,7 +687,8 @@ def create_app(
         tags=["composer-scenario-documents"],
     )
     app.include_router(
-        create_handeye_router(lambda: handeye_endpoint(state.headless_client), calibration_http),
+        create_handeye_router(lambda: handeye_endpoint(state.headless_client), calibration_http,
+                              state.command_records),
         tags=["handeye-calibration-client"],
     )
     if state.headless_client is not None:

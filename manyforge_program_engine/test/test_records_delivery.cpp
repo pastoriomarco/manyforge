@@ -66,6 +66,10 @@ class Channel final : public RecordsChannel {
       --failures;
     return delivered;
   }
+  void EndWaits() noexcept override {
+    if (gate != nullptr)
+      gate->Open();
+  }
   bool AwaitFrames(const std::size_t count) {
     std::unique_lock lock(mutex);
     return changed.wait_for(lock, kBound, [&] { return frames.size() >= count; });
@@ -127,27 +131,98 @@ TEST(RecordsDelivery, AttemptsLostByAFailedSendAreCountedAndGoWithTheNextBatch) 
   EXPECT_EQ(writer.AttemptHealth().lost_count, 1U);
 }
 
-TEST(RecordsDelivery, CloseWaitsForTheSendInFlightAndCountsWhatIsPendingAsLost) {
+// A standalone record that was lost is reported too, with the next record that
+// goes through even when no batch follows.
+TEST(RecordsDelivery, ALostStandaloneRecordIsReportedAfterTheNextOneThatGoesThrough) {
+  Channel channel;
+  channel.failures = 1;
+  RecordsWriter writer("0123456789abcdef", &channel, Quiet(), Utc());
+  HistoryEncoder encoder;
+  CommandFinishedFacts facts;
+  facts.command = "stored_values_save";
+  const auto frame = encoder.CommandFinished(facts);
+  ASSERT_FALSE(frame.empty());
+  writer.SubmitRecord(frame);
+  ASSERT_TRUE(channel.AwaitFrames(1U));
+  writer.SubmitRecord(frame);
+  ASSERT_TRUE(channel.AwaitFrames(3U));
+  const CanonicalValue report = channel.Record(2);
+  EXPECT_EQ(*report.find_object_member("lost_since_last_batch")->find_object_member("count"), CanonicalValue(1.0));
+  EXPECT_TRUE(report.find_object_member("attempts")->as_array().empty());
+  // Reported once.
+  writer.SubmitRecord(frame);
+  writer.SubmitAttempt(Attempt(1));
+  ASSERT_TRUE(channel.AwaitFrames(5U));
+  std::size_t reports = 0U;
+  for (std::size_t i = 0U; i < 5U; ++i)
+    if (const CanonicalValue record = channel.Record(i);
+        const auto *loss = record.find_object_member("lost_since_last_batch"))
+      reports += loss->is_object();
+  EXPECT_EQ(reports, 1U);
+}
+
+// Records their producer could not make are reported without any other record.
+TEST(RecordsDelivery, RecordsNeverMadeAreReportedOnTheirOwn) {
+  Channel channel;
+  RecordsWriter writer("0123456789abcdef", &channel, Quiet(), Utc());
+  writer.CountLost(3U);
+  ASSERT_TRUE(channel.AwaitFrames(1U));
+  EXPECT_EQ(*channel.Record(0).find_object_member("lost_since_last_batch")->find_object_member("count"),
+            CanonicalValue(3.0));
+}
+
+// The engine's end: what is queued goes out as far as the channel takes it.
+TEST(RecordsDelivery, CloseEndsTheChannelsWaitsAndSendsWhatIsQueued) {
   Gate gate;
   Channel channel;
   channel.gate = &gate;
   RecordsLimits limits;
   limits.attempt_batch = 1U;
+  HistoryEncoder encoder;
+  CommandFinishedFacts facts;
+  facts.command = "stored_values_save";
   {
     RecordsWriter writer("0123456789abcdef", &channel, Quiet(), Utc(), limits);
     writer.SubmitAttempt(Attempt(0));
-    ASSERT_TRUE(gate.AwaitHeld());  // In flight.
+    ASSERT_TRUE(gate.AwaitHeld());  // In flight until EndWaits opens the gate.
     writer.SubmitAttempt(Attempt(1));
-    writer.SubmitAttempt(Attempt(2));
-    std::thread opener([&gate] {
-      std::this_thread::sleep_for(std::chrono::milliseconds(50));
-      gate.Open();
-    });
-    opener.detach();
-    // The destructor waits for the send in flight; what is queued is lost.
+    writer.SubmitRecord(encoder.CommandFinished(facts));
+    writer.SubmitRecord(encoder.CommandFinished(facts));
   }
-  // Only the attempt in flight was delivered.
-  EXPECT_EQ(channel.frames.size(), 1U);
+  ASSERT_EQ(channel.frames.size(), 4U);
+  std::size_t commands = 0U;
+  for (std::size_t i = 0U; i < channel.frames.size(); ++i)
+    commands += channel.Record(i).find_object_member("command") != nullptr;
+  EXPECT_EQ(commands, 2U);
+}
+
+// What the channel no longer takes is counted, in one last log line.
+TEST(RecordsDelivery, WhatCannotBeSentAtCloseIsCountedInTheLog) {
+  Gate gate;
+  Channel channel;
+  channel.gate = &gate;
+  channel.failures = 100;
+  std::mutex mutex;
+  std::vector<std::string> lines;
+  HistoryEncoder encoder;
+  CommandFinishedFacts facts;
+  facts.command = "stored_values_save";
+  {
+    RecordsWriter writer(
+        "0123456789abcdef", &channel,
+        [&](core::LogSeverity, const std::string_view text, std::string_view) {
+          const std::lock_guard lock(mutex);
+          lines.emplace_back(text);
+        },
+        Utc());
+    writer.SubmitRecord(encoder.CommandFinished(facts));
+    ASSERT_TRUE(gate.AwaitHeld());
+    writer.SubmitRecord(encoder.CommandFinished(facts));
+    writer.SubmitRecord(encoder.CommandFinished(facts));
+  }
+  const std::lock_guard lock(mutex);
+  ASSERT_FALSE(lines.empty());
+  EXPECT_NE(lines.back().find("lost_count=3"), std::string::npos) << lines.back();
 }
 
 }  // namespace

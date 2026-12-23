@@ -19,7 +19,7 @@ namespace manyforge::headless {
 /// A document in force (an applied Deployment or Program, the preparation
 /// receipt, the site settings), by its bytes.
 struct AppliedDocument final {
-  /// `deployment`, `program`, `receipt` or `site_settings`.
+  /// `deployment`, `program`, `receipt`, `site_settings` or `software`.
   std::string role;
   std::string media_type;
   std::string bytes;
@@ -55,11 +55,20 @@ ApplyFinishedEvent(const component_manager::PersistedManagerApplyStatus &status,
 /// unknown (the cell may run it); a known-failed Apply keeps none.
 [[nodiscard]] bool AppliedContentIsKept(const component_manager::ManagerApplyTerminalOutcomeDTO &terminal) noexcept;
 
+/// What runs, as a `software` document: `version`, the built image's own
+/// facts (`image`, those its environment names) and `overrides`, the set
+/// environment variables that change motion or collision checking outside the
+/// site settings and the Deployment (`MANYFORGE_EXPERIMENTAL_*`,
+/// `MANYFORGE_SCHEDULED_*`, `MANYFORGE_VALIDATION_*`; the execution host
+/// inherits them). Reads the environment: at the start, one thread.
+[[nodiscard]] AppliedDocument SoftwareDocument();
+
 /// `application_started` under `manyforge.manager`, naming the site settings
-/// (when there is a document) as content.
+/// (when there is a document) and the software as content.
 [[nodiscard]] HistorianEvent
 ApplicationStartedEvent(const std::string &application_start_id,
                         const std::optional<AppliedDocument> &site_settings,
+                        const AppliedDocument &software,
                         const HistorianRecordTime &time);
 
 } // namespace manyforge::headless

@@ -17,6 +17,7 @@ import type {
   CycleRecoveryOffer,
   ProgramOperatorQuestion,
   ProgramRunStateName,
+  RosDiscoveryStatus,
   RuntimeControlAuditEvent,
   StructuredError,
 } from '../types/api';
@@ -1180,7 +1181,7 @@ describe('Program runtime projection', () => {
       source.indexOf('const requestProgramHalt'),
     );
     // Every Reset request starts with both options off; idle Reset always asks.
-    expect(flow).toMatch(/setResetSelection\(NO_RESET_OPTIONS\);\s*if \(idleReset\) \{\s*setResetIntent\('confirm'\);/);
+    expect(flow).toMatch(/setResetSelection\(NO_RESET_OPTIONS\);[^;]*if \(idleReset \|\| \(stoppedManualMoves\.length > 0 && !executionActive\)\) \{\s*setResetIntent\('confirm'\);/);
     expect(source).toContain("const idleReset = cycleState === 'idle_after_reset' && !executionActive;");
     // Position reset is sent only when the backend reports it available.
     expect(source).toContain('resetRobotPosition: positionAvailable && resetSelection.resetRobotPosition,');
@@ -2338,6 +2339,34 @@ describe('Reset confirmation and persistent keys', () => {
     }
   });
 
+  it('names a stopped manual operation in the Reset window and offers its own reset', async () => {
+    const robot = Object.assign(robotController(), { selectMode: vi.fn() });
+    robot.state.status = statusFixture();
+    robot.currentStatus = robot.state.status;
+    robot.state.status.manualOperations = [{
+      payloadKind: 'motion', operationId: 131, operationRevision: 2, resident: true,
+      state: 'intervention_required', progress: 0.16,
+      terminalError: { code: 'fault_communication', details: {}, producer: 'kernel' }, stopEventId: null,
+    }];
+    const program = controller('succeeded', 'idle_after_reset');
+    const openRobotControls = vi.fn();
+    const open = await mountTransport(program, robot, <ProgramTransportControls
+      enabled program={program} robot={robot} onOpenRobotControls={openRobotControls} />);
+    const pressReset = () => open.press((props) => props.children === 'Reset'
+      && String(props.className).startsWith('transport-reset'));
+    vi.stubGlobal('requestAnimationFrame', () => 0);
+    try {
+      await pressReset();
+      expect(open.mounted((props) => String(props.className).includes('transport-reset-manual'))).toBe(true);
+      await open.press((props) => props.children === 'Go to Reset operation');
+      expect(openRobotControls).toHaveBeenCalledOnce();
+      expect(program.reset).not.toHaveBeenCalled();
+      await pressReset();
+      await open.press((props) => props.children === 'Reset Program');
+      expect(program.reset).toHaveBeenCalledOnce();
+    } finally { await open.unmount(); }
+  });
+
   it('sends Reset stored values independently of Reload initial scene', async () => {
     for (const reload of [false, true]) {
       const program = controller('succeeded', 'idle_after_reset');
@@ -2969,6 +2998,28 @@ describe('Per-hold Retry and Continue', () => {
     const stopped = render('ordinary_operator_stop');
     expect(stopped).toContain('class="runtime-control-section" aria-labelledby="runtime-recovery-title"');
     expect(stopped).not.toContain('program-recovery-cause');
+  });
+
+  it('shows the ROS network in the run information when it is known', async () => {
+    vi.spyOn(api.execution, 'admittedSpeeds').mockReturnValue(new Promise(() => undefined));
+    const program = controller('running');
+    const robot = robotController();
+    const rosDiscovery: RosDiscoveryStatus = {
+      discovery: 'this_host', rmw: 'rmw_fastrtps_cpp', domainId: 0, hosts: [], peers: [],
+      interface: null, shm: 'off', duplicatesCollapsed: false, peerKits: [],
+    };
+    for (const known of [rosDiscovery, undefined]) {
+      const open = await mountTransport(program, robot, (
+        <ProgramTransportControls enabled program={program} robot={robot} rosDiscovery={known} />
+      ));
+      try {
+        const shown = () => open.mounted((props) => props.id === 'ros-network-title');
+        expect(shown()).toBe(false);
+        await open.press((props) => props['aria-label'] === 'Program run information');
+        expect(shown()).toBe(known !== undefined);
+      } finally { await open.unmount(); }
+    }
+    vi.restoreAllMocks();
   });
 
   it('runs the Recovery block commands through the Motion and Program panel handlers', async () => {

@@ -186,13 +186,10 @@ class SlowMockPlanner : public IPlannerBackend {
     ++plan_count;
     last_request = request;
 
-    // Signal that we're in the plan call
     {
       std::lock_guard<std::mutex> lock(mu_);
-      in_plan_ = true;
       cancel_requested_ = false;
     }
-    in_plan_cv_.notify_all();
     // This call's stop, also one requested before the call.
     std::stop_callback on_stop(stop, [this] {
       {
@@ -202,6 +199,13 @@ class SlowMockPlanner : public IPlannerBackend {
       }
       release_cv_.notify_all();
     });
+
+    // Signal that we're in the plan call; a stop from here on is counted at once.
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      in_plan_ = true;
+    }
+    in_plan_cv_.notify_all();
 
     // Wait until released, cancelled, or for a timeout. This timeout is a
     // last-resort test fail-safe, not part of the behavior under test; keep it
@@ -2495,6 +2499,14 @@ LookaheadPermitDriveResult drive_until_lookahead_permit_admitted(
   LookaheadPermitDriveResult result;
   result.metrics = kernel.get_metrics();
   const auto jobs_started_before = result.metrics.runtime_collision_lookahead_jobs_started;
+  // The worker arms the session after its dispatch: that wait is not one of
+  // the permit attempts. An ended motion never arms.
+  for (int attempt = 0; attempt < 5000 && !result.metrics.runtime_collision_lookahead_armed &&
+                        !kernel.get_status().fact.has_value();
+       ++attempt) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    result.metrics = kernel.get_metrics();
+  }
   for (int attempt = 0; attempt < max_attempts; ++attempt) {
     result.metrics = kernel.get_metrics();
     if (result.metrics.runtime_collision_lookahead_permit_pending ||
@@ -3345,11 +3357,17 @@ class PortParticipantKernelTest : public ExecutionKernelTest {
     return budget;
   }
 
-  /// Dispatch one motion and wait until the controller goal was submitted.
+  /// Dispatch one motion and wait until the Kernel recorded the send, or the
+  /// motion ended without one. A recorded Submit is too early: the worker is
+  /// then still inside `Dispatch`.
   Result<std::uint64_t> Start(ExecuteRequestDTO request) {
     auto accepted = prepare_and_dispatch(*pkernel, std::move(request));
     if (accepted.ok()) {
-      for (int attempt = 0; attempt < 2000 && !SubmittedKey(); ++attempt) {
+      for (int attempt = 0; attempt < 5000; ++attempt) {
+        const auto observed = pkernel->ObservePreparedMotion(accepted.value());
+        if (observed.ok() && observed.value().last_dispatched_participant) break;
+        const auto status = pkernel->get_status();
+        if (status.execution_id == accepted.value() && status.fact.has_value()) break;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
       }
     }

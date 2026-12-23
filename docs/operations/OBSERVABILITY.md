@@ -81,10 +81,10 @@ operator launcher's `standard` profile):
 - `manyforge_journal_drain queued=N`: the execution host's operation journal
   starts writing its last N records at shutdown. Records it could not write
   are counted afterwards in `operation_journal_records_lost`.
-- `Manager liveness packet refused: <cause>`: the execution host refused a
+- `manager_liveness_packet_refused` in History: the execution host refused a
   malformed or unexpected message from the Manager and latched its internal
-  fault (`manager_liveness_packet_refused`); motion stays blocked until the
-  application is started again.
+  fault, with the cause; motion stays blocked until the application is started
+  again.
 - `{"code":"execution_host_late_reply","exchange":"…","waited_ms":…}`:
   a Manager request to the execution host (`exchange`) was still unanswered
   at the Manager's next tick, `waited_ms` after it was sent. Information
@@ -228,9 +228,10 @@ message says History fell behind; it clears once the queue is written.
 
 Each robot checks for collisions once per check period while it moves. A
 check that ends one or more whole periods after it was due is late; the
-periods it overran are skipped, not caught up. The first late check of a run
-of late checks writes one `manyforge_fault code=runtime_collision_checks_late`
-line to the log. `GET /api/execution/diagnostics` (MCP `manyforge_read_execution_diagnostics`) shows the counts per robot in
+periods it overran are skipped, not caught up. History records the
+first late check as `runtime_collision_checks_late` with how late it was and
+the check period. When more follow, it records the end of the episode, once
+none was reported for a minute, with their number and the worst lateness. `GET /api/execution/diagnostics` (MCP `manyforge_read_execution_diagnostics`) shows the counts per robot in
 `status.runtime_collision_checks`, one row per robot: its
 `controllable_component_id`, `checks_run`, `checks_late`, `periods_skipped`
 and `check_period_ns`. They are totals since the robot's motion
@@ -507,18 +508,37 @@ terminal, with the typed error code and message (each payload's
 - `command_finished` — one per operator command at its answer (component
   `manyforge.headless`): Execute, motion start and stop, resume, resume or
   discard a halt, blackboard write, manual result and handover, operation
-  start, reset and acknowledge, recovery action and persistent values, each
-  accepted or refused, and runtime scale changes; for Stop, Stop all, Halt
-  and alarm acknowledgement only refusals (an accepted Stop has its
-  `stop_event_*` events). The payload has `subject` (the command), `outcome` (`accepted`,
+  start, reset and acknowledge, recovery action, persistent values and Mock
+  inputs, each accepted or refused, and runtime scale changes; for Stop, Stop
+  all, Halt and alarm acknowledgement only refusals (an accepted Stop has its
+  `stop_event_*` events; the disk check's own Halt is included); a component
+  group action refused as a whole; a Scene that was not prepared or not cleared
+  after an Apply (`scene_preparation`); the acknowledgement of a failed Apply
+  and its release for New. Composer records here what never became an Apply or
+  a component action: Scenario Load and New, Deployment and Program Apply and
+  Revert that ended before the Manager's Apply (with the `step`), each Scenario
+  save, a workspace it could not restore, a refused start of a hand-eye
+  calibration, and each hand-eye solve. The Program engine adds the commands it
+  accepted that failed later, and stored values it dropped, could not save or
+  saved again (component `manyforge.program_runner`). The payload has `subject` (the command), `outcome` (`accepted`,
   `succeeded`, `refused`, `failed`, `unknown`), `error` (with its `details`
   when they fit) and `command` (the command kind, run or operation number,
-  `scale` for runtime scale, and `repeat_count`). An identical refusal within
-  10 s of the last row written for it is only counted, and so is an accepted
-  runtime scale change from the same source and transport (a slider sends one
-  per step); the next row written for it carries the count and, for runtime
-  scale, the latest scale.
-  Severity: INFO, WARN when not accepted.
+  what it was for, such as `component_id`, `key`, `value` or `scenario_id`,
+  `scale` for runtime scale, and `repeat_count`). A run of identical refusals
+  (same caller, command, subject and cause) is two rows: the first at once,
+  and, when none came for 10 s, when the same command then succeeds or when
+  ManyForge stops, one with the number of refusals since (`repeat_count`) and the time they took (`duration_ms`).
+  Accepted runtime scale changes from the same source and transport (a slider
+  sends one per step) are counted the same way; the closing row has the last
+  scale. Severity: INFO, WARN when not accepted.
+- `requests_rejected` — requests refused before any command: malformed or
+  oversized, with a wrong key or application start, beyond the connection
+  limit, or a control-session protocol violation. One WARN row per source
+  (`source`, the client's address) and time window, with the `count`, the
+  window's bounds and the first rejection's typed error (`first_rejection`).
+  Composer's own refusals are included. The Manager writes the same kind
+  (component `manyforge.manager`, `source` the command) for the refusals of one
+  command that repeat after the first.
 - `io_output_written` — one per manual output write (component
   `manyforge.io`): `subject` is the output, `io_output` has the `value`, its
   `origin` and `duration_ms`. Program writes are in the node attempt.
@@ -536,7 +556,9 @@ terminal, with the typed error code and message (each payload's
   could not take ends, with `lost_count`, `reason_code` and the first and last
   lost time (`first_lost_utc_ns`, `last_lost_utc_ns`). Losses the Program
   runner reports are timed when the Manager receives them, on the runner's
-  clock (`clock_owner` `program_runner:<start>`). Losses inside History
+  clock (`clock_owner` `program_runner:<start>`). Losses the execution host
+  reports are timed when the Manager receives them, with `reason_code`
+  `historian_owner_unavailable`. Losses inside History
   itself are timed on the host's raw monotonic clock and carry no
   `clock_owner`.
 - `clock_anchor` — one row per start: Headless's event clock

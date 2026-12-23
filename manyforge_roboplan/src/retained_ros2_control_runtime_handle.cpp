@@ -31,6 +31,7 @@
 #include <lifecycle_msgs/msg/state.hpp>
 #include <manyforge_roboplan/component_adapter_registry.hpp>
 #include <manyforge_roboplan/host_component_stream_health.hpp>
+#include <manyforge_roboplan/host_error_report.hpp>
 #include <manyforge_roboplan/retained_gripper_runtime.hpp>
 #include <manyforge_roboplan/ros2_control_component_state.hpp>
 #include <manyforge_core/time/received_sample_age.hpp>
@@ -254,6 +255,45 @@ template <typename Value>
     return "candidate_binding";
   return retained_product_reseal_physical_owner_difference(predecessor,
                                                           verified.value());
+}
+
+/// History's record of a cancel the adapter sent, or could not send, by itself;
+/// one occurrence per goal.
+void ReportAutomaticGoalCancel(const std::string &component_id, core::ErrorDTO error,
+                               const core::LogSeverity severity,
+                               std::optional<core::ErrorDTO> source) {
+  std::string key = "goal_cancel:" + component_id;
+  if (auto *const details = core::DetailsOf<link::ErrorDetailsHostEventT>(error)) {
+    details->component_id = component_id;
+    for (const std::uint64_t part : {std::uint64_t{details->operation_id.value_or(0U)},
+                                     std::uint64_t{details->ordinal.value_or(0U)},
+                                     std::uint64_t{details->goal_generation.value_or(0U)}})
+      key += '/' + std::to_string(part);
+  }
+  RecordHostCondition(key, std::move(error), severity, std::move(source));
+}
+
+/// History's record of a handle whose owners did not end, before the process
+/// exits for it.
+void ReportNotQuiesced(const std::string_view stage) noexcept {
+  link::ErrorDetailsHostEventT details;
+  details.stage = std::string(stage);
+  RecordHostCondition(core::LogText("shutdown:", stage),
+                  core::MakeError("execution_host_shutdown_step_incomplete", std::move(details)));
+  CloseHostErrorHistory();
+}
+
+/// History's record of a controller whose cycle came late in its current
+/// activation.
+void ReportLateControllerCycle(const std::string &component_id, const double worst_period_s,
+                               const double margin_s) {
+  link::ErrorDetailsHostEventT details;
+  details.component_id = component_id;
+  details.worst_period_s = worst_period_s;
+  details.margin_s = margin_s;
+  RecordHostCondition("controller_cycle:" + component_id,
+                  core::MakeError("controller_cycle_late", std::move(details)),
+                  core::LogSeverity::kWarning);
 }
 
 [[nodiscard]] core::ErrorDTO switch_error(const core::ErrorReason reason) {
@@ -513,6 +553,9 @@ struct RetainedRos2ControlRuntimeHandle::ArmState final {
   /// An activation succeeded (or may have) on the current epoch: the next
   /// activation is a reactivation and needs the next epoch.
   bool epoch_used{false};
+  /// The controller process this epoch's goals went to was replaced: it answers
+  /// no cancel any more.
+  bool epoch_controller_replaced{false};
   /// A new epoch's port the participant has not accepted yet.
   bool rebind_pending{false};
   /// This execution host's component coordinator activated the controller on
@@ -889,8 +932,10 @@ RetainedRos2ControlRuntimeHandle::StageMachineOwner() {
         RetainedControllerStatisticsConfig{
             transport.controller.controller_manager, transport.controller.controller_name,
             transport.adapter.lane_facts.controller_update_rate_hz},
-        clock_owner_, [logger = node->get_logger(), gate](const std::string &text) {
-          if (gate->load(std::memory_order_acquire)) RCLCPP_WARN(logger, "%s", text.c_str());
+        clock_owner_, [component_id = stage->component_id, gate](const double worst_period_s,
+                                                                 const double margin_s) {
+          if (gate->load(std::memory_order_acquire))
+            ReportLateControllerCycle(component_id, worst_period_s, margin_s);
         });
     stage->statistics_subscription = stage->candidate->retain_entity(
         RetainedControllerStatisticsMonitor::Subscribe(node, stage->statistics_monitor));
@@ -1508,6 +1553,8 @@ RetainedRos2ControlRuntimeHandle::StageMeasuredStateSources(
     const auto arm = arm_;
     const auto gripper_only = gripper_only_;
     const std::string topic = lane.absolute_topic;
+    const auto component_id = (candidate_motion ? *candidate_motion : *candidate_gripper)
+                                  .value().controllable_component_id.value();
     lock.unlock();
     rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr subscription;
     try {
@@ -1521,8 +1568,16 @@ RetainedRos2ControlRuntimeHandle::StageMeasuredStateSources(
       });
     } catch (const std::exception &error) {
       // A valid commanded route must not gain a measured transport admission
-      // rule. Keep the actual operational failure visible at its producer.
-      RCLCPP_WARN(replacement->node->get_logger(), "Measured state subscription unavailable: %s", error.what());
+      // rule: the component runs without its measured state, History says why.
+      link::ErrorDetailsComponentReferenceT details;
+      details.component_id = component_id;
+      details.missing = topic;
+      RecordHostCondition("measured_source:" + component_id,
+                      core::MakeError("configured_robot_measured_state_unavailable",
+                                      core::ErrorReason::measured_source_missing,
+                                      std::move(details)),
+                      core::LogSeverity::kWarning,
+                      core::CauseOf(error, core::error_codes::kInvariantViolation, "kernel"));
       return core::Result<Sources>::Ok(nullptr);
     }
     lock.lock();
@@ -1553,6 +1608,7 @@ struct RetainedRos2ControlRuntimeHandle::ExternalOwner final {
     if (handle->StopAndQuiesce().outcome != HostQuiesceOutcome::kSettled) {
       std::fputs("{\"code\":\"execution_host_shutdown_incomplete\",\"phase\":\"final_owner_quiesce\"}\n", stderr);
       std::fflush(stderr);
+      ReportNotQuiesced("final_owner_quiesce");
       std::_Exit(component_manager::kExecutionHostShutdownIncompleteExitStatus);
     }
   }
@@ -1727,6 +1783,7 @@ RetainedRos2ControlRuntimeHandle::~RetainedRos2ControlRuntimeHandle() {
   if (StopAndQuiesce().outcome != HostQuiesceOutcome::kSettled) {
     std::fputs("{\"code\":\"execution_host_shutdown_incomplete\",\"phase\":\"handle_quiesce\"}\n", stderr);
     std::fflush(stderr);
+    ReportNotQuiesced("handle_quiesce");
     std::_Exit(component_manager::kExecutionHostShutdownIncompleteExitStatus);
   }
   sample_consumer_.reset();
@@ -1849,6 +1906,7 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::BindProcessOnly(
         !resources->quiesce_until(cleanup_started + std::chrono::nanoseconds(*cleanup_timeout))) {
       std::fputs("{\"code\":\"execution_host_shutdown_incomplete\",\"phase\":\"bind_cleanup\"}\n", stderr);
       std::fflush(stderr);
+      ReportNotQuiesced("bind_cleanup");
       std::_Exit(component_manager::kExecutionHostShutdownIncompleteExitStatus);
     }
   };
@@ -1972,6 +2030,12 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::Bind(
   state->transport.adapter.matched_signal =
       std::shared_ptr<core::GenerationWake>(controller_call_signal_, &controller_call_signal_->wake);
   state->component_id = motion_binding.value().controllable_component_id.value();
+  // Every epoch's automatic cancels, in History with their goal.
+  state->transport.adapter.report_automatic_cancel =
+      [component_id = state->component_id](core::ErrorDTO error, const core::LogSeverity severity,
+                                           std::optional<core::ErrorDTO> source) {
+        ReportAutomaticGoalCancel(component_id, std::move(error), severity, std::move(source));
+      };
   state->epoch = 1U;
   state->transport.adapter.binding_epoch =
       core::ExecutionBindingEpoch(state->epoch);
@@ -3146,6 +3210,14 @@ void RetainedRos2ControlRuntimeHandle::StepControllerLoad() {
       std::lock_guard lock(mutex_);
       if (current_locked()) launch_in_flight_.reset();
     }
+    // History's record of the failed start, which no action may be waiting
+    // for; every later refusal names it. An exited launch has its own.
+    if (cause && cause->code != "fault_process_exited") {
+      if (auto *details = core::DetailsOf<link::ErrorDetailsKernelRefusalT>(*cause))
+        details->component_id = load->component_id();
+      if (const auto reference = RecordWithReference(*cause))
+        core::SetReference(*cause, *reference);
+    }
     load->Finish(loaded, std::move(cause));
     // The row shows the load's end at once (OD-620 (4)); observed waits re-check.
     core::NotifyComponentChange();
@@ -3211,8 +3283,6 @@ void RetainedRos2ControlRuntimeHandle::StepControllerLoad() {
                               call.controllers.front(), in_flight->service);
       if (activation(call))
         core::DetailsOf<link::ErrorDetailsKernelRefusalT>(error)->switch_action = "activate";
-      RCLCPP_WARN(logger, "Controller-manager %s refused: controller=%s service=%s", name,
-                  call.controllers.front().c_str(), in_flight->service.c_str());
       end(false, std::move(error));
       return;
     }
@@ -3437,6 +3507,12 @@ bool RetainedRos2ControlRuntimeHandle::ControllerLoadEnded() const {
   return launch_load_ && launch_load_->load() == ControllerLoad::kEnded;
 }
 
+std::optional<core::ErrorDTO> RetainedRos2ControlRuntimeHandle::ControllerLoadEndCause() const {
+  std::lock_guard lock(mutex_);
+  const auto *cause = launch_load_ ? launch_load_->cause() : nullptr;
+  return cause != nullptr ? std::optional(*cause) : std::nullopt;
+}
+
 bool RetainedRos2ControlRuntimeHandle::ControllerLaunchExited() const {
   std::function<core::Result<std::optional<Ros2ControlProcessExit>>()> health;
   {
@@ -3455,6 +3531,7 @@ void RetainedRos2ControlRuntimeHandle::ReplaceControllerProcessFaultSource(
   std::lock_guard lock(mutex_);
   if (!process_fault_source_ || !source)
     throw std::logic_error("ROS controller process fault source replaces an installed one");
+  if (arm_ && arm_->epoch_used) arm_->epoch_controller_replaced = true;
   process_fault_source_ = std::move(source);
   process_health_source_ = std::move(health_source);
   process_output_tail_ = std::move(output_tail);
@@ -3948,13 +4025,22 @@ RetainedRos2ControlRuntimeHandle::MakeArmControllerManagerEndpoints(
   endpoints.hardware_state_client = owner.retain_entity(node->create_client<HardwareStateService>(
       controller.controller_manager + "/set_hardware_component_state"));
   // One subscription to the controller manager's statistics;
-  // observed values only, a throttled warning, no execution authority.
+  // observed values only, one History record per activation, no execution
+  // authority.
   endpoints.statistics_monitor = std::make_shared<RetainedControllerStatisticsMonitor>(
       RetainedControllerStatisticsConfig{
           controller.controller_manager, controller.controller_name,
           update_rate_hz},
-      clock_owner_, [logger = node->get_logger()](const std::string &text) {
-        RCLCPP_WARN(logger, "%s", text.c_str());
+      clock_owner_, [weak](const double worst_period_s, const double margin_s) {
+        const auto self = weak.lock();
+        if (!self) return;
+        std::string component_id;
+        {
+          std::lock_guard lock(self->mutex_);
+          if (!self->arm_) return;
+          component_id = self->arm_->component_id;
+        }
+        ReportLateControllerCycle(component_id, worst_period_s, margin_s);
       });
   endpoints.statistics_subscription = owner.retain_entity(
       RetainedControllerStatisticsMonitor::Subscribe(node, endpoints.statistics_monitor));
@@ -4221,8 +4307,15 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::RotateEpochLocked(
     const auto old_epoch = arm_->epoch_resources;
     const auto old_machine = resources_;
     const auto old_epoch_number = arm_->epoch;
+    const bool controller_replaced = arm_->epoch_controller_replaced;
     lock.unlock();
-    const bool leaf_drained = old_adapter->close_admission(deadline);
+    // A replaced controller process ended with its goals: no cancel is sent or
+    // awaited, and each open one stays recorded as unresolved.
+    bool leaf_drained = true;
+    if (controller_replaced)
+      old_adapter->close_admission_without_cancel();
+    else
+      leaf_drained = old_adapter->close_admission(deadline);
     auto unresolved = old_adapter->ReadUnresolvedLateCancels();
     if (!leaf_drained) {
       lock.lock();
@@ -4294,6 +4387,7 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::RotateEpochLocked(
     arm_->activation_client_discovered = false;
     arm_->port = std::move(port);
     arm_->epoch_used = false;
+    arm_->epoch_controller_replaced = false;
     arm_->bound = false;
     arm_->rebind_pending = true;
     published_transport_owners_.store(std::move(published_owners), std::memory_order_release);
@@ -5562,6 +5656,7 @@ core::ActionResult RetainedRos2ControlRuntimeHandle::RecoverFaultedOwner(
           arm.statistics_subscription.swap(s.statistics_subscription);
           ++arm.epoch;
           arm.epoch_used = false;
+          arm.epoch_controller_replaced = false;
           arm.rebind_pending = false;
           arm.bound = false;
           arm.active_seen_while_bound = false;

@@ -3,7 +3,7 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py headless-rest
-  Last regenerated: 2026-12-18 01:24:46 CET
+  Last regenerated: 2026-12-22 21:47:28 UTC
   Generator source: scripts/regen-public-contracts.py:gen_headless_rest_api
 -->
 
@@ -60,11 +60,13 @@ OpenAPI version: `3.1.0`. Title: `ManyForge Headless Runtime API`.
 | `POST` | `/api/execution/halt` |  | Execution Halt |
 | `GET` | `/api/execution/history` |  | History |
 | `GET` | `/api/execution/history/captures` |  | History Captures |
+| `POST` | `/api/execution/history/command-outcomes` |  | History Command Outcome |
 | `GET` | `/api/execution/history/discovery` |  | History Discovery |
 | `GET` | `/api/execution/history/events/{event_id}` |  | History Event |
 | `GET` | `/api/execution/history/export` |  | History Export |
 | `GET` | `/api/execution/history/health` |  | Historian Health |
 | `POST` | `/api/execution/history/program-reset-outcomes` |  | History Program Reset Outcome |
+| `POST` | `/api/execution/history/request-rejections` |  | History Request Rejections |
 | `GET` | `/api/execution/history/{sequence}` |  | History Detail |
 | `GET` | `/api/execution/identity` |  | Execution Identity |
 | `POST` | `/api/execution/io-signals/mock-input` |  | Execution Set Mock Io Input |

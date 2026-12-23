@@ -50,7 +50,11 @@ ManyForge uses one addressed owner and prepared participant-local realization:
 1. Each participant ends `stopped` or `failed`, with its containing stage and
    whether the Stop escalated. The event completes when every participant it
    covers has ended; its result is `stopped`, `stopped_escalated`,
-   `some_failed` or `no_effect`. `read_stop(event_id)` reads it while it is
+   `some_failed` or `no_effect`. The event's completed row in History also
+   keeps, per participant, why its Stop ran differently than asked
+   (`covered[].deviation`): the stages that were not carried out with their
+   errors, the refused modes and the mode that ran, and why the hard stop did
+   not use its brake. `read_stop(event_id)` reads it while it is
    resident in the ring.
 
 The stop math is in `manyforge_core/src/soft_on_path_stop_planner.cpp` and

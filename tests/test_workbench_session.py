@@ -385,6 +385,41 @@ def test_stopped_marker_carries_the_application_end_and_the_manager_exit(tmp_pat
     successor = select(root, SECOND)
     assert successor["previous_session"]["application_end"] == REPORTED_APPLICATION_END
     assert successor["previous_session"]["shutdown"] == "unknown"
+    assert successor["previous_session"]["manager_exit"] == manager_exit
+    assert "launch_failure" not in successor["previous_session"]
+    assert "removed_files" not in successor["previous_session"]
+
+
+def test_the_next_report_names_the_failed_start_and_the_removed_files(tmp_path):
+    root = tmp_path / "runtime"
+    select(root, FIRST)
+    running = sessions.Session(root, FIRST)
+    removed = sessions.run_session.RemovedFiles()
+    removed.add(tuple(f"previous-runs/{index:032x}" for index in range(70)), None)
+    removed.add((), "accounting incomplete")
+    running.stopped(verified=False, removed=removed, failure=sessions.run_session.launch_failure(
+        "native_start_failed", "Zenoh router did not start listening on loopback"))
+    running.close()
+    descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    since = sessions.run_session.RemovedFiles()
+    since.add(("history/history.v9.sqlite3",), None)
+    try:
+        # The launcher ended between the report and the selection: the report
+        # as first written stays.
+        for again in (since, None):
+            report = sessions.run_session._report(
+                root, FIRST, sessions._marker(root / "current"), again)
+    finally:
+        os.close(descriptor)
+    assert report["launch_failure"] == {
+        "code": "native_start_failed",
+        "external_text": {"text": "Zenoh router did not start listening on loopback", "cut": False},
+    }
+    assert report["removed_files"]["count"] == 71
+    assert len(report["removed_files"]["items"]) == 64
+    assert report["removed_files"]["warning"] == "accounting incomplete"
+    assert "manager_exit" not in report  # it never ran
+    assert select(root, SECOND)["previous_session"] == report
 
 
 @pytest.mark.parametrize("value", [

@@ -53,6 +53,9 @@ inline constexpr std::string_view kAlarmSourceRefreshSchemaVersion =
 /// are re-evaluated by `RefreshAlarmSources` at most once per period R; the
 /// execution event pump calls it on every pump iteration.
 inline constexpr std::int64_t kAlarmSourceRefreshPeriodNs = 250'000'000;
+/// How long a component that went offline must be back before its alarm
+/// returns: one that flaps faster is one occurrence.
+inline constexpr std::int64_t kComponentBackOnlineNs = 10'000'000'000;
 /// Bound C on the age of the last completed alarm-source refresh. A read of
 /// the motion-attention projection that finds the refresh older than C names
 /// owner health `operator_alarm_source_refresh_overdue`, so the projection
@@ -391,8 +394,12 @@ public:
   /// component, raised on its fault and returned to normal when the fault
   /// ends; a changed code while the fault lasts returns the earlier
   /// occurrence and raises a new one. Submits on edges only; returns
-  /// `{changed}`. A complete `component_states` snapshot also observes
-  /// data-exchange peer conditions.
+  /// `{changed}`. A complete `component_states` snapshot, each
+  /// `{component_id, lifecycle, reason, stop?}`, also observes data-exchange
+  /// peer conditions, e-stops (`stop`, the published stop without its times:
+  /// raised while it is there) and an enabled component that goes offline
+  /// unasked (returned once it was back for kComponentBackOnlineNs, so a
+  /// flapping one stays one occurrence).
   [[nodiscard]] manyforge::content_identity::CanonicalValue
   ObserveComponentFaults(
       manyforge::content_identity::CanonicalValue faults,
@@ -561,6 +568,13 @@ private:
       bool active, manyforge::content_identity::CanonicalValue details,
       manyforge::content_identity::CanonicalValue correlations,
       std::vector<std::string> evidence_refs = {});
+  /// One component's condition on the component-fault source: whether it
+  /// changed, nullopt when the owner refused it (submitted again later).
+  [[nodiscard]] std::optional<bool> SubmitComponentConditionLocked(
+      std::string_view definition, const std::string &component, bool active,
+      manyforge::content_identity::CanonicalValue::Object details);
+  /// Returns the offline alarms whose component stayed back; true: changed.
+  bool ReturnComponentOfflinesLocked();
   [[nodiscard]] std::vector<std::string>
   DeliverFactsLocked(const std::vector<AlarmLifecycleFact> &facts);
   /// Hold the cell-scoped "History is missing records" alarm active exactly
@@ -585,17 +599,18 @@ private:
   manyforge::deployment::FilesystemVerifiedRetainedViewerModelSource
       viewer_model_source_;
   std::unique_ptr<PublicationAssets> publication_assets_;
+  /// Headless as an error writer (OD-547 (1), OD-549 (4)): its own epoch,
+  /// drawn at start, and its record sequence. An error a Headless record
+  /// keeps whole without a writer's reference gets the next one. Before the store,
+  /// which sends the epoch with its losses.
+  manyforge::core::ErrorReferenceSource error_references_{
+      manyforge::core::DrawWriterEpoch()};
   std::shared_ptr<IRetainedHistoryStore> history_store_;
   /// OD-589 (c): the Manager's written watermark W, answered when the
   /// operation writer's connection opened (before the writer's thread runs:
   /// the connection is that thread's afterwards); none without a Manager.
   std::optional<std::uint64_t> history_written_at_open_;
   AsyncEventHistorian historian_;
-  /// Headless as an error writer (OD-547 (1), OD-549 (4)): its own epoch,
-  /// drawn at start, and its record sequence. An error a Headless record
-  /// keeps whole without a writer's reference gets the next one.
-  manyforge::core::ErrorReferenceSource error_references_{
-      manyforge::core::DrawWriterEpoch()};
   ManagerStatusMirror manager_status_;
   RuntimeSnapshotAggregator runtime_aggregator_;
   AlarmLifecycleOwner alarm_owner_;
@@ -616,6 +631,12 @@ private:
   std::map<std::string, std::string> active_component_faults_;
   /// Active data-exchange peer conditions, keyed by component id and code.
   std::set<std::pair<std::string, std::string>> active_data_exchange_peer_faults_;
+  /// Components whose e-stop is alarmed.
+  std::set<std::string> active_component_stops_;
+  /// Components last seen enabled: only these can go offline unexpectedly.
+  std::set<std::string> enabled_components_;
+  /// The alarmed unexpected offlines: since when each is back, if it is.
+  std::map<std::string, std::optional<std::int64_t>> active_component_offlines_;
   AdapterCursor data_exchange_occurrence_adapter_;
   bool runtime_health_baseline_observed_{};
   AdapterCursor scene_adapter_;
@@ -634,8 +655,9 @@ private:
   /// OD-215: "the disk cannot keep ManyForge's records", raised and cleared
   /// by the Headless disk check.
   AdapterCursor disk_records_adapter_;
-  /// OD-529: the Manager's own fault, raised once from its status section.
+  /// OD-529: the Manager's own fault, from its status section.
   AdapterCursor manager_fault_adapter_;
+  bool engine_silence_alarmed_{};
   /// OD-579 (9): the I/O anomaly alarms' own source (not the component faults').
   AdapterCursor io_anomaly_adapter_;
   std::optional<std::string> workbench_previous_session_id_;

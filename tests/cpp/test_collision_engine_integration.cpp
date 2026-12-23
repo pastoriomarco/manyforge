@@ -1106,6 +1106,18 @@ TEST(ManyForgeCollisionEngineTest,
     EXPECT_FALSE(touches_box(*observation.pair));
   }
 
+  // A snapshot the engine cannot take says why.
+  auto broken = snapshot;
+  ++broken.revision.revision_id;
+  broken.revision.content_hash = "sha256:broken";
+  broken.bodies.push_back(broken.bodies.front());
+  const auto refused = engine.check_runtime(
+      broken, {positions, 0, 50'000'000, core::CollisionDistanceRequestMode::kNone, {}});
+  EXPECT_EQ(refused.status, core::RuntimeCollisionQueryStatus::kInconclusive);
+  EXPECT_EQ(refused.failure_reason, core::RuntimeCollisionQueryFailureReason::kSnapshotSyncFailed);
+  EXPECT_EQ(refused.failure_text,
+            "duplicate collision body id: " + broken.bodies.front().body_id);
+
   // A later query without margins is back at margin 0.
   query.query_id = "clearance-reset";
   query.clearance_margins.reset();

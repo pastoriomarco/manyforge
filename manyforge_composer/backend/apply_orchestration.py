@@ -37,6 +37,7 @@ from manyforge_headless_api.component_model import (
 from manyforge_headless_api.command_rows import CommandRowTable
 from manyforge_headless_api.error_render import render_error, typed_error
 
+from .command_records import CommandRecords
 from .deployment_intent import effective_machine_lanes
 
 # The Runner cycle state in which no Program run is in progress.
@@ -303,7 +304,8 @@ def require_no_motion(ports: ApplyPorts) -> None:
     if not ports.manual_operations_settled():
         raise ApplyRefused(
             "authoring_not_ready",
-            "A manual move is in progress; stop motion first",
+            "A manual move is still in progress, or ended on a fault and needs Reset operation "
+            "in Robot control",
         )
     require_no_component_action(ports)
 
@@ -675,9 +677,13 @@ class ApplyCommand:
         # Set at acceptance, or at the end of a command never accepted.
         self.decided = threading.Event()
         self.effect_unknown = False
+        # The Manager's own record of this Apply keeps the failure.
+        self.manager_recorded = False
         # The first failure's typed error whole, when its owner sent one.
         self.error: dict[str, Any] | None = None
         self._step: str | None = None
+        # The step it was at, for its record.
+        self.last_step: str | None = None
 
     def accept(self) -> None:
         if self.accepted:
@@ -693,7 +699,7 @@ class ApplyCommand:
     def step(self, token: str, source: dict[str, Any] | None = None) -> None:
         if not self.accepted:
             return
-        self._step = token
+        self._step = self.last_step = token
         self._rows.step(self.request_key, token, step_source=deepcopy(source))
 
     def step_source(self, token: str, source: dict[str, Any]) -> None:
@@ -732,6 +738,15 @@ def apply_step_source(token: str, source: dict[str, Any]) -> None:
     command = _COMMAND.get()
     if command is not None:
         command.step_source(token, source)
+
+
+def apply_recorded_by_manager() -> None:
+    """The failure that ends this command is the Manager's Apply's own end:
+    its History record has the error, the caller and the documents."""
+
+    command = _COMMAND.get()
+    if command is not None:
+        command.manager_recorded = True
 
 
 def apply_effect_unknown() -> None:
@@ -840,11 +855,13 @@ class ApplyCommands:
 
     Each Apply, Revert, Load and New is run by :meth:`run` in a thread of its
     own; its caller is answered once it is accepted (or refused) with
-    ``manyforge.apply_command_reply.v1``. The row ends when the run ends; the
-    History record is written then, as before.
+    ``manyforge.apply_command_reply.v1``. The row ends when the run ends; one
+    that did not succeed is recorded in History then (``records``), unless
+    the Manager's own Apply record has the failure. A success is that record.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, records: CommandRecords | None = None) -> None:
+        self._records = records
         self.rows = CommandRowTable()
         self._lock = threading.Lock()
         # The refusal replied for each kept refused row (replayed as is).
@@ -857,6 +874,23 @@ class ApplyCommands:
 
     def snapshot(self) -> dict[str, Any]:
         return self.rows.snapshot()
+
+    def _record(
+        self, command: ApplyCommand, outcome: str, error: dict[str, Any] | None,
+        facts: Callable[[], dict[str, Any]] | None,
+    ) -> None:
+        if self._records is None or outcome == "succeeded" or command.manager_recorded:
+            return
+        about: dict[str, Any] = {}
+        if facts is not None:
+            try:
+                about = facts()
+            except Exception:  # noqa: BLE001 - the record is kept without them
+                pass
+        self._records.command(
+            command.kind, "failed" if outcome == "interrupted" else outcome, error,
+            step=command.last_step, **about,
+        )
 
     def _refused(self, command: ApplyCommand, error: BaseException) -> None:
         if _typed(error):
@@ -887,8 +921,11 @@ class ApplyCommands:
                     del self._refusals[key]
 
     def run(
-        self, apply_kind: str, request_key: str, run: Callable[[], Any]
+        self, apply_kind: str, request_key: str, run: Callable[[], Any],
+        facts: Callable[[], dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        """``facts``: what the command is about (scenario, path), for its record."""
+
         kept = self.rows.find(request_key)
         if kept is not None:
             # The same request again: its row as it now stands, nothing runs;
@@ -901,39 +938,43 @@ class ApplyCommands:
         command = ApplyCommand(self.rows, apply_kind, request_key)
         failure: list[BaseException] = []
 
+        def end(
+            outcome: str, error: dict[str, Any] | None, components: list[Any] | None
+        ) -> None:
+            self.rows.end(
+                request_key, outcome, error,  # type: ignore[arg-type]
+                components=components,
+            )
+            self._record(command, outcome, error, facts)
+
         def worker() -> None:
             _COMMAND.set(command)
             try:
                 result = run()
             except BaseException as error:  # noqa: BLE001 - the row's end
                 if command.accepted and not _typed(error):
-                    self.rows.end(
-                        request_key, "unknown", _untyped_error(apply_kind, error),
-                        components=None,
-                    )
+                    end("unknown", _untyped_error(apply_kind, error), None)
                 elif command.accepted:
-                    outcome, row_error, components = _row_end(
+                    end(*_row_end(
                         _apply_failure(error), _exception_members(error),
                         command.effect_unknown,
-                    )
-                    self.rows.end(
-                        request_key, outcome, row_error,  # type: ignore[arg-type]
-                        components=components,
-                    )
+                    ))
                 else:
                     failure.append(error)
                     self._refused(command, error)
+                    if _typed(error):
+                        self._record(
+                            command, "refused", _row_error(_exception_members(error)), facts)
+                    else:
+                        self._record(
+                            command, "unknown", _untyped_error(apply_kind, error), facts)
                 if not isinstance(error, Exception):
                     raise
             else:
                 command.accept()
-                outcome, row_error, components = _row_end(
+                end(*_row_end(
                     _apply_terminal(result), command.error, command.effect_unknown
-                )
-                self.rows.end(
-                    request_key, outcome, row_error,  # type: ignore[arg-type]
-                    components=components,
-                )
+                ))
             finally:
                 command.decided.set()
 

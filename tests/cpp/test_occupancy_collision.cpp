@@ -173,6 +173,11 @@ using collision::ManyForgeCollisionEngine;
 // release includes the fixes (OD-666; OPEN_ITEMS).
 constexpr std::size_t kCoalAllocationCap = 512U;  // about 2x the largest count measured on Thor (252)
 
+// These tests check results and allocations, never speed: the allocation
+// counter walks and names a call stack per allocation inside the query, which
+// takes tens of milliseconds on a slow machine.
+constexpr std::int64_t kQueryBudgetNs = 10'000'000'000;
+
 struct TickAllocations {
   std::size_t own = 0U;   // not attributable to Coal
   std::size_t coal = 0U;  // inside Coal frames
@@ -652,7 +657,7 @@ TEST(OccupancyRig, TheDeepestLeafOverEveryGeometryWinsInCanonicalPairOrder) {
       // the map leaves the plate downward; the tool leaves the map upward.
       const std::array<double, 1> pressed{kPressed};
       const auto tick = engine->check_runtime(
-          world, {pressed, 0, 50'000'000,
+          world, {pressed, 0, kQueryBudgetNs,
                   core::CollisionDistanceRequestMode::kSelectedCollidingPairs, selected});
       ASSERT_EQ(tick.failure_reason, core::RuntimeCollisionQueryFailureReason::kNone);
       ASSERT_EQ(tick.status, core::RuntimeCollisionQueryStatus::kCollision);
@@ -762,7 +767,7 @@ TEST(OccupancyRig, AVoxelInsideAClosedMeshIsNotReportedAsMoveItDoes) {
 
   const std::array<double, 1> height{kHeight};
   const auto tick = engine->check_runtime(
-      world, {height, 0, 50'000'000, core::CollisionDistanceRequestMode::kNone, {}});
+      world, {height, 0, kQueryBudgetNs, core::CollisionDistanceRequestMode::kNone, {}});
   ASSERT_EQ(tick.status, core::RuntimeCollisionQueryStatus::kCollision);
   EXPECT_EQ(observation_of(tick, shell_link), nullptr);
   EXPECT_EQ(observation_of(tick, carried), nullptr);
@@ -774,7 +779,7 @@ TEST(OccupancyRig, AVoxelInsideAClosedMeshIsNotReportedAsMoveItDoes) {
   ASSERT_EQ(hull_engine->prepare_runtime_snapshot(world),
             core::RuntimeCollisionQueryPrepareStatus::kReady);
   const auto hull_tick = hull_engine->check_runtime(
-      world, {height, 0, 50'000'000, core::CollisionDistanceRequestMode::kNone, {}});
+      world, {height, 0, kQueryBudgetNs, core::CollisionDistanceRequestMode::kNone, {}});
   EXPECT_NE(observation_of(hull_tick, shell_link), nullptr);
 }
 
@@ -788,10 +793,10 @@ TEST(OccupancyRig, TheTickAllocatesNothingWithTheRealMapThroughHitDepthAndClear)
   const auto arm_map = Rig::with_map(rig.arm());
   const std::vector<core::CollisionPairId> selected{arm_map};
   const std::array<double, 1> pressed{kPressed};
-  const core::RuntimeCollisionQueryRequest plain{pressed, 0, 50'000'000,
+  const core::RuntimeCollisionQueryRequest plain{pressed, 0, kQueryBudgetNs,
                                                  core::CollisionDistanceRequestMode::kNone, {}};
   const core::RuntimeCollisionQueryRequest depth{
-      pressed, 0, 50'000'000, core::CollisionDistanceRequestMode::kSelectedCollidingPairs,
+      pressed, 0, kQueryBudgetNs, core::CollisionDistanceRequestMode::kSelectedCollidingPairs,
       selected};
   // Armed: the scene is bound and both request shapes have run once on the
   // empty map. Nothing is warmed against an occupied map.
@@ -905,7 +910,7 @@ TEST(OccupancyRig, ATickAndTwoValidatorsShareOneRealPinThroughRetirement) {
       bool counted = false;
       do {
         const auto tick = tick_engine->check_runtime(
-            world, {pressed, 0, 50'000'000, core::CollisionDistanceRequestMode::kNone, {}});
+            world, {pressed, 0, kQueryBudgetNs, core::CollisionDistanceRequestMode::kNone, {}});
         if (tick.engine_status != core::CollisionEngineStatus::kOk ||
             !tick.occupancy_map_revision || *tick.occupancy_map_revision < newest) {
           failures.fetch_add(1, std::memory_order_relaxed);
@@ -1011,13 +1016,13 @@ TEST(OccupancyRig, TheSteadyTickAllocatesNothingForMeshesTurnedGeometryAndMixedS
   std::vector<core::CollisionPairId> selected{arm_map, shell_link, map_tool, map_shell};
   std::sort(selected.begin(), selected.end());
   const std::array<double, 1> pressed{kPressed};
-  const core::RuntimeCollisionQueryRequest plain{pressed, 0, 50'000'000,
+  const core::RuntimeCollisionQueryRequest plain{pressed, 0, kQueryBudgetNs,
                                                  core::CollisionDistanceRequestMode::kNone, {}};
   const core::RuntimeCollisionQueryRequest depth{
-      pressed, 0, 50'000'000, core::CollisionDistanceRequestMode::kSelectedCollidingPairs,
+      pressed, 0, kQueryBudgetNs, core::CollisionDistanceRequestMode::kSelectedCollidingPairs,
       selected};
   const core::RuntimeCollisionQueryRequest all{
-      pressed, 0, 50'000'000, core::CollisionDistanceRequestMode::kAllActivePairs, {}};
+      pressed, 0, kQueryBudgetNs, core::CollisionDistanceRequestMode::kAllActivePairs, {}};
   for (const auto* request : {&plain, &depth, &all}) {
     ASSERT_EQ(engine->check_runtime(world, *request).engine_status,
               core::CollisionEngineStatus::kOk);
@@ -1095,14 +1100,14 @@ TEST(OccupancyRig, TheLeafCapIsTypedInBothEnginesAndTheNextGeometryIsStillMeasur
     // selected, its depth.
     const std::array<double, 1> lowered{kLowered};
     const auto capped = engine->check_runtime(
-        world, {lowered, 0, 50'000'000,
+        world, {lowered, 0, kQueryBudgetNs,
                 core::CollisionDistanceRequestMode::kSelectedCollidingPairs, selected});
     EXPECT_EQ(capped.status, core::RuntimeCollisionQueryStatus::kInconclusive);
     EXPECT_EQ(capped.failure_reason,
               core::RuntimeCollisionQueryFailureReason::kObservationCapacityExceeded);
     const std::vector<core::CollisionPairId> tool_only{map_tool};
     const auto measured = engine->check_runtime(
-        world, {lowered, 0, 50'000'000,
+        world, {lowered, 0, kQueryBudgetNs,
                 core::CollisionDistanceRequestMode::kSelectedCollidingPairs, tool_only});
     ASSERT_EQ(measured.failure_reason, core::RuntimeCollisionQueryFailureReason::kNone);
     const auto* tool = observation_of(measured, map_tool);
@@ -1136,7 +1141,7 @@ TEST(OccupancyRig, TheMapSitsAtTheCellOriginWhereverTheRobotStands) {
         validated.normalized_pairs.end();
     EXPECT_EQ(reported, in_cell);
     const auto tick = engine->check_runtime(
-        world, {pressed, 0, 50'000'000, core::CollisionDistanceRequestMode::kNone, {}});
+        world, {pressed, 0, kQueryBudgetNs, core::CollisionDistanceRequestMode::kNone, {}});
     EXPECT_EQ(observation_of(tick, arm_map) != nullptr, in_cell);
   }
 }
@@ -1236,7 +1241,7 @@ TEST(OccupancyRig, DistinctPinnedRevisionsStayCheckableWhileTheMapTurnsOver) {
       bool counted = false;
       do {
         const auto tick = tick_engine->check_runtime(
-            world, {pressed, 0, 50'000'000, core::CollisionDistanceRequestMode::kNone, {}});
+            world, {pressed, 0, kQueryBudgetNs, core::CollisionDistanceRequestMode::kNone, {}});
         if (tick.engine_status != core::CollisionEngineStatus::kOk ||
             !tick.occupancy_map_revision || *tick.occupancy_map_revision < newest) {
           failures.fetch_add(1, std::memory_order_relaxed);
@@ -1289,7 +1294,7 @@ TEST(OccupancyRig, ALoadMaskedViewIsWhatTheEngineChecks) {
   ASSERT_EQ(engine->prepare_runtime_snapshot(world),
             core::RuntimeCollisionQueryPrepareStatus::kReady);
   const std::array<double, 1> pressed{kPressed};
-  const core::RuntimeCollisionQueryRequest plain{pressed, 0, 50'000'000,
+  const core::RuntimeCollisionQueryRequest plain{pressed, 0, kQueryBudgetNs,
                                                  core::CollisionDistanceRequestMode::kNone, {}};
   auto tick = engine->check_runtime(world, plain);
   EXPECT_EQ(tick.status, core::RuntimeCollisionQueryStatus::kCollision);
@@ -1342,7 +1347,7 @@ TEST(OccupancyRig, AQueryTakesAndReleasesItsMapPinUnderTheSceneLock) {
     }
   };
   const std::array<double, 1> pressed{kPressed};
-  const core::RuntimeCollisionQueryRequest plain{pressed, 0, 50'000'000,
+  const core::RuntimeCollisionQueryRequest plain{pressed, 0, kQueryBudgetNs,
                                                  core::CollisionDistanceRequestMode::kNone, {}};
   EXPECT_EQ(engine->check_runtime(world, plain).status,
             core::RuntimeCollisionQueryStatus::kCollision);
@@ -1377,7 +1382,7 @@ TEST(OccupancyRig, OneEngineHoldsOneRevisionHoweverManyThreadsQueryIt) {
       bool counted = false;
       do {
         const auto tick = engine->check_runtime(
-            world, {pressed, 0, 50'000'000, core::CollisionDistanceRequestMode::kNone, {}});
+            world, {pressed, 0, kQueryBudgetNs, core::CollisionDistanceRequestMode::kNone, {}});
         // The engine may be busy with the immediate query (no evidence).
         if (tick.engine_status != core::CollisionEngineStatus::kOk &&
             tick.engine_status != core::CollisionEngineStatus::kTimeout)
@@ -1542,7 +1547,7 @@ core::CollisionResult check(ManyForgeCollisionEngine& engine,
 core::RuntimeCollisionQueryResultView check_runtime(ManyForgeCollisionEngine& engine,
                                                     const core::CollisionWorldSnapshot& snapshot) {
   return engine.check_runtime(
-      snapshot, {kPose, 0, 50'000'000, core::CollisionDistanceRequestMode::kNone, {}});
+      snapshot, {kPose, 0, kQueryBudgetNs, core::CollisionDistanceRequestMode::kNone, {}});
 }
 
 std::unique_ptr<ManyForgeCollisionEngine> fresh_engine(

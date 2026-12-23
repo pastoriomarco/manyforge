@@ -74,6 +74,20 @@ std::atomic<std::size_t> g_allocations{0U};
 [[gnu::noinline]] void operator delete[](void *p, std::align_val_t) noexcept { std::free(p); }
 [[gnu::noinline]] void operator delete(void *p, std::size_t, std::align_val_t) noexcept { std::free(p); }
 [[gnu::noinline]] void operator delete[](void *p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+// The nothrow forms too: the library takes its temporary buffers with them, and a
+// block must be freed by the allocator that gave it.
+[[gnu::noinline]] void *operator new(const std::size_t size, const std::nothrow_t &) noexcept {
+  try {
+    return operator new(size);
+  } catch (const std::bad_alloc &) {
+    return nullptr;
+  }
+}
+[[gnu::noinline]] void *operator new[](const std::size_t size, const std::nothrow_t &tag) noexcept {
+  return operator new(size, tag);
+}
+[[gnu::noinline]] void operator delete(void *block, const std::nothrow_t &) noexcept { operator delete(block); }
+[[gnu::noinline]] void operator delete[](void *block, const std::nothrow_t &) noexcept { operator delete(block); }
 
 namespace {
 

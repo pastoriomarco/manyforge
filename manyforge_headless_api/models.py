@@ -3793,6 +3793,17 @@ class ActivityErrorRequest(StrictRequest):
     reference: dict[str, Any] | None = None
     vendor_code: _ActivityText | None = None
 
+    @field_validator("cause")
+    @classmethod
+    def cause_is_named(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        """The cause's code, and its reason when it has one, are texts."""
+
+        if value is not None:
+            for name in ("code", "reason") if value.get("reason") is not None else ("code",):
+                if not isinstance(value.get(name), str) or not 0 < len(value[name]) <= 256:
+                    raise ValueError(f"cause.{name} must be a text of 1 to 256 characters")
+        return value
+
 
 _ResetText = Annotated[str, Field(min_length=1, max_length=256)]
 _ResetNumber = Annotated[int, Field(ge=1, le=9_007_199_254_740_991)]
@@ -3822,6 +3833,48 @@ class ProgramResetOutcomeRequest(StrictRequest):
     outcome: Literal["succeeded", "refused", "failed", "unknown"]
     error: ActivityErrorRequest | None = None
     reset: ProgramResetFactsRequest
+
+
+class CommandFactsRequest(StrictRequest):
+    """What a command of another surface was about, each when known."""
+
+    scenario_id: _ActivityText | None = None
+    path: Annotated[str, Field(min_length=1, max_length=4096)] | None = None
+    step: _ActivityText | None = None
+    apply_id: _ResetNumber | None = None
+    apply_generation: _ResetNumber | None = None
+    session_id: _ActivityText | None = None
+    method: _ActivityText | None = None
+    reason: _ActivityText | None = None
+
+
+class CommandOutcomeRequest(StrictRequest):
+    """`POST /api/execution/history/command-outcomes`: how one command that
+    Composer ran itself ended (`command_finished`). The error is there exactly
+    when it did not succeed."""
+
+    command: Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
+    outcome: Literal["succeeded", "refused", "failed", "unknown"]
+    error: ActivityErrorRequest | None = None
+    facts: CommandFactsRequest = Field(default_factory=CommandFactsRequest)
+
+    @model_validator(mode="after")
+    def error_matches_outcome(self) -> "CommandOutcomeRequest":
+        if (self.error is None) != (self.outcome == "succeeded"):
+            raise ValueError("a command carries its error exactly when it did not succeed")
+        return self
+
+
+class RequestRejectionsRequest(StrictRequest):
+    """`POST /api/execution/history/request-rejections`: the requests of one
+    client that Composer refused before any owner in one closed window."""
+
+    source: _ActivityText | None = None
+    # UTC nanoseconds as decimal text (above 2^53 - 1).
+    window_start_ns: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,18}$")]
+    window_end_ns: Annotated[str, Field(pattern=r"^[1-9][0-9]{0,18}$")]
+    count: Annotated[int, Field(ge=1, le=4_294_967_295)]
+    first_rejection: ActivityErrorRequest
 
 
 class ProgramNodeAttemptErrorRequest(StrictRequest):

@@ -4,6 +4,7 @@ caller every record may name (activity_history)."""
 from __future__ import annotations
 
 import asyncio
+import threading
 from typing import Any
 
 from fastapi.testclient import TestClient
@@ -18,6 +19,7 @@ from manyforge_headless_api.activity_history import (
     command_finished_record,
     component_action_record,
     io_output_record,
+    recorded_by_runner,
     runner_reply_outcome,
     unbind_request_caller,
     with_caller,
@@ -159,27 +161,61 @@ def _refuse(history: CommandHistory, *, source: str = "operator_ui",
     )
 
 
-def test_identical_refusals_are_counted_into_the_next_row() -> None:
-    core, clock = _Core(), _Clock()
-    history = CommandHistory(core, clock_ns=clock)
+class _Timer:
+    """The pending one-shot timers; ``fire`` runs the oldest."""
+
+    def __init__(self) -> None:
+        self.pending: list[tuple[float, Any]] = []
+
+    def __call__(self, delay_s: float, callback: Any) -> None:
+        self.pending.append((delay_s, callback))
+
+    def fire(self) -> None:
+        self.pending.pop(0)[1]()
+
+
+def test_a_run_of_identical_refusals_is_its_first_and_one_closing_row() -> None:
+    core, clock, timer = _Core(), _Clock(), _Timer()
+    history = CommandHistory(core, clock_ns=clock, timer=timer)
 
     assert _refuse(history) is True
-    clock.now += 1
-    assert _refuse(history) is False
-    clock.now += 1
-    assert _refuse(history) is False
+    assert timer.pending == []  # one refusal needs no closing row
+    for _ in range(500):
+        clock.now += 1_000_000
+        assert _refuse(history) is False
     # Another source and another code are not identical.
     assert _refuse(history, source="assistant") is True
     assert _refuse(history, code="command_not_allowed") is True
-    clock.now += COMMAND_REPEAT_WINDOW_NS
-    assert _refuse(history) is True
+    assert len(_commands(core)) == 3
+    assert len(timer.pending) == 1
 
-    rows = _commands(core)
-    assert [row["command"]["repeat_count"] for row in rows] == [1, 1, 1, 3]
-    assert rows[0]["caller"] == {
+    # Still going on when the timer fires: it waits for the rest of the window.
+    clock.now += COMMAND_REPEAT_WINDOW_NS - 1
+    timer.fire()
+    assert len(_commands(core)) == 3
+    clock.now += 1
+    timer.fire()
+    assert timer.pending == []
+    closing = _commands(core)[3]
+    assert closing["command"]["repeat_count"] == 500
+    assert closing["command"]["duration_ms"] == 500.0
+    assert closing["outcome"] == "refused"
+    assert closing["error"]["code"] == "control_freshness_expired"
+    assert closing["caller"] == {
         "transport": "http", "source_label": "operator_ui", "assurance": "unverified",
     }
-    assert rows[3]["command"]["repeat_count"] == 3
+    history.close()
+    assert len(_commands(core)) == 4
+
+
+def test_close_ends_an_open_run() -> None:
+    core, clock = _Core(), _Clock()
+    history = CommandHistory(core, clock_ns=clock, timer=_Timer())
+    _refuse(history)
+    _refuse(history)
+    history.close()
+    assert [row["command"]["repeat_count"] for row in _commands(core)] == [1, 1]
+    assert _commands(core)[1]["command"]["duration_ms"] == 0.0
 
 
 def test_refusals_from_another_client_address_are_not_counted_together() -> None:
@@ -201,25 +237,137 @@ def test_refusals_from_another_client_address_are_not_counted_together() -> None
     assert [row["caller"]["client_address"] for row in rows] == ["192.168.1.7", "192.168.1.8"]
 
 
-def test_another_answer_ends_a_run_of_identical_refusals() -> None:
+def test_a_success_ends_only_the_refusals_of_its_caller_and_subject() -> None:
     core, clock = _Core(), _Clock()
-    history = CommandHistory(core, clock_ns=clock)
-    _refuse(history)
-    _refuse(history)
-    history.finished("execute", "accepted", None, {}, {"transport": "http"})
-    # Written at once, with the refusal counted before the acceptance.
+    history = CommandHistory(core, clock_ns=clock, timer=_Timer())
+    operator = caller(transport="http", source_label="operator_ui")
+    for _ in range(3):
+        _refuse(history)
+    # Another client's, and the same client's for another Scenario: the run goes on.
+    history.finished("execute", "accepted", None, {}, {"transport": "mcp"})
+    history.finished("execute", "accepted", None, {"scenario_id": "b"}, operator)
+    assert _refuse(history) is False
+    history.finished("execute", "accepted", None, {}, operator)
     assert _refuse(history) is True
-    assert [row["outcome"] for row in _commands(core)] == ["refused", "accepted", "refused"]
+    # The run's end before the acceptance that ended it.
+    assert [(row["outcome"], row["command"]["repeat_count"]) for row in _commands(core)] == [
+        ("refused", 1), ("accepted", 1), ("accepted", 1), ("refused", 3), ("accepted", 1),
+        ("refused", 1),
+    ]
+
+
+def test_refusals_that_differ_in_why_or_for_what_are_not_counted_together() -> None:
+    core, clock = _Core(), _Clock()
+    history = CommandHistory(core, clock_ns=clock, timer=_Timer())
+    error = {"code": "apply_failed"}
+    different = [
+        (error, {}), ({**error, "reason": "stale"}, {}),
+        ({**error, "cause": {"code": "link_lost"}}, {}),
+        ({**error, "cause": {"code": "link_lost", "reason": "closed"}}, {}),
+        *((error, {name: "a"}) for name in (
+            "step", "path", "scenario_id", "session_id", "method", "component_id", "signal_id")),
+        (error, {"path": "b"}),
+    ]
+    for typed, facts in different:
+        assert history.finished("scenario_load", "refused", typed, facts) is True
+        assert history.finished("scenario_load", "refused", typed, facts) is False
+
+
+class _ReferenceCore(_Core):
+    """Gives each error without a reference its own, as the writer does."""
+
+    def record_activity(self, record: dict[str, Any]) -> dict[str, Any]:
+        super().record_activity(record)
+        if record["error"] is None or "reference" in record["error"]:
+            return {"recorded": True}
+        return {"recorded": True, "reference": {"writer_epoch": "e", "sequence": len(self.activity)}}
+
+
+def test_a_reference_is_only_given_to_the_error_its_row_keeps() -> None:
+    core, clock = _ReferenceCore(), _Clock()
+    history = CommandHistory(core, clock_ns=clock, timer=_Timer())
+
+    def refuse(line: int) -> Any:
+        carrier = HeadlessApiError("scenario_document_invalid", "")
+        history.finished("scenario_load", "refused",
+                         {"code": carrier.code, "details": {"line": line}}, {}, None, carrier)
+        return carrier.reference
+
+    first = {"writer_epoch": "e", "sequence": 1}
+    assert (refuse(1), refuse(1), refuse(2)) == (first, first, None)
+    history.close()
+    # The closing row's error is another one: the writer gives it its own.
+    assert "reference" not in _commands(core)[1]["error"]
+    history = CommandHistory(core, clock_ns=clock, timer=_Timer())
+    refuse(1), refuse(1)
+    history.close()
+    assert _commands(core)[3]["error"]["reference"] == {"writer_epoch": "e", "sequence": 3}
+
+
+def test_close_returns_after_the_rows_other_threads_took() -> None:
+    class SlowCore(_Core):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered, self.go = threading.Event(), threading.Event()
+
+        def record_activity(self, record: dict[str, Any]) -> dict[str, Any]:
+            if record["command"]["repeat_count"] == 2:
+                self.entered.set()
+                assert self.go.wait(5)
+            return super().record_activity(record)
+
+    core, clock, timer = SlowCore(), _Clock(), _Timer()
+    history = CommandHistory(core, clock_ns=clock, timer=timer)
+    for _ in range(3):
+        _refuse(history)
+    clock.now += COMMAND_REPEAT_WINDOW_NS
+    quiet = threading.Thread(target=timer.fire)
+    quiet.start()
+    assert core.entered.wait(5)
+    closing = threading.Thread(target=history.close)
+    closing.start()
+    closing.join(0.05)
+    assert closing.is_alive()
+    # A request answered meanwhile does not wait.
+    assert _refuse(history) is True
+    core.go.set()
+    closing.join(5)
+    quiet.join(5)
     assert [row["command"]["repeat_count"] for row in _commands(core)] == [1, 1, 2]
+    # Nothing is counted once closed: every row is written at its answer.
+    assert _refuse(history) is True
+
+
+def test_a_record_the_core_failed_on_is_not_sent_again() -> None:
+    class FailingCore(_Core):
+        def record_activity(self, record: dict[str, Any]) -> dict[str, Any]:
+            super().record_activity(record)
+            raise RuntimeError
+
+    core = FailingCore()
+    assert CommandHistory(core).finished(
+        "execute", "refused", {"code": "x", "details": {"a": 1}}) is False
+    assert len(core.activity) == 1
+
+
+def test_refusals_for_another_target_are_not_counted_together() -> None:
+    core, clock = _Core(), _Clock()
+    history = CommandHistory(core, clock_ns=clock, timer=_Timer())
+    for key in ("speed", "speed", "count"):
+        history.finished("blackboard_write", "refused", {"code": "cell_latched"}, {"key": key})
+    assert [row["command"]["key"] for row in _commands(core)] == ["speed", "count"]
 
 
 def test_the_counted_refusal_runs_are_bounded() -> None:
     core, clock = _Core(), _Clock()
-    history = CommandHistory(core, clock_ns=clock)
+    history = CommandHistory(core, clock_ns=clock, timer=_Timer())
+    _refuse(history, source="source.0")
+    _refuse(history, source="source.0")
     for index in range(MAXIMUM_COUNTED_REFUSALS + 5):
-        _refuse(history, source=f"source.{index}")
-    assert len(history._refusals) == MAXIMUM_COUNTED_REFUSALS
-    # The oldest run was forgotten: its next refusal is written at once.
+        _refuse(history, source=f"other.{index}")
+    assert len(history._runs) == MAXIMUM_COUNTED_REFUSALS
+    # The oldest run was ended with its count: its next refusal is written.
+    assert sum(row["command"].get("duration_ms") is not None for row in _commands(core)) == 1
     assert _refuse(history, source="source.0") is True
 
 
@@ -543,7 +691,7 @@ def _scale(history: CommandHistory, scale: float, *, source: str = "operator_ui"
 
 def test_accepted_runtime_scale_changes_are_counted_per_source_and_transport() -> None:
     core, clock = _Core(), _Clock()
-    history = CommandHistory(core, clock_ns=clock)
+    history = CommandHistory(core, clock_ns=clock, timer=_Timer())
 
     assert _scale(history, 0.5) is True
     clock.now += 1
@@ -563,12 +711,10 @@ def test_accepted_runtime_scale_changes_are_counted_per_source_and_transport() -
     assert _scale(history, 0.2) is True
 
     rows = [row for row in _commands(core) if row["outcome"] == "accepted"]
-    assert len(rows) == 4
     assert [(row["command"]["repeat_count"], row["command"]["scale"]) for row in rows] == [
-        (1, 0.5), (1, 0.9), (1, 0.8), (3, 0.2),
+        (1, 0.5), (1, 0.9), (1, 0.8), (2, 0.3), (1, 0.2),
     ]
     assert rows[3]["error"] is None
-    assert rows[3]["command"]["repeat_count"] == 3
 
 
 def test_an_accepted_websocket_runtime_scale_is_recorded_with_its_scale() -> None:
@@ -732,6 +878,12 @@ def test_a_runner_row_end_gives_its_typed_error_whole() -> None:
     error = {"code": "program_cycle_recovery_required", "reason": "stale", "details": {"x": 1},
              "producer": "program_runner", "cause": {"code": "cause_code"}}
     assert runner_reply_outcome(_runner_reply(None)) == ("accepted", None)
+    # The runner records a command it accepted that later failed; Headless
+    # records its answers only.
+    ended = _runner_reply({"outcome": "failed", "error": error, "finished_at_ns": "2"})["command"]
+    assert recorded_by_runner(ended) is True
+    assert recorded_by_runner({**ended, "accepted_at_ns": None}) is False
+    assert recorded_by_runner(_runner_reply(None)["command"]) is False
     assert runner_reply_outcome(_runner_reply(
         {"outcome": "succeeded", "error": None, "finished_at_ns": "2"})) == ("succeeded", None)
     assert runner_reply_outcome(_runner_reply(

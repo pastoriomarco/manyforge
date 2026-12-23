@@ -152,6 +152,10 @@ table P4RunFinishedFacts {
   rule_id:string (omittable);
   component_id:string (omittable);
   node_instance_id:string (omittable);
+  /// The run's Program ticks that took longer than their budget and the
+  /// longest one; both absent when none did.
+  late_ticks:ulong = null (omittable);
+  longest_tick_ms:double = null (omittable);
 }
 
 // An audit event's facts: {event_revision, ...the audit entry's facts}
@@ -238,7 +242,8 @@ table P4RunEvent {
   occurred_at_ns:string (required);
   occurred_at_utc_ns:long;
   /// program_run_finished of a failed run only (its typed error, producer
-  /// cleared, cycle_owner.cpp:1757-1761; OD-511 (c)).
+  /// cleared, cycle_owner.cpp:1757-1761; OD-511 (c)); blend_not_possible: the
+  /// joined path's refusal, or why the next motion could not be planned.
   error:LinkError (nullable);
   /// JSON: `event` (a member of the JSON only, beside `facts`) is the value's
   /// name, `facts` its table: today's stored run-event row (OD-470 (be) 107).
@@ -372,6 +377,37 @@ table P4ResetOutcomeRecord {
   /// P4ResetError {code, message} and its unmarked 2 KiB cut
   /// (history_records.cpp:807-810; OD-516 (3.2)).
   error:LinkError (omittable);
+  /// Who asked: the Reset command's key and source.
+  request_key:string (omittable);
+  source_label:string (omittable);
+}
+
+/// `manyforge.program_command_finished.v1`: a command or a stored-value change
+/// of the Program engine that no other record carries: a command accepted and
+/// later ended with an error, stored values dropped, stored values not saved.
+/// The Manager stores it as a `command_finished` row.
+table P4CommandFinished {
+  /// The command's P1 name, or `stored_values_dropped`, `stored_values_save`.
+  command:string (required, capacity: "identity");
+  outcome:P4ResetOutcome;
+  /// Exactly when it did not succeed.
+  error:LinkError (omittable);
+  request_key:string (omittable);
+  source_label:string (omittable);
+  program_run_id:ulong = null (omittable);
+  node_instance_id:string (omittable);
+  key:string (omittable);
+  /// The keys concerned, separated by ", ", cut at 1 KiB; `key_count` counts all.
+  keys:string (omittable);
+  key_count:ulong = null (omittable);
+  reason:string (omittable);
+  /// The file writes that failed until the stored values were saved again.
+  failed_writes:ulong = null (omittable);
+  /// How many ends this record stands for (the same command, outcome, error
+  /// and source); from 1.
+  repeat_count:ulong;
+  /// How long the repeats, or the failed saves, lasted.
+  duration_ms:double = null (omittable);
 }
 
 /// One Program value key that held text in a run and the largest text the run
@@ -404,7 +440,8 @@ union P4Record {
   node_counts:P4NodeCounts (json: "manyforge.program_node_counts.v1"),
   flight_recorder:P4FlightRecorder (json: "manyforge.program_flight_recorder.v1"),
   reset_outcome:P4ResetOutcomeRecord (json: "manyforge.program_reset_outcome.v1"),
-  run_text_sizes:P4RunTextSizes (json: "manyforge.program_run_text_sizes.v1")
+  run_text_sizes:P4RunTextSizes (json: "manyforge.program_run_text_sizes.v1"),
+  command_finished:P4CommandFinished (json: "manyforge.program_command_finished.v1")
 }
 
 table P4RecordFrame {

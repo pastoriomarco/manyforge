@@ -876,6 +876,33 @@ std::optional<core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::RetireRun
   }
 }
 
+std::optional<core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::ReleaseManualOperations(
+    const core::PublicRequestContextDTO &context, const std::stop_token stop) noexcept {
+  try {
+    auto &kernel = surface_.StableKernel();
+    const auto releasing = kernel.release_ended_manual_operations(context);
+    if (!releasing.ok()) return releasing.error();
+    for (const auto &operation_id : releasing.value()) {
+      auto seen = core::execution_event_change_signal().Generation();
+      while (!stop.stop_requested()) {
+        const auto released = kernel.manual_operation_released(operation_id);
+        if (!released.ok()) return released.error();
+        if (released.value()) break;
+        // The generation was captured before the read: an end that races the
+        // read cannot lose its wake-up.
+        WaitForChange(seen, stop);
+      }
+      if (stop.stop_requested())
+        return core::MakeError("execution_owner_connection_lost", core::ErrorReason::closed_here);
+    }
+    return std::nullopt;
+  } catch (const std::exception &error) {
+    return ExecutionCommandExceptionError(error);
+  } catch (...) {
+    return core::MakeError("internal_error");
+  }
+}
+
 std::variant<std::uint64_t, core::ErrorDTO> ExecutionCommandSurface::EngineHostPort::RegisterRuleWatch(
     const std::uint64_t program_run_id, const std::string_view rule_id, const core::IoGlobalRuleState expected,
     const bool not_equal, const bool edge) noexcept {

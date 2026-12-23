@@ -82,6 +82,18 @@ def test_faults_are_passed_without_their_times_details_and_simulators() -> None:
     assert changes == [None]  # A changed alarm wakes the control state.
 
 
+def test_an_estop_is_passed_with_its_component_and_never_a_simulators() -> None:
+    core = _RecordingCore()
+    stop = {"code": "estop", "vendor_code": "C2", "since_ns": 5, "since_utc_ns": "6"}
+    _pump(core)._observe_component_faults({"component_states": [  # noqa: SLF001
+        {**_state("lite6"), "stop": stop},
+        {**_state("isaac", capabilities=["sim_reset"]), "stop": stop},
+    ]})
+    [[robot, simulator]] = core.component_states
+    assert robot["stop"] == {"code": "estop", "vendor_code": "C2"}
+    assert "stop" not in simulator
+
+
 def test_a_model_without_faults_is_passed_as_an_empty_list() -> None:
     core = _RecordingCore()
     pump = _pump(core)

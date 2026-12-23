@@ -2,9 +2,10 @@
  * Opens a surface's own settings without sharing their state: each surface
  * listens for its own name and opens its panel. "program" is the Program
  * settings, which include how the tree editor draws the Program; "robot" is
- * the viewer's Robot Control panel (a Components page links to it).
+ * the viewer's Robot Control panel (a Components page links to it);
+ * "robot-recovery" points the open Robot Control panel at Reset operation.
  */
-export type SettingsSurface = 'viewer' | 'program' | 'robot';
+export type SettingsSurface = 'viewer' | 'program' | 'robot' | 'robot-recovery';
 
 const OPEN_SETTINGS_EVENT = 'manyforge:open-settings';
 

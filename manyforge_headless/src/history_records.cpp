@@ -9,6 +9,7 @@
 #include "manyforge_headless/operator_alarm_owner.hpp"
 
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_link_schema/l2_generated.h>
 #include <manyforge_link_schema/p4_generated.h>
 #include <manyforge_link_schema/external_text.hpp>
 #include <manyforge_link_schema/link_catalog.generated.hpp>
@@ -683,17 +684,14 @@ HistorianEvent StampedActivityEvent(CanonicalValue record,
                 code, "attempt.ended_by", core::ProblemKind::unsupported);
       }
     } else {
-      const std::set<std::string> operations{
-          "add_object",
-          "upsert_object",
-          "remove_object",
-          "update_object_pose",
-          "attach_carried_object",
-          "detach_carried_object",
-          "detach_carried_object_at_current_pose",
-          "set_collision_policy"};
-      Require(operations.contains(subject), code,
-              "subject", core::ProblemKind::unsupported);
+      // Every scene operation of the schema, by its name there.
+      const auto &operations = link::EnumValuesSceneOperation();
+      Require(std::any_of(std::begin(operations), std::end(operations),
+                          [&](const auto operation) {
+                            return operation != link::SceneOperation::NONE &&
+                                   subject == link::EnumNameSceneOperation(operation);
+                          }),
+              code, "subject", core::ProblemKind::unsupported);
       // The object, the caller, the time it took and the committed revision.
       // From the Manager's stream also the Manager start and the change's
       // sequence in it (OD-400); null for a failure that never reached it.
@@ -841,7 +839,9 @@ HistorianEvent StampedActivityEvent(CanonicalValue record,
   // A node attempt carries its error only when it failed or was interrupted
   // (a Stop or a preemption is no error), or its cause when it was not
   // started (OD-440).
-  Require(has_error == (node_attempt
+  // A blend miss carries one exactly when an error caused it.
+  Require((run_event && subject == "blend_not_possible") ||
+          has_error == (node_attempt
                             ? outcome == "failed" || outcome == "interrupted" ||
                                   outcome == "not_started"
                         : run_event ? outcome == "failed"
@@ -893,7 +893,9 @@ HistorianEvent StampedActivityEvent(CanonicalValue record,
       : records_lost     ? std::string(subject.starts_with("program_runner")
                                            ? "manyforge.program_runner"
                                            : "manyforge.headless")
-      : command_finished ? std::string("manyforge.headless")
+      : command_finished ? std::string(now_owner.starts_with("program_runner")
+                                           ? "manyforge.program_runner"
+                                           : "manyforge.headless")
                          : std::string("manyforge.io"),
       component_action ? "component_action_finished"
       : program_reset  ? "program_reset_finished"
@@ -1361,12 +1363,38 @@ constexpr Names<6> kRunEventReads = {"outcome", "error", "facts", "program_run_i
 enum LossRead : std::size_t { kLossCount, kLossFirst, kLossLast };
 constexpr Names<3> kLossReads = {"count", "first_lost_utc_ns", "last_lost_utc_ns"};
 
-enum ResetRead : std::size_t { kResetOutcome, kResetError };
-constexpr Names<2> kResetReads = {"outcome", "error"};
+enum ResetRead : std::size_t { kResetOutcome, kResetError, kResetRequestKey, kResetSourceLabel };
+constexpr Names<4> kResetReads = {"outcome", "error", "request_key", "source_label"};
 constexpr Names<9> kResetFactReads = {
     "reload_initial_scene", "reset_robot_position", "reset_stored_values",
     "program_run_id", "program_revision", "applied_record_digest",
     "scene_revision_id", "scene_content_hash", "cause_code"};
+
+/// P4CommandFinished: the record's members, then the command's facts, each only
+/// when present.
+enum CommandRead : std::size_t {
+  kCommandName, kCommandOutcome, kCommandError, kCommandRequestKey, kCommandSourceLabel,
+  kCommandFactFirst
+};
+constexpr Names<14> kCommandReads = {
+    "command", "outcome", "error", "request_key", "source_label",
+    "program_run_id", "node_instance_id", "key", "keys", "key_count", "reason",
+    "failed_writes", "repeat_count", "duration_ms"};
+
+/// `record` with its caller, when the engine named one.
+CanonicalValue WithCaller(CanonicalValue record, const std::optional<CanonicalValue> &request_key,
+                          const std::optional<CanonicalValue> &source_label) {
+  Object caller;
+  const auto add = [&caller](const std::string_view name, const std::optional<CanonicalValue> &value) {
+    if (value && value->is_string() && !value->as_string().empty())
+      caller.emplace_back(name, CanonicalValue(std::string(
+                                    link::CutToCeiling(value->as_string(), kCallerTextBytes).text)));
+  };
+  add("request_key", request_key);
+  add("source_label", source_label);
+  if (caller.empty()) return record;
+  return With(std::move(record), "caller", CanonicalValue(std::move(caller)));
+}
 
 CanonicalValue NodeAttemptRecord(Reads<kAttemptReads.size()> m) {
   const auto outcome = Str(MemberOrNull(m[kAttemptOutcome]));
@@ -1385,8 +1413,11 @@ CanonicalValue NodeAttemptRecord(Reads<kAttemptReads.size()> m) {
 CanonicalValue RunEventRecord(std::optional<CanonicalValue> event_member, Reads<kRunEventReads.size()> m) {
   const auto event = Str(MemberOrNull(event_member));
   const auto outcome = Str(MemberOrNull(m[kRunOutcome]));
-  const auto typed = outcome == "failed" ? Error(MemberOrNull(m[kRunError]))
-                                         : CanonicalValue(nullptr);
+  // A failed run's error; a blend miss's, when an error caused it.
+  auto error = MemberOrNull(m[kRunError]);
+  const auto typed = outcome == "failed" || (event == "blend_not_possible" && !error.is_null())
+                         ? Error(std::move(error))
+                         : CanonicalValue(nullptr);
   const auto facts_value = MemberOrNull(m[kRunFacts]);
   const auto facts = facts_value.is_object() ? facts_value.as_object() : Object{};
   Object caller;
@@ -1434,8 +1465,24 @@ CanonicalValue ProgramResetRecord(Reads<kResetReads.size()> m, Reads<kResetFactR
   Object facts;
   for (std::size_t i = 0; i < kResetFactReads.size(); ++i)
     facts.emplace_back(kResetFactReads[i], MemberOrNull(reset[i]));
-  return With(Record("program_reset", "program_reset", outcome, typed),
-              "reset", CanonicalValue(std::move(facts)));
+  return WithCaller(With(Record("program_reset", "program_reset", outcome, typed),
+                         "reset", CanonicalValue(std::move(facts))),
+                    m[kResetRequestKey], m[kResetSourceLabel]);
+}
+
+CanonicalValue CommandFinishedRecord(const link::P4CommandFinished &body) {
+  static const int kTable = link::schema_json::TableIndex("P4CommandFinished");
+  static const auto kFields = FieldsOf(kTable, kCommandReads);
+  auto m = TypedReads(body, kTable, kFields);
+  const auto outcome = Str(MemberOrNull(m[kCommandOutcome]));
+  const auto typed = outcome == "succeeded" ? CanonicalValue(nullptr)
+                                            : Error(MemberOrNull(m[kCommandError]));
+  Object facts;
+  for (std::size_t i = kCommandFactFirst; i < kCommandReads.size(); ++i)
+    if (m[i]) facts.emplace_back(kCommandReads[i], std::move(*m[i]));
+  return WithCaller(With(Record("command_finished", Str(MemberOrNull(m[kCommandName])), outcome, typed),
+                         "command", CanonicalValue(std::move(facts))),
+                    m[kCommandRequestKey], m[kCommandSourceLabel]);
 }
 
 }  // namespace
@@ -1546,6 +1593,10 @@ std::vector<HistorianEvent> ProgramRecordEvents(
   }
   if (kind == link::P4Record::reset_outcome) {
     attempt(ProgramResetActivityRecord(*frame.record_as_reset_outcome()));
+    return events;
+  }
+  if (kind == link::P4Record::command_finished) {
+    attempt(CommandFinishedRecord(*frame.record_as_command_finished()));
     return events;
   }
   // Today's record JSON (its own `schema_version`, the union tag, included),

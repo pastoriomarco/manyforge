@@ -823,6 +823,7 @@ TEST(SqliteOperationJournalTest,
       ResolvedJointGoalDTO{{}, {"joint1"}, {0.75}}};
   diagnostics.front().planner_start_state = planner_start;
   diagnostics.front().planning_attempt_index = 2U;
+  diagnostics.front().replan_error = MakeError("validation_collision");
   auto incorrect = diagnostics;
   incorrect.front().admitted_tcp_linear_speed_mps = 0.12;
   EXPECT_FALSE(Observe(journal, state, nullptr,
@@ -848,6 +849,7 @@ TEST(SqliteOperationJournalTest,
       ModelInstanceId("fixture"), FrameRoleId("top"), "fixture_top", ModelRevision("r1")};
   minimal.front().planner_start_state.reset();
   minimal.front().planning_attempt_index.reset();
+  minimal.front().replan_error.reset();
   minimal.front().trajectory_metrics.peak_abs_joint_acceleration_rad_s2.clear();
   minimal.front().trajectory_metrics.peak_tcp_linear_speed_mps.reset();
   minimal.front().trajectory_metrics.peak_tcp_linear_speed_frame.reset();
@@ -897,10 +899,12 @@ TEST(SqliteOperationJournalTest,
                          "{\"kind\":\"linear\",\"value\":0.125}]}"),
             std::string::npos);
   EXPECT_NE(payload.find("\"planning_attempt_index\":2"), std::string::npos);
+  EXPECT_NE(payload.find("\"replan_error\":{\"code\":\"validation_collision\""), std::string::npos);
   const auto& minimal_payload = page.value().events[2].payload_json;
   EXPECT_EQ(minimal_payload.find("goal_base_frame"), std::string::npos);
   EXPECT_EQ(minimal_payload.find("planner_start_state"), std::string::npos);
   EXPECT_EQ(minimal_payload.find("planning_attempt_index"), std::string::npos);
+  EXPECT_EQ(minimal_payload.find("replan_error"), std::string::npos);
   EXPECT_NE(page.value().events[3].payload_json.find(
                 "\"goal_base_frame\":{\"base_frame\":{\"id\":null,\"pose\":null,"
                 "\"type\":\"cell_frame\"},\"motion\":"),
@@ -1909,6 +1913,38 @@ TEST(SqliteOperationJournalTest, IoAnomalyRecordIsANonOperationRowHoldingItsErro
             event.payload_json);
 }
 
+TEST(SqliteOperationJournalTest, CellLatchRowsSayWhatLatchedTheCellAndForHowLong) {
+  ScopedTemporaryDirectory directory;
+  SqliteOperationJournal journal(directory.path() / "latch.sqlite3", CellId("cell.test"), 8U);
+  ASSERT_TRUE(journal.BeginStart(kJournalStartId, 0, 8U).ok());
+  JournalCellLatchChanged change{true,
+                                 {{"robot", CellLatchCauseKind::kStop, "estop"},
+                                  {"plc", CellLatchCauseKind::kOffline, std::nullopt}},
+                                 9,
+                                 std::nullopt};
+  ASSERT_TRUE(WriteOne(journal, change).ok());
+  change.latched = false;
+  EXPECT_FALSE(WriteOne(journal, change).ok());  // cleared, without its duration
+  change.occurred_at_ns = 20;
+  change.duration_ns = 11;
+  ASSERT_TRUE(WriteOne(journal, change).ok());
+  const auto events = journal.ReadOperationalEvents(0U);
+  ASSERT_TRUE(events.ok());
+  ASSERT_EQ(events.value().events.size(), 2U);
+  EXPECT_EQ(events.value().events[0].record_kind, "cell_latch_changed");
+  EXPECT_FALSE(events.value().events[0].operation_id);
+  constexpr std::string_view kCauses =
+      R"("causes":[{"code":"estop","component_id":"robot","kind":"stop"},)"
+      R"({"code":null,"component_id":"plc","kind":"offline"}])";
+  const std::string head = R"({"api_version":"manyforge.cell_latch_changed.v1",)" + std::string(kCauses);
+  EXPECT_EQ(events.value().events[0].payload_json, head + R"(,"duration_ns":null,"latched":true})");
+  EXPECT_EQ(events.value().events[1].payload_json, head + R"(,"duration_ns":11,"latched":false})");
+  change.more_causes = 3U;
+  ASSERT_TRUE(WriteOne(journal, change).ok());
+  EXPECT_EQ(journal.ReadOperationalEvents(0U).value().events[2].payload_json,
+            head + R"(,"duration_ns":11,"latched":false,"more_causes":3})");
+}
+
 // OD-579 (10): the real anomaly errors (the `io_signal` details arm: count,
 // written / read_back, seq_expected / seq_received, nanosecond spans beyond
 // 2^53) of each of the three anomaly codes are stored whole and the row reads
@@ -2519,6 +2555,40 @@ TEST(SqliteOperationJournalTest, StopEventRowsCarryTheStopEventPayload) {
   EXPECT_EQ(covered.front().find_object_member("phase")->as_string(), "stopped");
   EXPECT_EQ(covered.front().find_object_member("containing_stage_index")->as_number(), 0.0);
   EXPECT_EQ(covered.front().find_object_member("containing_stage_kind")->as_string(), "nominal");
+}
+
+// A Stop's deviation is stored and read back by the reader the execution host
+// uses for its event payloads, byte for byte; a row without one still reads.
+TEST(SqliteOperationJournalTest, StopEventDeviationRoundTripsThroughTheSchemaReader) {
+  namespace ci = manyforge::content_identity;
+  namespace schema = manyforge::link::schema_json;
+  ScopedTemporaryDirectory temporary;
+  SqliteOperationJournal journal(temporary.path() / "stop-deviation.sqlite3", CellId("cell.1"), 8U);
+  ASSERT_TRUE(journal.BeginStart(kJournalStartId, 1, 8U).ok());
+  const auto plain = CompletedStopEvent(AcceptedStopEvent(1U, 100), 250);
+  auto deviating = CompletedStopEvent(AcceptedStopEvent(2U, 300), 450);
+  auto error = MakeError("motion_interrupt_backend_stop_failed",
+                         ErrorReason::controlled_stop_planner_failed);
+  SetCause(error, MakeError("motion_interrupt_backend_stop_failed",
+                            ErrorReason::soft_on_path_retimer_not_dispatchable));
+  auto deviation = std::make_shared<StopDeviation>();
+  deviation->failed_stages.push_back({0U, StopEscalationStageKind::kNominal, std::move(error)});
+  deviating.covered.front().deviation = std::move(deviation);
+  ASSERT_TRUE(StopCompleted(journal, plain).ok());
+  ASSERT_TRUE(StopCompleted(journal, deviating).ok());
+  const auto page = journal.ReadOperationalEvents(0U);
+  ASSERT_TRUE(page.ok()) << ErrorJson(page.error());
+  ASSERT_EQ(page.value().events.size(), 2U);
+  const auto table = schema::TableIndex("HistStopEventV1Completed");
+  for (std::size_t index = 0U; index < 2U; ++index) {
+    const auto& payload = page.value().events[index].payload_json;
+    EXPECT_EQ(payload.find("\"deviation\"") != std::string::npos, index == 1U);
+    flatbuffers::FlatBufferBuilder builder;
+    ASSERT_NO_THROW(builder.Finish(
+        schema::FromCanonicalValue(builder, table, ci::parse_canonical_json(payload))));
+    const auto* parsed = flatbuffers::GetRoot<flatbuffers::Table>(builder.GetBufferPointer());
+    EXPECT_EQ(schema::CanonicalJson(parsed, table), payload);
+  }
 }
 
 // Build spec section 6 ("Kernel journal Stop rows"): after every Stop row the

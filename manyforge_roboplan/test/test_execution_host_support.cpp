@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "../src/execution_motion_target_limits_internal.hpp"
+#include "fake_host_error_history.hpp"
 
 #include <manyforge_core/runtime_collision_monitor.hpp>
 #include <manyforge_roboplan/execution_host_support.hpp>
@@ -705,6 +706,33 @@ TEST(NativeSchedulerTest,
   EXPECT_EQ(output.find("manyforge_fault"), first) << output;
   EXPECT_EQ(output.find("manyforge_fault", first + line.size()), std::string::npos)
       << output;
+}
+
+TEST(NativeSchedulerTest, ALanesFirstCallbackExceptionIsReportedWholeOnce) {
+  testing_support::ScopedHostErrorHistory history;
+  SimpleScheduler scheduler;
+  scheduler.set_safety_path_fault_sink([](std::string_view) {});
+  std::atomic<unsigned> thrown{0U};
+  for (unsigned index = 0U; index < 3U; ++index)
+    scheduler.schedule(0, [&] {
+      thrown.fetch_add(1U);
+      throw std::runtime_error("tick failed: no joint state");
+    }, SchedulerPriority::RuntimeSafety);
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (thrown.load() < 3U && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  EXPECT_EQ(thrown.load(), 3U);
+  scheduler.drain(SchedulerPriority::RuntimeSafety);
+  while (history->reports().empty() && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  const auto reports = history->reports();
+  ASSERT_EQ(reports.size(), 1U);
+  EXPECT_EQ(reports.front().error.code, "internal_error");
+  EXPECT_EQ(reports.front().key, "scheduler_lane:runtime_safety");
+  ASSERT_NE(reports.front().error.cause, nullptr);
+  ASSERT_NE(reports.front().error.cause->external_text, nullptr);
+  EXPECT_EQ(reports.front().error.cause->external_text->text, "tick failed: no joint state");
+  scheduler.set_safety_path_fault_sink({});
 }
 
 TEST(NativeSchedulerTest, DrainWaitsForDequeuedRuntimeSafetyCallback) {

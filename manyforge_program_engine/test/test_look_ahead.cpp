@@ -49,6 +49,20 @@ thread_local bool g_counting = false;
 [[gnu::noinline]] void operator delete[](void *block) noexcept { std::free(block); }
 [[gnu::noinline]] void operator delete(void *block, std::size_t) noexcept { std::free(block); }
 [[gnu::noinline]] void operator delete[](void *block, std::size_t) noexcept { std::free(block); }
+// The nothrow forms too: the library takes its temporary buffers with them, and a
+// block must be freed by the allocator that gave it.
+[[gnu::noinline]] void *operator new(const std::size_t size, const std::nothrow_t &) noexcept {
+  try {
+    return operator new(size);
+  } catch (const std::bad_alloc &) {
+    return nullptr;
+  }
+}
+[[gnu::noinline]] void *operator new[](const std::size_t size, const std::nothrow_t &tag) noexcept {
+  return operator new(size, tag);
+}
+[[gnu::noinline]] void operator delete(void *block, const std::nothrow_t &) noexcept { operator delete(block); }
+[[gnu::noinline]] void operator delete[](void *block, const std::nothrow_t &) noexcept { operator delete(block); }
 
 namespace manyforge::program_engine::test {
 namespace {
@@ -1499,6 +1513,59 @@ TEST(MotionBlend, UnavailableJoinCarriesItsFailingCheckToTheMarkAndHistory) {
   EXPECT_EQ(Member(facts, "join_measured"), CanonicalValue(0.29));
   EXPECT_EQ(Member(facts, "join_allowed"), CanonicalValue(0.196));
   EXPECT_EQ(Member(facts, "error_reason"), Text("tcp_linear_speed_limit_exceeded"));
+}
+
+// A joined path in collision names what collided: the refusal whole, on A's
+// mark and in its History record.
+TEST(MotionBlend, ACollidingJoinKeepsItsErrorForTheMarkAndHistory) {
+  history_test::HistoryCapture captured;
+  FakeClock clock;
+  RecordingLog log;
+  HistoryRecorder history(captured, clock, [] { return std::int64_t{1'700'000'000'000'000'000}; },
+                          log, "0123456789abcdef");
+  SequenceRig rig(2, true, 0.04, false, &history);
+  rig.PublishScene(1);
+  rig.AcceptFirst();
+  rig.FirstAssessment();
+  ASSERT_EQ(rig.Requests("prepare").size(), 1U);
+  rig.Ready(rig.Requests("prepare").front()->request_id, false, link::P2BlendReasonCode::joined_path_in_collision,
+            std::nullopt, Obj({{"code", Text("validation_collision")}, {"details", Obj({})}, {"producer", Text("kernel")}}));
+  rig.EndMotion(rig.Submit("m1"), "target_submit");
+  const auto marks = Member(rig.owner->StatusObject(), "motion_marks").as_object();
+  EXPECT_EQ(Member(Member(LastBlend(marks, "m1"), "error").as_object(), "code"), Text("validation_collision"));
+  const auto misses = BlendMisses(captured);
+  ASSERT_EQ(misses.size(), 1U);
+  EXPECT_EQ(Member(Member(misses.front()->as_object(), "facts").as_object(), "reason"),
+            Text("joined_path_in_collision"));
+  EXPECT_EQ(Member(Member(misses.front()->as_object(), "error").as_object(), "code"), Text("validation_collision"));
+}
+
+// B could not be planned: A's exact end says so with the planner's error, not
+// that B was late.
+TEST(MotionBlend, AFailedPreparationIsTheMissesReasonWithItsError) {
+  history_test::HistoryCapture captured;
+  FakeClock clock;
+  RecordingLog log;
+  HistoryRecorder history(captured, clock, [] { return std::int64_t{1'700'000'000'000'000'000}; },
+                          log, "0123456789abcdef");
+  SequenceRig rig(2, true, 0.04, false, &history);
+  rig.PublishScene(1);
+  rig.AcceptFirst();
+  rig.FirstAssessment();
+  ASSERT_EQ(rig.Requests("prepare").size(), 1U);
+  const auto prepare = rig.Requests("prepare").front()->request_id;
+  Deliver(rig.engine.loop, CompleteResultFrame(
+      LinkId::kExecutionHost, prepare, "target_prepare",
+      Object{{"preparation_id", Int(prepare)}, {"status", Text("failed")}, {"joined_path_ready", CanonicalValue(false)},
+             {"error", Obj({{"code", Text("planning_failed")}, {"details", Obj({})}, {"producer", Text("kernel")}})}}));
+  rig.engine.Settle();
+  rig.EndMotion(rig.Submit("m1"), "target_submit");
+  const auto marks = Member(rig.owner->StatusObject(), "motion_marks").as_object();
+  EXPECT_EQ(Member(LastBlendReason(marks, "m1"), "code"), Text("preparation_failed"));
+  const auto misses = BlendMisses(captured);
+  ASSERT_EQ(misses.size(), 1U);
+  EXPECT_EQ(Member(Member(misses.front()->as_object(), "facts").as_object(), "reason"), Text("preparation_failed"));
+  EXPECT_EQ(Member(Member(misses.front()->as_object(), "error").as_object(), "code"), Text("planning_failed"));
 }
 
 TEST(MotionBlend, F10DisarmsOnceAndNotStartedLeavesAnOrdinaryStart) {

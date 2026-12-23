@@ -263,6 +263,26 @@ public:
   /// The host's signal recorder, when the test reads its Stop rows.
   std::shared_ptr<SignalRecorder> recorder_;
 
+  /// The automatic cancels every adapter of this rig reported.
+  struct CancelReports {
+    struct Row {
+      ErrorDTO error;
+      LogSeverity severity;
+      std::optional<ErrorDTO> source;
+    };
+    std::mutex mutex;
+    std::vector<Row> rows;
+    std::size_t size() {
+      std::lock_guard lock(mutex);
+      return rows.size();
+    }
+    Row at(std::size_t index) {
+      std::lock_guard lock(mutex);
+      return rows.at(index);
+    }
+  };
+  const std::shared_ptr<CancelReports> cancel_reports = std::make_shared<CancelReports>();
+
   explicit Rig(bool two_bindings = false, bool scheduled_replacement = false,
                ExecutionGoalTolerancePolicy goal_tolerance_policy =
                    ExecutionGoalTolerancePolicy::kErased,
@@ -396,6 +416,11 @@ public:
     config.lane_facts.has_measured_velocity = true;
     config.lane_facts.controller_update_rate_hz = 100;
     config.lane_facts.goal_tolerance_policy = goal_tolerance_policy_;
+    config.report_automatic_cancel = [reports = cancel_reports](
+        ErrorDTO error, LogSeverity severity, std::optional<ErrorDTO> source) {
+      std::lock_guard lock(reports->mutex);
+      reports->rows.push_back({std::move(error), severity, std::move(source)});
+    };
     if (recorder_) {
       config.motion_trace = recorder_;
       config.lane_facts.state_rate_hz = 100.0;
@@ -1036,6 +1061,8 @@ TEST(JtcExecutionPort, PendingCancelIsRetainedAndSentOnAcceptance) {
   EXPECT_EQ(rig.cancel_count.load(), 1U);
   EXPECT_EQ(rig.adapter->ReadGoal(key(1))->cancel_sent_local_stamp,
             TimePoint{42});
+  // A requested cancel is its Stop's own effect, not one sent by itself.
+  EXPECT_EQ(rig.cancel_reports->size(), 0U);
   EXPECT_FALSE(rig.adapter->ReadGoal(key(1))->result);
   EXPECT_FALSE(rig.adapter->ReadSample());
 }
@@ -1092,6 +1119,19 @@ TEST(JtcExecutionPort, RejectedLossCancelScheduleReportsUnknownActivity) {
   ASSERT_TRUE(goal);
   EXPECT_FALSE(goal->cancel_sent_local_stamp);
   EXPECT_EQ(goal->result, ExecutionGoalResult::kEndedUnknown);
+  // Reported once, with the goal and the scheduler's refusal; the same loss
+  // observed again reports nothing more.
+  rig.adapter->ObserveReadiness({false, true, true, ExecutionBindingEpoch{1}});
+  ASSERT_EQ(rig.cancel_reports->size(), 1U);
+  const auto report = rig.cancel_reports->at(0U);
+  EXPECT_EQ(report.error.code, "automatic_goal_cancel_not_sent");
+  EXPECT_EQ(report.error.reason, ErrorReason::late_goal_cancel_unscheduled);
+  EXPECT_EQ(report.severity, LogSeverity::kError);
+  const auto *details = report.error.details.Ashost_event();
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->operation_id, key(1).operation_id.value());
+  EXPECT_EQ(details->goal_generation, key(1).generation);
+  EXPECT_TRUE(report.source.has_value());
 }
 
 // OD-111: a cancel requested before acceptance leaves through the
@@ -1491,10 +1531,13 @@ TEST(Ros2TransportResources, ExecutorCallbackThrowEndsOwnerWithTypedFault) {
     ++observed;
   });
   EXPECT_FALSE(resources.executor_fault().has_value());
+  // Not while start() still runs: it refuses an executor that ends early.
+  std::atomic<bool> up{false};
   const auto timer = resources.node()->create_wall_timer(
-      1ms, [] { throw std::runtime_error("executor callback failed"); });
+      1ms, [&up] { if (up) throw std::runtime_error("executor callback failed"); });
   ScopedTransportQuiesce join{resources};
   resources.start();
+  up = true;
   ASSERT_TRUE(wait_until([&] { return resources.executor_fault().has_value(); }));
   resources.quiesce();
   EXPECT_EQ(FaultExternalText(resources.executor_fault()),
@@ -1511,10 +1554,13 @@ TEST(Ros2TransportResources, ExecutorFaultIsContainedInIndependentOwners) {
     auto &resources = *resources_owner;
     std::atomic<int> observed{0};
     resources.set_executor_fault_observer([&](std::string_view) { ++observed; });
+    // Not while start() still runs: it refuses an executor that ends early.
+    std::atomic<bool> up{false};
     const auto timer = resources.node()->create_wall_timer(
-        1ms, [] { throw std::runtime_error("executor wait failed"); });
+        1ms, [&up] { if (up) throw std::runtime_error("executor wait failed"); });
     ScopedTransportQuiesce join{resources};
     resources.start();
+    up = true;
     ASSERT_TRUE(wait_until([&] { return resources.executor_fault().has_value(); }));
     resources.quiesce();
     EXPECT_FALSE(JtcExecutionPortTestPeer::executor_is_spinning(resources));
@@ -1757,6 +1803,10 @@ TEST(JtcExecutionPort, DedicatedEpochReadinessLossCancelsAcceptedGoalOnce) {
             ExecutionGoalResult::kEndedUnknown);
   rig.adapter->close_admission();
   EXPECT_EQ(rig.server.cancel_count.load(), 1U);
+  ASSERT_TRUE(wait_until([&] { return rig.server.cancel_reports->size() == 1U; }));
+  const auto report = rig.server.cancel_reports->at(0U);
+  EXPECT_EQ(report.error.code, "automatic_goal_cancel_sent");
+  EXPECT_EQ(report.severity, LogSeverity::kWarning);
 }
 
 TEST(JtcExecutionPort, FaultRebuildRetiresAcceptedGoalWithoutCancel) {
@@ -2686,6 +2736,38 @@ TEST(JtcExecutionPort, TwoUnfinishedRecordsRefuseNewGoalsBeforeEffect) {
   EXPECT_TRUE(wait_until([&] { return rig.cancel_count.load() == 1U; }));
 }
 
+// JTC drops a goal that finished just before its replacement arrived; the
+// action library then aborts it with an empty result. It was displaced, not
+// lost: an unknown end would keep its record and refuse every later Stop
+// replacement, blend and take-over.
+TEST(JtcExecutionPort, AGoalTheControllerDroppedForItsSuccessorEndsPreempted) {
+  Rig rig;
+  ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
+  ASSERT_TRUE(rig.accepted(key(1)));
+  ASSERT_EQ(rig.adapter->Replace(key(1), key(2), trajectory(), ExecutionReplacementPurpose::kStop).dispatch,
+            ExecutionPortDispatch::kDispatched);
+  ASSERT_TRUE(rig.accepted(key(2)));
+  rig.handle()->abort(std::make_shared<Action::Result>());
+  ASSERT_TRUE(wait_until([&] {
+    return rig.adapter->ReadGoal(key(1))->result == ExecutionGoalResult::kPreemptedBy;
+  }));
+  EXPECT_EQ(rig.adapter->ReadGoal(key(1))->preempted_by, key(2));
+  // The lane takes the next replacement.
+  EXPECT_EQ(rig.adapter->Replace(key(2), key(3), trajectory(), ExecutionReplacementPurpose::kStop).dispatch,
+            ExecutionPortDispatch::kDispatched);
+}
+
+TEST(JtcExecutionPort, AnEmptyAbortWithoutASuccessorStaysUnknown) {
+  Rig rig;
+  ASSERT_EQ(rig.submit(key(1)).dispatch, ExecutionPortDispatch::kDispatched);
+  ASSERT_TRUE(rig.accepted(key(1)));
+  rig.handle()->abort(std::make_shared<Action::Result>());
+  ASSERT_TRUE(wait_until([&] {
+    return rig.adapter->ReadGoal(key(1))->result == ExecutionGoalResult::kEndedUnknown;
+  }));
+  EXPECT_FALSE(rig.adapter->ReadGoal(key(1))->preempted_by);
+}
+
 TEST(JtcExecutionPort,
      NewGoalEvictsOnlyOldestFinishedRecordAndIgnoresLateCallback) {
   Rig rig;
@@ -3126,6 +3208,13 @@ TEST(JtcExecutionPort, CloseReportsUnsettledWhenCancelReplyMissesDeadline) {
   struct ReleaseOnExit { Rig& rig; ~ReleaseOnExit() { rig.release_response(); } } release{rig};
   rig.adapter->close_admission(std::chrono::steady_clock::now() + std::chrono::milliseconds(50));
   EXPECT_FALSE(rig.adapter->loss_cancel_shutdown_settled());
+  // The expired answer stays unresolved, and a later close does not spend its
+  // own time on it again.
+  const auto started = std::chrono::steady_clock::now();
+  EXPECT_TRUE(rig.adapter->close_admission(started + 30s));
+  EXPECT_LT(std::chrono::steady_clock::now() - started, 10s);
+  EXPECT_FALSE(rig.adapter->loss_cancel_shutdown_settled());
+  EXPECT_EQ(rig.adapter->ReadUnresolvedLateCancels().size(), 1U);
   rig.release_response();
 }
 

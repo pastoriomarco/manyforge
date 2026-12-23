@@ -107,6 +107,10 @@ enum class ControllerLoad : std::uint8_t {
 /// state change raises `wake` (lock-free), which the awaiting callers read.
 class ControllerLoadState final {
 public:
+  explicit ControllerLoadState(std::string component_id = {})
+      : component_id_(std::move(component_id)) {}
+  /// The component of the launch occurrence (empty: none named).
+  [[nodiscard]] const std::string &component_id() const noexcept { return component_id_; }
   [[nodiscard]] ControllerLoad load() const noexcept {
     return load_.load(std::memory_order_acquire);
   }
@@ -138,6 +142,7 @@ public:
   [[nodiscard]] core::GenerationWake &wake() noexcept { return wake_; }
 
 private:
+  const std::string component_id_;
   std::atomic<ControllerLoad> load_{ControllerLoad::kPending};
   std::atomic<bool> finished_{false};
   std::optional<core::ErrorDTO> cause_;

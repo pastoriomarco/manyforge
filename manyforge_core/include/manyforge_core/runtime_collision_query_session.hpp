@@ -105,6 +105,9 @@ struct RuntimeCollisionTickOutcome {
   RuntimeContactRuleViolation contact_rule_violation = RuntimeContactRuleViolation::kNone;
   /// Set with kOtherComponentState*: the component, owned by the session.
   const ControllableComponentId* other_component = nullptr;
+  /// The engine's text of `engine_failure_reason`, owned by the engine until
+  /// its next runtime query.
+  std::string_view engine_failure_text;
   /// The occupancy map revision the tick's query read (OD-649).
   std::optional<std::uint64_t> occupancy_map_revision;
 };

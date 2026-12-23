@@ -48,6 +48,7 @@ class Harness:
             journal_signals=lambda: self.journal,
             halt=self.halt,
             observe_condition=self.observe,
+            record_halt_failure=lambda outcome, error: self.calls.append(("record", (outcome, error))),
             reader=self.read,
             clock=lambda: self.now,
         )
@@ -225,6 +226,21 @@ def test_a_halt_that_cannot_be_sent_is_not_retried_and_the_alarm_still_rises() -
         harness.step()
     assert harness.halts() == 1
     assert harness.alarms()[0]["active"] is True
+    # One History record of it, after the alarm.
+    assert [kind for kind, _ in harness.calls] == ["halt", "alarm", "record"]
+    outcome, error = harness.calls[-1][1]
+    assert outcome == "unknown"
+    assert error["code"] == "execution_owner_unavailable"
+
+
+def test_a_refused_halt_is_recorded_with_its_error() -> None:
+    harness = Harness()
+    refusal = {"code": "execution_kernel_internal_fault", "producer": "kernel"}
+    harness.halt_response = {"ok": False, "error": refusal}
+    harness.journal = (True, False)
+    for _ in range(10):
+        harness.step()
+    assert [value for kind, value in harness.calls if kind == "record"] == [("refused", refusal)]
 
 
 def test_an_alarm_update_that_fails_is_retried_until_it_holds() -> None:

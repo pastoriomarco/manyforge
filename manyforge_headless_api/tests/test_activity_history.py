@@ -13,8 +13,11 @@ import pytest
 
 from manyforge_headless_api.activity_history import (
     SCHEMA_VERSION,
+    ComponentActionCallers,
+    bind_request_caller,
     component_action_record,
     scene_change_record,
+    unbind_request_caller,
 )
 from manyforge_headless_api.app import create_app
 from manyforge_headless_api.execution import ExecutionEventPump
@@ -144,6 +147,30 @@ def test_the_pump_records_each_new_last_action_once_after_its_baseline() -> None
     again = _result("enable", "failed", 9, failed["error"])
     pump._record_finished_actions(_model(_state("lite6_arm", last_action=again)))  # noqa: SLF001
     assert len(core.activity) == 2  # The same action again is a new result.
+
+
+def test_a_finished_action_names_who_asked_and_only_that_one() -> None:
+    core = _PumpCore()
+    callers = ComponentActionCallers()
+    pump = ExecutionEventPump(  # type: ignore[arg-type]
+        core, _SubscribedExecution(), application_start_id=_APPLICATION_START_ID,
+        action_callers=callers,
+    )
+    pump._record_finished_actions(_model(_state("arm")))  # noqa: SLF001
+    token = bind_request_caller("req.4", "http")
+    try:
+        with callers.asking("arm", "enable") as asked:
+            asked.started_at_ns = 5
+        with pytest.raises(ValueError), callers.asking("arm", "disable"):
+            raise ValueError("refused")
+    finally:
+        unbind_request_caller(token)
+    for action, start in (("enable", 5), ("disable", 9)):
+        pump._record_finished_actions(_model(  # noqa: SLF001
+            _state("arm", last_action=_result(action, "succeeded", start))))
+    assert core.activity[0]["caller"]["request_id"] == "req.4"
+    # Asked by nobody Headless knows.
+    assert "caller" not in core.activity[1]
 
 
 def test_a_lost_history_record_never_breaks_the_pump() -> None:

@@ -180,6 +180,17 @@ def _translate(error: HeadlessClientError) -> HTTPException:
             "details": error.details,
             "message": str(error),
             "producer": error.producer,
+            # The typed error's other members, as the owner sent them.
+            **{
+                name: value
+                for name, value in (
+                    ("reason", error.reason),
+                    ("cause", error.cause),
+                    ("external_text", error.external_text),
+                    ("reference", error.reference),
+                )
+                if value is not None
+            },
         },
     )
 

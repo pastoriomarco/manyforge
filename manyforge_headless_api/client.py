@@ -286,7 +286,10 @@ class HeadlessHttpClient:
         if not isinstance(carrier, dict):
             carrier = {}
         code = carrier.get("code")
-        message = carrier.get("message")
+        # A typed refusal without a text is named by its code: its text is the
+        # catalogue's, at the presentation. Only an untyped answer is named by
+        # its HTTP status.
+        message = carrier.get("message") or code
         details = carrier.get("details")
         producer = carrier.get("producer")
         normalized_details = dict(details) if isinstance(details, dict) else {}
@@ -1485,6 +1488,22 @@ class HeadlessHttpClient:
         return self.request(
             "POST", "/api/execution/history/program-reset-outcomes", body=body
         )
+
+    def record_command_outcome(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """How one command Composer ran itself ended, into History."""
+        return self.request("POST", "/api/execution/history/command-outcomes", body=body)
+
+    def record_request_rejections(
+        self, *, source: str | None, window_start_ns: int, window_end_ns: int, count: int,
+        first_rejection: Mapping[str, Any],
+    ) -> dict[str, Any]:
+        """One client's requests Composer refused in one closed window, into
+        History (``EdgeRejectionWindows``' port)."""
+        return self.request("POST", "/api/execution/history/request-rejections", body={
+            "source": source, "window_start_ns": str(window_start_ns),
+            "window_end_ns": str(window_end_ns), "count": count,
+            "first_rejection": dict(first_rejection),
+        })
 
     def close(self) -> None:
         if self._owns_client:

@@ -246,6 +246,7 @@ class FixedRuntimeEngine final : public ICollisionQueryEngine {
     } else if (measure_pair && observations_[0].pair != nullptr) {
       result.clearance_pairs = returned_observations_;
     }
+    result.failure_text = failure_text_;
     return result;
   }
 
@@ -264,6 +265,8 @@ class FixedRuntimeEngine final : public ICollisionQueryEngine {
   }
 
   void clear() { status_ = RuntimeCollisionQueryStatus::kClear; }
+
+  std::string failure_text_;
 
   void observe(CollisionPairId pair, double clearance, bool collision) {
     pair_ = std::move(pair);
@@ -1424,6 +1427,26 @@ TEST(RuntimeCollisionQuerySessionTest,
             CollisionEngineStatus::kDiagnosticIncomplete);
   EXPECT_EQ(blocked.contact_rule_violation,
             RuntimeContactRuleViolation::kMissingClearance);
+}
+
+// A snapshot the engine cannot take: its own text goes with the typed reason.
+TEST(RuntimeCollisionQuerySessionTest, ASnapshotTheEngineRefusesKeepsItsText) {
+  CollisionPolicySnapshot policy;
+  policy.revision = {2, "sync-failed"};
+  StaticRuntimePublisher publisher;
+  publisher.bundle = make_bundle(std::move(policy));
+  auto engine = std::make_shared<FixedRuntimeEngine>();
+  RuntimeCollisionQuerySession session(make_projection(), publisher, engine, 10'000'000);
+  ASSERT_FALSE(session.prepare(publisher.bundle).has_value());
+  engine->status_ = RuntimeCollisionQueryStatus::kInconclusive;
+  engine->failure_reason_ = RuntimeCollisionQueryFailureReason::kSnapshotSyncFailed;
+  engine->engine_status_ = CollisionEngineStatus::kDiagnosticIncomplete;
+  engine->failure_text_ = "duplicate collision body id: scene/box";
+  const std::array<double, 2> positions{0.0, 0.0};
+  const auto outcome = session.tick(publisher.bundle, positions, 1, 1);
+  EXPECT_EQ(outcome.status, RuntimeCollisionTickStatus::kInconclusive);
+  EXPECT_EQ(outcome.engine_failure_reason, RuntimeCollisionQueryFailureReason::kSnapshotSyncFailed);
+  EXPECT_EQ(outcome.engine_failure_text, engine->failure_text_);
 }
 
 // OD-363: a mesh pair whose depth the engine cannot measure names its rule

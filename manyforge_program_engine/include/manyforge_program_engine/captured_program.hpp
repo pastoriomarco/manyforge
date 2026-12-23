@@ -153,7 +153,8 @@ struct CapturedProgram {
   /// The keys the Program's node rules (interrupt conditions) read.
   std::vector<std::string> node_rule_keys;
   /// Model §2.5: the Program keys a `confirm_at_blend` decision or wait
-  /// reads (sorted, unique; never `interrupt_state.<rule>`).
+  /// reads (sorted, unique; never `interrupt_state.<rule>`, never a key
+  /// declared with a type no value source carries).
   std::vector<std::string> decision_keys;
   /// Model §2.5: `decision_keys` and (H2) the `guard_keys` of each
   /// non-blocking value write, guarded at B's send when computed at the arm

@@ -503,6 +503,10 @@ class FakeHost final : public EngineHost {
   std::optional<core::ErrorDTO> RetireRunOperations(std::uint64_t, std::stop_token) noexcept override {
     return std::nullopt;
   }
+  std::optional<core::ErrorDTO> ReleaseManualOperations(const core::PublicRequestContextDTO &,
+                                                        std::stop_token) noexcept override {
+    return std::nullopt;
+  }
   std::variant<std::uint64_t, core::ErrorDTO> RegisterRuleWatch(std::uint64_t, std::string_view,
                                                                 core::IoGlobalRuleState, bool,
                                                                 bool) noexcept override {

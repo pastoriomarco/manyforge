@@ -39,6 +39,34 @@ ExecutionPortCommandResultDTO uncertain(const std::exception &error) {
   SetExternalText(out, error.what());
   return {ExecutionPortDispatch::kEffectUncertain, std::nullopt, std::move(out)};
 }
+// The exception being handled; `fallback` names one from outside ManyForge.
+ErrorDTO CaughtError(const std::string_view fallback) {
+  try {
+    throw;
+  } catch (const std::exception &error) {
+    return CauseOf(error, fallback, "kernel");
+  } catch (...) {
+    return MakeError(fallback);
+  }
+}
+// JtcExecutionAdapterConfig::report_automatic_cancel; `not_sent` unset: sent.
+void ReportAutomaticCancel(const JtcExecutionAdapterConfig &config, const ControllerGoalId &key,
+                           const std::optional<ErrorReason> not_sent,
+                           std::optional<ErrorDTO> source = std::nullopt) noexcept {
+  if (!config.report_automatic_cancel) return;
+  try {
+    link::ErrorDetailsHostEventT details;
+    details.operation_id = key.operation_id.value();
+    details.ordinal = key.ordinal;
+    details.goal_generation = key.generation;
+    auto error = not_sent ? MakeError("automatic_goal_cancel_not_sent", *not_sent, std::move(details))
+                          : MakeError("automatic_goal_cancel_sent", std::move(details));
+    const auto severity = not_sent ? LogSeverity::kError : LogSeverity::kWarning;
+    config.report_automatic_cancel(std::move(error), severity, std::move(source));
+  } catch (...) {
+    // A record that cannot be made changes nothing about the cancel.
+  }
+}
 template <class Stamp> TimePoint nanoseconds(const Stamp &stamp) {
   return static_cast<TimePoint>(stamp.sec) * 1'000'000'000 + stamp.nanosec;
 }
@@ -408,9 +436,18 @@ struct Ros2ControlExecutionBackend::State {
         kind, clock.now(), key.operation_id.value(),
         (static_cast<std::uint64_t>(key.ordinal) << 32U) | key.generation);
   }
+  /// The controller's two answers to a goal its successor displaced: its
+  /// preemption text, or, for a goal that finished just before the successor
+  /// arrived, no result at all. It drops that goal with its result unsent, and
+  /// the action library answers for it: aborted, with an empty result.
   static bool is_preemption(const GoalHandle::WrappedResult &terminal) {
-    return terminal.result && terminal.result->error_code == Action::Result::INVALID_GOAL &&
-           terminal.result->error_string == "Current goal preempted by new incoming action.";
+    if (!terminal.result)
+      return false;
+    const auto &result = *terminal.result;
+    return (result.error_code == Action::Result::INVALID_GOAL &&
+            result.error_string == "Current goal preempted by new incoming action.") ||
+           (terminal.code == rclcpp_action::ResultCode::ABORTED &&
+            result.error_code == Action::Result::SUCCESSFUL && result.error_string.empty());
   }
   bool preemption_pending(const Goal &goal) const {
     return ready() && !goal.retired && goal.terminal && is_preemption(*goal.terminal) &&
@@ -641,7 +678,7 @@ void Ros2ControlExecutionBackend::ObserveReadinessImpl(
     }
     for (const auto &entry : missed)
       if (entry)
-        std::fprintf(stderr, "manyforge_loss_cancel status=skipped reason=owner_closed\n");
+        ReportAutomaticCancel(state_->config, entry->key, ErrorReason::cancel_binding_retired);
   }
 }
 bool Ros2ControlExecutionBackend::shutdown() noexcept {
@@ -689,6 +726,8 @@ bool Ros2ControlExecutionBackend::close_admission(
     std::lock_guard lock(state_->mutex);
     for (auto &[key, goal] : state_->goals)
       if (goal.cancel_attempt->shutdown_tracked && !goal.cancel_attempt->shutdown_done) {
+        // Its time is over: a later close does not wait for it again.
+        goal.cancel_attempt->shutdown_done = true;
         goal.cancel_attempt->shutdown_failed = true;
         goal.cancel_attempt->unresolved = LateCancelUnresolvedReason::kUnknown;
         state_->late_cancel_not_issued = key;
@@ -804,9 +843,7 @@ void Ros2ControlExecutionBackend::close_admission_impl(
     }
     for (const auto &entry : missed)
       if (entry)
-        std::fprintf(
-            stderr,
-            "manyforge_loss_cancel status=skipped reason=owner_closed\n");
+        ReportAutomaticCancel(state_->config, entry->key, ErrorReason::cancel_binding_retired);
   }
   std::lock_guard facts_lock(state_->mutex);
   state_->action_client.reset();
@@ -1621,6 +1658,14 @@ void Ros2ControlExecutionBackend::SendAutomaticCancel(
   std::uint64_t sequence = 0;
   std::uint64_t handle_generation = 0;
   std::optional<std::chrono::steady_clock::time_point> deadline;
+  struct ReportAfterUnlock final {
+    const State &state;
+    const ControllerGoalId &key;
+    std::optional<ErrorReason> reason{};
+    ~ReportAfterUnlock() {
+      if (reason) ReportAutomaticCancel(state.config, key, reason);
+    }
+  } skipped{*state, key};
   {
     std::lock_guard lock(state->mutex);
     if (attempt->shutdown_tracked)
@@ -1628,6 +1673,7 @@ void Ros2ControlExecutionBackend::SendAutomaticCancel(
     const auto found = state->goals.find(key);
     if (found == state->goals.end() || found->second.cancel_attempt != attempt) {
       attempt->unresolved = LateCancelUnresolvedReason::kUnknown;
+      skipped.reason = ErrorReason::cancel_handle_changed_before_admission;
       state->late_cancel_not_issued = key;
       if (attempt->shutdown_tracked) {
         attempt->shutdown_done = true;
@@ -1648,6 +1694,7 @@ void Ros2ControlExecutionBackend::SendAutomaticCancel(
       const auto selected = attempt->handle.lock();
       if (!selected || selected != handle) {
         attempt->unresolved = LateCancelUnresolvedReason::kUnknown;
+        skipped.reason = ErrorReason::cancel_handle_changed_before_admission;
         state->late_cancel_not_issued = key;
         if (attempt->shutdown_tracked) {
           attempt->shutdown_done = true;
@@ -1725,22 +1772,29 @@ void Ros2ControlExecutionBackend::SendAutomaticCancel(
           state->shutdown_cv.notify_all();
         }
       }
-      // OD-221: printed after the lock is released.
-      std::fprintf(stderr, "manyforge_loss_cancel status=skipped reason=%s\n",
-                   expired ? "deadline_expired" : stale_handle ? "handle_changed" : "owner_failed");
+      // Reported after the lock is released.
+      ReportAutomaticCancel(state->config, key,
+                            expired        ? ErrorReason::cancel_deadline_expired
+                            : stale_handle ? ErrorReason::cancel_handle_changed_before_admission
+                                           : ErrorReason::cancel_owner_failed);
       return;
     }
+    bool retired = false;
     if (sequence != 0) {
       const auto send_boundary = state->clock.now();
       std::lock_guard lock(state->mutex);
+      retired = attempt->retired;
       const auto found = state->goals.find(key);
       if (found != state->goals.end() &&
           found->second.cancel_attempt == attempt &&
           found->second.cancel_sequence == sequence && !found->second.retired)
         found->second.observation.cancel_sent_local_stamp = send_boundary;
     }
-    std::fprintf(stderr, "manyforge_loss_cancel status=sent\n");
+    // A requested cancel that waited for the goal's acceptance is its Stop's
+    // own effect; only one nobody asked for is reported.
+    if (retired) ReportAutomaticCancel(state->config, key, std::nullopt);
   } catch (...) {
+    auto source = CaughtError("execution_effect_uncertain");
     {
       std::lock_guard lock(state->mutex);
       attempt->unresolved = LateCancelUnresolvedReason::kUnknown;
@@ -1751,8 +1805,8 @@ void Ros2ControlExecutionBackend::SendAutomaticCancel(
         state->shutdown_cv.notify_all();
       }
     }
-    std::fprintf(stderr,
-                 "manyforge_loss_cancel status=skipped reason=sdk_error\n");
+    ReportAutomaticCancel(state->config, key, ErrorReason::late_goal_cancel_unscheduled,
+                          std::move(source));
   }
 }
 
@@ -1776,20 +1830,8 @@ void Ros2ControlExecutionBackend::QueueAutomaticCancel(
           SendAutomaticCancel(item->state, item->key, item->handle,
                               item->attempt, item->client);
         }, core::SchedulerPriority::StopControl);
-  } catch (const std::exception &error) {
-    {
-      std::lock_guard lock(state->mutex);
-      state->late_cancel_not_issued = key;
-      attempt->unresolved = LateCancelUnresolvedReason::kNotIssued;
-      if (attempt->shutdown_tracked) {
-        attempt->shutdown_done = true;
-        attempt->shutdown_failed = true;
-        state->shutdown_cv.notify_all();
-      }
-    }
-    std::fprintf(stderr, "manyforge_loss_cancel status=not_issued reason=%s\n",
-                 error.what());
   } catch (...) {
+    auto source = CaughtError("internal_error");
     {
       std::lock_guard lock(state->mutex);
       state->late_cancel_not_issued = key;
@@ -1800,7 +1842,8 @@ void Ros2ControlExecutionBackend::QueueAutomaticCancel(
         state->shutdown_cv.notify_all();
       }
     }
-    std::fprintf(stderr, "manyforge_loss_cancel status=not_issued reason=unknown\n");
+    ReportAutomaticCancel(state->config, key, ErrorReason::late_goal_cancel_unscheduled,
+                          std::move(source));
   }
 }
 
@@ -1939,11 +1982,9 @@ void Ros2ControlExecutionBackend::ReceiveResponse(
     }
   }
   state->notify_goal_report();
-  // OD-221: printed after the lock is released.
+  // Reported after the lock is released.
   if (owner_closed_skip)
-    std::fprintf(
-        stderr,
-        "manyforge_loss_cancel status=skipped reason=owner_closed\n");
+    ReportAutomaticCancel(state->config, key, ErrorReason::cancel_binding_retired);
   // OD-111: a ROS callback never takes a leaf lock. rclcpp holds its
   // goal-request lock while it runs this callback, and a goal send holds the
   // action leaf while it takes that lock, so the exact cancel claimed above

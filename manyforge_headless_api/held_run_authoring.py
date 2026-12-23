@@ -22,14 +22,16 @@ from __future__ import annotations
 
 from typing import Any, Mapping
 
-# Manual-operation results that affirmatively settle motion. The Kernel's
-# control-state row carries only the operation state and ``resident`` (True
-# while the Kernel retains any authority over it), so settlement is proven
-# only by a released (non-resident) terminal result, or by the owner's own
-# never-dispatched proof (``cancelled_pre_dispatch``). ``interrupted``,
-# ``intervention_required``, any in-progress, missing or unknown state is not
-# settled: its effect is not proven absent.
-_MANUAL_SETTLED_RELEASED = frozenset({"completed", "stopped", "failed"})
+# Results of an ended manual operation. The Kernel's control-state row carries
+# only the operation state and ``resident`` (True while the Kernel retains any
+# authority over it), so settlement is proven only by a released (non-resident)
+# result, or by the owner's own never-dispatched proof
+# (``cancelled_pre_dispatch``). The Kernel releases an ``interrupted`` or
+# ``intervention_required`` operation only by its Reset, and admits new motion
+# from then on. An in-progress, missing or unknown state is not settled.
+_MANUAL_SETTLED_RELEASED = frozenset(
+    {"completed", "stopped", "failed", "interrupted", "intervention_required"}
+)
 _MANUAL_NEVER_DISPATCHED = "cancelled_pre_dispatch"
 
 

@@ -1081,7 +1081,7 @@ void ConfigureHostPeers(const DaemonDirectory &directory, const std::string &cel
 }
 #endif
 
-std::vector<pid_t> ReadDirectChildren(const pid_t parent) {
+[[maybe_unused]] std::vector<pid_t> ReadDirectChildren(const pid_t parent) {
   std::vector<pid_t> children;
   std::error_code error;
   std::filesystem::directory_iterator iterator(

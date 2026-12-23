@@ -28,7 +28,7 @@ TEST(LinkSchemaCatalog, L1RowsAreTheHostsServedRows) {
   // The target catalog includes the two preparation and two arm requests.
   // OD-651: no follow or unfollow row (the arm carries each confirm item's
   // source and condition; the host reads them when it sends B).
-  EXPECT_EQ(rows.size(), 58U);
+  EXPECT_EQ(rows.size(), 59U);
   EXPECT_EQ(rows.count({"target", "prepare"}), 1U);
   EXPECT_EQ(rows.count({"target", "discard_preparation"}), 1U);
   EXPECT_EQ(rows.count({"target", "arm"}), 1U);
@@ -44,7 +44,7 @@ TEST(LinkSchemaCatalog, L1RowsAreTheHostsServedRows) {
     EXPECT_EQ(rows.count({element, "unfollow"}), 0U) << element;
   }
   // Only the target recovery request has two member forms.
-  EXPECT_EQ(cat::kL1Rows.size(), 59U);
+  EXPECT_EQ(cat::kL1Rows.size(), 60U);
   for (const auto &row : cat::kL1Rows) {
     EXPECT_EQ(cat::FindL1Row(row.element, row.command)->e4, row.e4);
     EXPECT_EQ(cat::FindL1Row(row.element, row.command)->lane, row.lane);

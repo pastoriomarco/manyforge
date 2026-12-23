@@ -377,6 +377,55 @@ TEST(HistoryRecords, APtFourBatchIsItsEventsAndABadEntryIsCounted) {
   EXPECT_EQ(failures, std::vector<std::string>{"activity_record_invalid"});
 }
 
+TEST(HistoryRecords, P4CommandFinishedBecomesOneRowWithItsCallerAndError) {
+  const auto events_of = [](const CanonicalValue &record) {
+    const auto message = test::P4RecordMessage(record);
+    std::vector<std::string> failures;
+    auto events = ProgramRecordEvents(
+        test::P4RecordOf(message), "3f9a0000000000a1", 1, 1795514402000000000LL,
+        [&](const std::string &code, const std::string &) { failures.push_back(code); });
+    EXPECT_TRUE(failures.empty());
+    return events;
+  };
+  const auto failed = events_of(CanonicalValue(Object{
+      {"command", Text("blackboard_write")},
+      {"outcome", Text("failed")},
+      {"error", CanonicalValue(Object{{"code", Text("persistent_key_storage_unavailable")},
+                                      {"details", CanonicalValue(Object{})},
+                                      {"producer", Text("program_runner")}})},
+      {"source_label", Text("composer")},
+      {"key", Text("count")},
+      {"repeat_count", CanonicalValue(3.0)},
+      {"duration_ms", CanonicalValue(1500.0)},
+      {"schema_version", Text("manyforge.program_command_finished.v1")}}));
+  ASSERT_EQ(failed.size(), 1U);
+  EXPECT_EQ(failed[0].component, "manyforge.program_runner");
+  EXPECT_EQ(failed[0].event_type, "command_finished");
+  EXPECT_EQ(failed[0].severity, "WARN");
+  const auto &payload = failed[0].payload;
+  EXPECT_EQ(*payload.find_object_member("subject"), Text("blackboard_write"));
+  EXPECT_EQ(*payload.find_object_member("error")->find_object_member("code"),
+            Text("persistent_key_storage_unavailable"));
+  EXPECT_EQ(*payload.find_object_member("caller")->find_object_member("source_label"),
+            Text("composer"));
+  const auto *command = payload.find_object_member("command");
+  EXPECT_EQ(*command->find_object_member("key"), Text("count"));
+  EXPECT_EQ(*command->find_object_member("repeat_count"), CanonicalValue(3.0));
+  EXPECT_EQ(command->find_object_member("reason"), nullptr);
+
+  const auto dropped = events_of(CanonicalValue(Object{
+      {"command", Text("stored_values_dropped")},
+      {"outcome", Text("succeeded")},
+      {"keys", Text("a, b")},
+      {"key_count", CanonicalValue(2.0)},
+      {"reason", Text("not_declared")},
+      {"repeat_count", CanonicalValue(1.0)},
+      {"schema_version", Text("manyforge.program_command_finished.v1")}}));
+  ASSERT_EQ(dropped.size(), 1U);
+  EXPECT_EQ(dropped[0].severity, "INFO");
+  EXPECT_TRUE(dropped[0].payload.find_object_member("error")->is_null());
+}
+
 TEST(HistoryRecords, P4BlendMissBecomesOneTypedWarningRow) {
   const CanonicalValue miss(Object{
       {"program_run_id", CanonicalValue(12.0)},
@@ -744,6 +793,7 @@ class EngineRecords final : public engine::RecordSubmitter {
  public:
   bool SubmitAttempt(const engine::AttemptRecordFacts &) noexcept override { return true; }
   void SubmitRunEvent(engine::RunEventFacts &&) noexcept override {}
+  void CountLost(std::uint64_t) noexcept override {}
   void SubmitTriggerAnswer(const engine::TriggerAnswerFacts &) noexcept override {}
   void SubmitRecord(std::span<const std::uint8_t> frame) noexcept override {
     records.emplace_back(frame.begin(), frame.end());

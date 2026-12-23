@@ -1,0 +1,79 @@
+{
+  "end": {
+    "component_id": null,
+    "end_reason": "completed",
+    "node_instance_id": null,
+    "rule_id": null,
+    "stopped_by": null
+  },
+  "history_record_kinds": [
+    "command_finished",
+    "operation_accepted",
+    "operation_acknowledge_completed_accepted",
+    "operation_completed",
+    "operation_executing",
+    "operation_planning",
+    "operation_prepared",
+    "operation_stopped",
+    "operation_stopping",
+    "operation_validating",
+    "program_flight_recorder",
+    "program_node_attempt_finished",
+    "program_node_mock_simulation",
+    "program_run_finished",
+    "program_run_started",
+    "runtime_scale_status_observed"
+  ],
+  "last_attempts": {
+    "edge_sensor_inactive": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "end_rest": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "no_trip_outcome": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "probe_no_trip": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "probe_outcome": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "search_no_trip": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "search_trip": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "start_rest": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "trip_outcome": {
+      "error_code": null,
+      "outcome": "succeeded"
+    }
+  },
+  "node_statuses": {
+    "edge_sensor_inactive": "success",
+    "end_rest": "success",
+    "no_trip_outcome": "success",
+    "probe_no_trip": "success",
+    "probe_outcome": "success",
+    "search_no_trip": "success",
+    "search_trip": "success",
+    "start_rest": "success",
+    "trial_e": "success",
+    "trip_outcome": "success"
+  },
+  "run_finished_records": 1,
+  "state": "succeeded"
+}

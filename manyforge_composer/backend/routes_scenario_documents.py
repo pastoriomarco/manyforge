@@ -629,6 +629,12 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
 
     @router.post("/api/scenario-documents/save")
     def save_document(body: SaveScenarioDocumentRequest) -> dict[str, Any]:
+        with state.command_records.recording(
+            "scenario_save", scenario_id=body.name, path=body.directory
+        ):
+            return save_scenario(body)
+
+    def save_scenario(body: SaveScenarioDocumentRequest) -> dict[str, Any]:
         saved_path: str | None = None
         # The one effect record of this Save: the HTTP outcome and the claim
         # settlement both come from it, never from an error code.
@@ -991,7 +997,7 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
                 })
 
         return state.apply_commands.run(
-            "scenario_load", body.request_key, run
+            "scenario_load", body.request_key, run, lambda: {"path": body.path}
         )
 
     @router.post("/api/scenario/new")
@@ -1257,7 +1263,8 @@ def create_scenario_document_router(state: ComposerState) -> APIRouter:
                 except AuthoringWorkspaceError as error:
                     # A Draft edit after the Load's commit is newer than the
                     # captured workspace: keep it.
-                    _LOGGER.warning("Load workspace not restored: %s", error)
+                    state.command_records.command(
+                        "workspace_restore", "refused", error, path=path)
                     return
                 state.startup_scenario_notice = previous["notice"]
 

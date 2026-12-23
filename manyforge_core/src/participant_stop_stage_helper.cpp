@@ -38,9 +38,12 @@ ErrorDTO stage_error(const ErrorReason reason, StopFailedDetails details) {
   return MakeError(kErrorMotionInterruptBackendStopFailed, reason, std::move(details));
 }
 
-/// The stage failure `reason` caused by `cause` (C18: the cause whole, one level).
+/// The stage failure `reason` caused by `cause` (one level). A cause holds no
+/// details, so the stage error keeps those of the failing step: same code,
+/// same details.
 ErrorDTO stage_error(const ErrorDTO& cause, const ErrorReason reason) {
   auto error = stage_error(reason);
+  if (error.code == cause.code) error.details = cause.details;
   SetCause(error, cause);
   return error;
 }
@@ -824,6 +827,8 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::Fail(const Run& run,
       result.recoverable_substitution_reason = run.outcome->fallback_reason;
     }
   }
+  if (run.hard_stop_level.has_value() && run.hard_stop_fallback_reason.has_value())
+    result.brake_fallback = StopBrakeFallback{*run.hard_stop_level, *run.hard_stop_fallback_reason};
   return result;
 }
 
@@ -885,6 +890,7 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::Succeed(Run& run,
   }
   const auto epoch = run.command.resolved_stage.command_target.provider_runtime_epoch;
   const auto sequence = sample->local_receipt_count.value();
+  // `Fail` fills what both outcomes report (`brake_fallback` among them).
   auto result = Fail(run, ErrorDTO{});
   result.error.reset();
   result.evidence_items.clear();
@@ -967,6 +973,12 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::Succeed(Run& run,
         JsonValueDTO{std::move(evidence)}, std::nullopt});
   }
   result.outcome = ParticipantStopStageOutcomeDTO::kSucceeded;
+  if (!run.refused_modes.empty() && run.outcome.has_value()) {
+    result.refused_modes.reserve(run.refused_modes.size());
+    for (const auto& refused : run.refused_modes)
+      result.refused_modes.push_back(StopRefusedMode{refused.mode, refused.reason});
+    result.executed_mode = run.outcome->executed_stop_mode;
+  }
   result.source_epoch = epoch;
   result.source_sequence = sequence;
   return result;

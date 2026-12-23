@@ -1,0 +1,63 @@
+{
+  "end": {
+    "component_id": null,
+    "end_reason": "completed",
+    "node_instance_id": null,
+    "rule_id": null,
+    "stopped_by": null
+  },
+  "history_record_kinds": [
+    "command_finished",
+    "cycle_recovery_action_applied",
+    "operation_accepted",
+    "operation_acknowledge_completed_accepted",
+    "operation_completed",
+    "operation_executing",
+    "operation_intervention_required",
+    "operation_planning",
+    "operation_prepared",
+    "operation_validating",
+    "operator_alarm_acknowledged",
+    "operator_alarm_activated",
+    "operator_alarm_returned",
+    "program_flight_recorder",
+    "program_node_attempt_finished",
+    "program_run_finished",
+    "program_run_started",
+    "runtime_scale_status_observed",
+    "stop_event_accepted"
+  ],
+  "last_attempts": {
+    "end_rest": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "hold_ended_failed": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "reachable_alternative": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "start_rest": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "unreachable_hold": {
+      "error_code": "ik_failed",
+      "outcome": "failed"
+    }
+  },
+  "node_statuses": {
+    "end_rest": "success",
+    "hold_ended_failed": "success",
+    "hold_or_alternative": "success",
+    "reachable_alternative": "success",
+    "start_rest": "success",
+    "trial_c": "success",
+    "unreachable_hold": "failure"
+  },
+  "run_finished_records": 1,
+  "state": "succeeded"
+}

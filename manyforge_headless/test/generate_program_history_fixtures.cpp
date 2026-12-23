@@ -41,6 +41,7 @@ class Records final : public engine::RecordSubmitter {
  public:
   bool SubmitAttempt(const engine::AttemptRecordFacts &) noexcept override { return true; }
   void SubmitRunEvent(engine::RunEventFacts &&) noexcept override {}
+  void CountLost(std::uint64_t) noexcept override {}
   void SubmitTriggerAnswer(const engine::TriggerAnswerFacts &) noexcept override {}
   void SubmitRecord(std::span<const std::uint8_t> frame) noexcept override {
     records.emplace_back(frame.begin(), frame.end());

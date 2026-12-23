@@ -1,0 +1,63 @@
+{
+  "end": {
+    "component_id": null,
+    "end_reason": "completed",
+    "node_instance_id": null,
+    "rule_id": null,
+    "stopped_by": null
+  },
+  "history_record_kinds": [
+    "command_finished",
+    "operation_accepted",
+    "operation_acknowledge_completed_accepted",
+    "operation_completed",
+    "operation_executing",
+    "operation_intervention_required",
+    "operation_planning",
+    "operation_prepared",
+    "operation_validating",
+    "program_node_attempt_finished",
+    "program_run_finished",
+    "program_run_started",
+    "runtime_scale_status_observed"
+  ],
+  "last_attempts": {
+    "end_rest": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "make_goal_reachable": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "retry_move": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "retry_move_completed": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "start_rest": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "wait_before_fix": {
+      "error_code": null,
+      "outcome": "succeeded"
+    }
+  },
+  "node_statuses": {
+    "end_rest": "success",
+    "fix_goal_later": "success",
+    "make_goal_reachable": "success",
+    "retry_move": "success",
+    "retry_move_completed": "success",
+    "retry_window": "success",
+    "start_rest": "success",
+    "trial_a": "success",
+    "wait_before_fix": "success"
+  },
+  "run_finished_records": 1,
+  "state": "succeeded"
+}

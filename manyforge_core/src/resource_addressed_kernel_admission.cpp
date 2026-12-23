@@ -240,6 +240,8 @@ void ResourceAddressedExecutionKernel::refresh_execution_claims() {
   std::optional<ProgramCycleClaimRun> retired;
   bool fence_facts_changed = false;
   std::lock_guard state_lock(state_mutex_);
+  // The end of `manual_operation_released`'s release.
+  if (manual_operation_claim_ && !manual) state_mutex_.owe_change_signal();
   manual_operation_claim_.swap(manual);
   if (!claim.has_value()) {
     // L4 claim retire: the claim and its hold state are dropped (Program
@@ -335,6 +337,24 @@ Result<void> ResourceAddressedExecutionKernel::validate_manual_operation_settlem
   return Result<void>::Ok();
 }
 
+bool ResourceAddressedExecutionKernel::stopped_gripper_cancel_pending(
+    const OperationNumber& operation_id) const {
+  std::vector<std::pair<IResolvedParticipantExecutionEngine*, std::string>> cancelled_commands;
+  {
+    std::lock_guard state_lock(state_mutex_);
+    const auto* operation = find_active_operation_locked(operation_id);
+    if (operation == nullptr || operation->state.state != OperationStateKind::kStopped) return false;
+    for (const auto& participant : operation->participants)
+      if (participant.payload_kind == OperationParticipantPayloadKind::kCapabilityCommand &&
+          participant.prepared_dispatch_released && participant.engine != nullptr)
+        cancelled_commands.emplace_back(participant.engine,
+                                        participant.binding.value().command_target_id.value());
+  }
+  return std::any_of(cancelled_commands.begin(), cancelled_commands.end(), [](const auto& command) {
+    return command.first->get_gripper_status(command.second).cancellation_pending;
+  });
+}
+
 Result<void> ResourceAddressedExecutionKernel::reconcile_manual_operation_admission() {
   // OD-499 (57) F11: held elsewhere, the holder's release owes this lane a
   // pass (KernelOwingMutex).
@@ -342,7 +362,6 @@ Result<void> ResourceAddressedExecutionKernel::reconcile_manual_operation_admiss
   std::unique_lock submission_lock(submission_mutex_, std::adopt_lock);
   std::optional<OperationStateDTO> terminal;
   RequestKey settlement_key;
-  std::vector<std::pair<IResolvedParticipantExecutionEngine*, std::string>> cancelled_commands;
   {
     std::lock_guard state_lock(state_mutex_);
     if (manual_operation_claim_.has_value()) {
@@ -360,21 +379,12 @@ Result<void> ResourceAddressedExecutionKernel::reconcile_manual_operation_admiss
         terminal = operation->state;
         settlement_key = owned_kernel_request_key(operation->manual_settlement_key,
                                                   operation->state.operation_revision);
-        if (terminal->state == OperationStateKind::kStopped) {
-          for (const auto& participant : operation->participants)
-            if (participant.payload_kind == OperationParticipantPayloadKind::kCapabilityCommand &&
-                participant.prepared_dispatch_released && participant.engine != nullptr)
-              cancelled_commands.emplace_back(participant.engine,
-                                              participant.binding.value().command_target_id.value());
-        }
       }
     }
   }
-  // A Stop leaves the gripper's cancel in flight. Its Reset reopens the
-  // gripper only on the controller's terminal for that goal, so retire the
-  // Stopped operation once the controller reported it (next owner wake).
-  for (const auto& [engine, target] : cancelled_commands)
-    if (engine->get_gripper_status(target).cancellation_pending) return Result<void>::Ok();
+  // Retired once the controller reported the cancelled goal (next owner wake).
+  if (terminal.has_value() && stopped_gripper_cancel_pending(terminal->operation_id))
+    return Result<void>::Ok();
   if (terminal.has_value()) {
     const OperationControlRequestDTO request{
         {settlement_key, "kernel.manual_settlement"},
@@ -1084,6 +1094,11 @@ Result<void> ResourceAddressedExecutionKernel::ReleaseProgramIoWatchScope(
 
 void ResourceAddressedExecutionKernel::ContainInternalFault(
     const std::string_view reason_code) noexcept {
+  ContainInternalFault(MakeError(reason_code));
+}
+
+void ResourceAddressedExecutionKernel::ContainInternalFault(const ErrorDTO& error) noexcept {
+  const std::string_view reason_code = error.code;
   try {
     {
       std::lock_guard state_lock(state_mutex_);
@@ -1095,7 +1110,7 @@ void ResourceAddressedExecutionKernel::ContainInternalFault(
         ++internal_fault_->later_count;
         return;
       }
-      internal_fault_ = KernelInternalFaultDTO{std::string(reason_code), 0U};
+      internal_fault_ = KernelInternalFaultDTO{std::string(reason_code), 0U, error};
     }
     // S11: the internal fault is a Halt (APPROVED): Stop all's hold and
     // scope, the claimed run frozen; operator class, internal transport. A

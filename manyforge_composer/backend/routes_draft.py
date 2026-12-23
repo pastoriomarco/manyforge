@@ -249,7 +249,8 @@ def _program_apply_command(state: Any, kind: str, request_key: str, run: Any) ->
                 DraftSessionError(refusal.code, str(refusal), status_code=409)
             )
 
-    return state.apply_commands.run(kind, request_key, slotted)
+    return state.apply_commands.run(
+        kind, request_key, slotted, state.scenario_record_facts)
 
 
 def _program_apply_submitted(result: dict[str, Any]) -> None:

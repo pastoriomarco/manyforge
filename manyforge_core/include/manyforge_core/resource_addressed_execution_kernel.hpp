@@ -218,6 +218,8 @@ struct KernelInternalFaultDTO final {
   std::string reason_code;
   /// Contained throws after the first one; they request no further Halt.
   std::uint64_t later_count{};
+  /// The first cause whole; its code is `reason_code`.
+  ErrorDTO error{};
 
   friend bool operator==(const KernelInternalFaultDTO&, const KernelInternalFaultDTO&) = default;
 };
@@ -660,6 +662,22 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   [[nodiscard]] Result<OperationControlAcceptedDTO> reset(
       const OperationControlRequestDTO& request);
 
+  /// Program Reset's release of the ended manual operations: `reset` for
+  /// each resident one that is terminal with its Stop settled. One still
+  /// moving or stopping is not touched. Returns at the acceptance the
+  /// operations being released, those the Kernel already retires included;
+  /// `manual_operation_released` reads their end. The manual claim admits one
+  /// manual operation at a time, so the one request key names one Reset.
+  /// A refused Reset is `operation_reset_failed` with the operation, the
+  /// refusal as its cause.
+  [[nodiscard]] Result<std::vector<OperationNumber>> release_ended_manual_operations(
+      const PublicRequestContextDTO& context);
+  /// Whether that release has ended: the operation is retired and its manual
+  /// claim released. False while it is in progress, `operation_reset_failed`
+  /// once its Reset ended and left it resident. Each change signals
+  /// `execution_event_change_signal`.
+  [[nodiscard]] Result<bool> manual_operation_released(const OperationNumber& operation_id) const;
+
   // ---- Stop requests (stop state model §3.2). A Stop is never refused: an
   // invalid request is widened (PD-1) and the reply says so. Each entry
   // builds a `StopRequest` and runs the one Stop core (`submit_stop`).
@@ -744,7 +762,8 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
       const ProgramRunNumber& program_run_id, std::uint64_t expected_hold_revision);
   /// Component model v2: the execution host passes the
   /// current state of every component in the cell on every change. Components
-  /// absent from `states` no longer count. Nothing is stored or journaled.
+  /// absent from `states` no longer count. The journal writer records when the
+  /// cell latches and when the latch clears (`cell_latch_changed`).
   /// OD-379: a component entering `fault` while an operation executes also
   /// stops every robot in motion with its fault Stop profile (one
   /// `component_fault` Stop); the call never waits for that Stop.
@@ -977,6 +996,8 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// request identity, with `reason_code` as its reason, and writes one
   /// typed line. Later calls only count.
   void ContainInternalFault(std::string_view reason_code) noexcept;
+  /// As above, for a cause that has its own typed error: kept whole.
+  void ContainInternalFault(const ErrorDTO& error) noexcept;
   [[nodiscard]] Result<AuthoringAdmissionDTO> ReplaceManagerLivenessRequiredSet(
       const ManagerLivenessRequiredSetDTO& required_set);
 
@@ -1046,6 +1067,10 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// Retire the exclusive manual claim only after exact operation cleanup.
   /// Reuses the ordinary owner reconciliation lane; Stop never waits for it.
   [[nodiscard]] Result<void> reconcile_manual_operation_admission();
+  /// Whether a Stopped operation's gripper cancel is still in flight: its Stop
+  /// has settled, but a Reset reopens the gripper only on the controller's
+  /// terminal for the cancelled goal. The caller holds `submission_mutex_`.
+  [[nodiscard]] bool stopped_gripper_cancel_pending(const OperationNumber& operation_id) const;
 
   [[nodiscard]] std::vector<ResourceSlotSnapshotDTO> resource_snapshot() const;
 
@@ -1344,6 +1369,10 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// (the operator alarm) and owes the episode's one log line. Memory only.
   void note_journal_records_lost_locked(const JournalRecord& first, std::uint64_t count,
                                         const ErrorDTO& error);
+  /// Writer thread: fills each posted latch row from its episode (one short
+  /// lock per row, the texts made after it); a row whose episode's ring place
+  /// was reused is skipped and noted lost. Returns the rows lost.
+  std::uint64_t copy_journal_cell_latch_rows(std::span<JournalRecord> taken) noexcept;
   /// Writer thread: takes the queue, copies Stop rows, writes, records
   /// losses, logs an episode start, ends an episode once the queue is written
   /// empty. False when nothing was posted.
@@ -1689,7 +1718,13 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// Builds the full `component_fault` `ErrorDTO` from a retained cause,
   /// off the Stop acceptance hot path.
   [[nodiscard]] static ErrorDTO component_fault_error(const ComponentFaultCause& cause);
-  void refresh_cell_latch_locked(bool arm);
+  /// Recomputes the latch; when the cell latched or its latch cleared, posts
+  /// that row with this instant, without a wake: the caller wakes the journal
+  /// writer after its unlock. Allocates nothing (Stop acceptance path).
+  void refresh_cell_latch_locked(bool arm) noexcept;
+  /// Keeps the present causes in the episode, opening one at the first cause.
+  void note_cell_latch_causes_locked() noexcept;
+  void post_cell_latch_row_locked(bool latched, std::int64_t occurred_at_ns) noexcept;
   /// Every component in the cell is healthy and idle (or latch-exempt).
   [[nodiscard]] bool cell_settled_locked() const;
   [[nodiscard]] bool cell_latched_locked() const;
@@ -2132,6 +2167,35 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// component in the cell, and whether a latch condition is armed.
   std::vector<ComponentState> component_states_;
   bool cell_latch_armed_{};
+  /// Causes kept of one latch episode, one per component and kind. That more
+  /// were present is kept as an approximate count.
+  static constexpr std::size_t kMaximumCellLatchCauses = 16U;
+  /// Latch episodes whose rows may wait for the journal writer.
+  static constexpr std::size_t kCellLatchEpisodeCapacity = 16U;
+  /// One latch episode's facts for History, of fixed size.
+  struct CellLatchEpisode final {
+    struct Cause final {
+      BoundedStopText<128U> component_id{};
+      CellLatchCauseKind kind{CellLatchCauseKind::kFault};
+      /// A name of the fixed wire tables; empty when the cause has none.
+      std::string_view code{};
+    };
+    std::uint64_t number{};
+    std::int64_t latched_at_ns{};
+    /// In the order they joined: the latched row has the first `latched_count`.
+    std::array<Cause, kMaximumCellLatchCauses> causes{};
+    std::size_t count{};
+    std::size_t latched_count{};
+    /// Not 0: more causes were present than kept; approximate
+    /// (JournalCellLatchChanged::more_causes).
+    std::uint32_t more{};
+    std::uint32_t latched_more{};
+  };
+  /// Episode `number` is at `number % kCellLatchEpisodeCapacity`; the newest
+  /// is `cell_latch_episode_`, open from its latched to its cleared row.
+  std::array<CellLatchEpisode, kCellLatchEpisodeCapacity> cell_latch_episodes_{};
+  std::uint64_t cell_latch_episode_{};
+  bool cell_latch_episode_open_{};
   /// Written once by `set_stop_listener`; read after unlock with no lock.
   std::atomic<IStopListener*> stop_listener_{nullptr};
   /// Engines held by a running immediate component step

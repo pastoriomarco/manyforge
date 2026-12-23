@@ -32,10 +32,12 @@
 // their meaning are unchanged, and either spelling is read.
 
 #include "manyforge_program_engine/event_loop.hpp"
+#include "manyforge_program_engine/history_records.hpp"
 #include "manyforge_program_engine/program_values.hpp"
 #include "manyforge_program_engine/types.hpp"
 #include "manyforge_program_engine/value_store.hpp"
 
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -146,10 +148,14 @@ class PersistentRegister {
   /// version (the file is left untouched), and with
   /// `persistent_key_storage_unavailable` when it cannot be read or has
   /// another layout. `directory` must be absolute; `application_start_id` is
-  /// 16 lowercase hex, not all zeros.
+  /// 16 lowercase hex, not all zeros. `records` (null: none): History learns
+  /// from the writer that the values could not be saved (the first failed
+  /// write) and that they are saved again (no failure for `records_quiet`
+  /// after the write that succeeded).
   [[nodiscard]] static std::variant<std::unique_ptr<PersistentRegister>, TypedError>
   Open(const std::filesystem::path &directory, std::string application_start_id,
-       LogSink &log);
+       LogSink &log, RecordSubmitter *records = nullptr,
+       std::chrono::nanoseconds records_quiet = std::chrono::nanoseconds(kHistoryEpisodeQuiet));
   /// Writes the latest state, then ends the writer.
   ~PersistentRegister();
   PersistentRegister(const PersistentRegister &) = delete;
@@ -171,7 +177,7 @@ class PersistentRegister {
   [[nodiscard]] KeyValues Restore(std::string_view project_path,
                                   const ProgramValues &program) const;
   /// Forgets a stored value the committed Program refuses; the notice is
-  /// kept for the starting run's audit (TakeNotices).
+  /// kept for History (TakeNotices).
   void Drop(std::string_view project_path, std::string_view key,
             std::string_view reason, const TypedError &error,
             const RegisterEditIdentity &edit);
@@ -211,6 +217,7 @@ class PersistentRegister {
       std::string_view project_path) const;
   /// Recent attributed changes of one project, oldest first.
   [[nodiscard]] std::vector<CanonicalValue> Edits(std::string_view project_path) const;
+  /// Every value dropped since the last call (Reconcile, Drop), for History.
   [[nodiscard]] std::vector<PersistentNotice> TakeNotices();
 
   /// The value store's side for one project and run (or none between runs).
@@ -243,7 +250,7 @@ class PersistentRegister {
   };
 
   PersistentRegister(std::filesystem::path path, std::string application_start_id,
-                     LogSink &log);
+                     LogSink &log, RecordSubmitter *records, std::chrono::nanoseconds records_quiet);
   [[nodiscard]] std::optional<TypedError> Load();
   /// Load read 0.4.2's register (OD-517 E-3): Open writes it as v6.
   bool migrated_{false};
@@ -262,6 +269,15 @@ class PersistentRegister {
                                      std::uint64_t sequence,
                                      const CanonicalValue *previous_value = nullptr) const;
   void Write(std::stop_token stop);
+  /// The writer's failed writes, from the first until the values stayed saved.
+  struct FailedSaves {
+    std::uint64_t count{0U};
+    std::chrono::steady_clock::time_point first{};
+    /// The write that succeeded after them; none while they fail.
+    std::optional<std::chrono::steady_clock::time_point> saved;
+  };
+  void RecordSaveFailed(const std::string &failure, const Delta *delta);
+  void RecordSavedAgain(const FailedSaves &failed);
   /// The writer's one file replacement; the failure text, empty on success.
   [[nodiscard]] std::string WriteState(const State &state) const;
   [[nodiscard]] static std::string Encode(const State &state);
@@ -269,6 +285,8 @@ class PersistentRegister {
   std::filesystem::path path_;
   std::string application_start_id_;
   LogSink &log_;
+  RecordSubmitter *const records_;
+  const std::chrono::nanoseconds records_quiet_;
   // Event loop only.
   Rows rows_;
   std::deque<CanonicalValue> edits_;
@@ -281,6 +299,7 @@ class PersistentRegister {
   std::optional<Delta> pending_;
   // The writer's own document (set before its thread starts).
   State written_;
+  HistoryEncoder encoder_;
   std::jthread writer_;
 };
 

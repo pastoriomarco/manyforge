@@ -3,8 +3,8 @@
 #include <cmath>
 #include "roboplan_planner_backend_test_access.hpp"
 
-#include <manyforge_core/process_diagnostics.hpp>
 #include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_roboplan/host_error_report.hpp>
 #include <manyforge_roboplan/roboplan_planner_backend.hpp>
 #include <mutex>
 #include <optional>
@@ -22,15 +22,12 @@ using core::ErrorCode;
 using core::ErrorDTO;
 
 // Declared before the projection lock: what admission's offer restore left
-// is released, and its refusal logged, after the lock (OD-649).
+// is released, and its refusal reported, after the lock.
 struct AfterProjectionLock final {
-  OccupancyMapRestore restore;
+  OccupancyMapRestore restore{};
   ~AfterProjectionLock() {
-    if (restore.refusal)
-      core::LogLine(core::LogSeverity::kError,
-                    "occupancy map: the planner refused the map: " +
-                        core::ErrorJson(*restore.refusal),
-                    restore.refusal->code);
+    if (restore.refusal) restore.condition->Raise(std::move(*restore.refusal));
+    if (restore.refusal_ended) restore.condition->Clear();
   }
 };
 

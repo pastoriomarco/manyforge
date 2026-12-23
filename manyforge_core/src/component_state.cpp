@@ -145,14 +145,20 @@ ComponentState presented_member_state(ComponentState member, const ComponentStat
 
 namespace {
 
-[[nodiscard]] bool offline_by_operator(const ComponentState& state) noexcept {
-  return state.lifecycle == ComponentLifecycle::kOffline && state.reason &&
-         (state.reason->code == kShutdownByOperatorReason ||
-          state.reason->code == kComponentRebootingReason);
+/// The component state's reason code; empty without one.
+[[nodiscard]] std::string_view stated_reason(const ComponentState& state) noexcept {
+  return state.reason ? std::string_view(state.reason->code) : std::string_view{};
 }
 
-[[nodiscard]] bool through_owner(const ComponentState& state) noexcept {
-  return state.owner_id && state.reason && state.reason->code == kOwnerUnavailableReason;
+[[nodiscard]] bool offline_by_operator(const ComponentState& state,
+                                       const std::string_view reason) noexcept {
+  return state.lifecycle == ComponentLifecycle::kOffline &&
+         (reason == kShutdownByOperatorReason || reason == kComponentRebootingReason);
+}
+
+[[nodiscard]] bool through_owner(const ComponentState& state,
+                                 const std::string_view reason) noexcept {
+  return state.owner_id && reason == kOwnerUnavailableReason;
 }
 
 [[nodiscard]] const ComponentState* owner_of(const ComponentState& member,
@@ -163,63 +169,87 @@ namespace {
   return owner == states.end() ? nullptr : &*owner;
 }
 
-}  // namespace
-
-bool latch_exempt(const ComponentState& state, const std::vector<ComponentState>& states) {
+/// `reason_of(state)` is the reason code each state counts with.
+template <typename ReasonOf>
+[[nodiscard]] bool latch_exempt_by(const ComponentState& state,
+                                   const std::vector<ComponentState>& states,
+                                   const ReasonOf& reason_of) {
   if (std::find(state.capabilities.begin(), state.capabilities.end(), Capability::kSimReset) !=
       state.capabilities.end()) return true;
   if (state.stop) return false;
-  if (offline_by_operator(state)) return true;
-  if (!through_owner(state)) return false;
+  const auto reason = reason_of(state);
+  if (offline_by_operator(state, reason)) return true;
+  if (!through_owner(state, reason)) return false;
   const auto* owner = owner_of(state, states);
   return owner != nullptr && (owner->lifecycle == ComponentLifecycle::kNotPrepared ||
-                              offline_by_operator(*owner));
+                              offline_by_operator(*owner, reason_of(*owner)));
 }
 
-std::vector<CellLatchCause> cell_latch_causes(const std::vector<ComponentState>& states) {
-  std::vector<CellLatchCause> causes;
-  const auto listed = [&](const std::string& id) {
-    return std::any_of(causes.begin(), causes.end(),
-                       [&](const auto& cause) {
-                         return cause.component_id == id && cause.kind != CellLatchCauseKind::kStop;
-                       });
+}  // namespace
+
+bool latch_exempt(const ComponentState& state, const std::vector<ComponentState>& states) {
+  return latch_exempt_by(state, states, stated_reason);
+}
+
+void visit_cell_latch_causes(const std::vector<ComponentState>& states,
+                             CellLatchCauseVisitor& visitor) {
+  const auto reason_of = [&visitor](const ComponentState& state) noexcept {
+    return visitor.stop_unconfirmed(state.component_id) ? kStopUnconfirmedReason
+                                                        : stated_reason(state);
   };
   for (const auto& state : states) {
-    if (latch_exempt(state, states)) continue;
-    if (state.stop && std::none_of(causes.begin(), causes.end(), [&](const auto& cause) {
-          return cause.component_id == state.component_id && cause.kind == CellLatchCauseKind::kStop;
-        }))
-      causes.push_back({state.component_id, CellLatchCauseKind::kStop, std::nullopt, state.stop});
-    if (through_owner(state)) {
-      // One cause, one entry: the owner, not its members.
-      if (listed(*state.owner_id)) continue;
+    if (latch_exempt_by(state, states, reason_of)) continue;
+    if (state.stop)
+      visitor.cause(state.component_id, CellLatchCauseKind::kStop, nullptr, &*state.stop, false);
+    const auto reason = reason_of(state);
+    if (through_owner(state, reason)) {
+      // The owner is the cause, not its members.
       const auto* owner = owner_of(state, states);
       if (owner != nullptr && owner->stop) continue;
       if (owner != nullptr && owner->lifecycle == ComponentLifecycle::kFault)
-        causes.push_back(
-            {owner->component_id, CellLatchCauseKind::kFault,
-             owner->fault ? std::optional<Fault>(*owner->fault) : std::nullopt});
+        visitor.cause(owner->component_id, CellLatchCauseKind::kFault, owner->fault.get(), nullptr,
+                      false);
       else
-        causes.push_back({*state.owner_id, CellLatchCauseKind::kOffline, std::nullopt});
+        visitor.cause(*state.owner_id, CellLatchCauseKind::kOffline, nullptr, nullptr, false);
       continue;
     }
-    if (listed(state.component_id)) continue;
     if (state.lifecycle == ComponentLifecycle::kFault) {
-      causes.push_back(
-          {state.component_id, CellLatchCauseKind::kFault,
-           state.fault ? std::optional<Fault>(*state.fault) : std::nullopt});
+      visitor.cause(state.component_id, CellLatchCauseKind::kFault, state.fault.get(), nullptr,
+                    false);
     } else if (state.lifecycle == ComponentLifecycle::kOffline) {
-      causes.push_back({state.component_id, CellLatchCauseKind::kOffline, std::nullopt});
-    } else if (state.activity == ComponentActivity::kUnknown) {
+      visitor.cause(state.component_id, CellLatchCauseKind::kOffline, nullptr, nullptr, false);
+    } else if (state.activity == ComponentActivity::kUnknown ||
+               visitor.stop_unconfirmed(state.component_id)) {
       // A failed Stop's "stop unconfirmed" (§3.6 F2) names its reason.
-      const bool stop_unconfirmed =
-          state.reason.has_value() && state.reason->code == kStopUnconfirmedReason;
-      causes.push_back({state.component_id, CellLatchCauseKind::kActivityUnknown, std::nullopt,
-                        std::nullopt,
-                        stop_unconfirmed ? state.reason : std::optional<ComponentStateReason>{}});
+      visitor.cause(state.component_id, CellLatchCauseKind::kActivityUnknown, nullptr, nullptr,
+                    reason == kStopUnconfirmedReason);
     }
   }
-  return causes;
+}
+
+std::vector<CellLatchCause> cell_latch_causes(const std::vector<ComponentState>& states) {
+  struct List final : CellLatchCauseVisitor {
+    void cause(const std::string& component_id, const CellLatchCauseKind kind, const Fault* fault,
+               const ComponentStop* stop, const bool unconfirmed) override {
+      // One entry per component for its stop, and one for anything else.
+      const bool is_stop = kind == CellLatchCauseKind::kStop;
+      if (std::any_of(causes.begin(), causes.end(), [&](const auto& listed) {
+            return listed.component_id == component_id &&
+                   (listed.kind == CellLatchCauseKind::kStop) == is_stop;
+          }))
+        return;
+      CellLatchCause row;
+      row.component_id = component_id;
+      row.kind = kind;
+      if (fault != nullptr) row.fault = *fault;
+      if (stop != nullptr) row.stop = *stop;
+      if (unconfirmed) row.reason = ComponentStateReason{std::string(kStopUnconfirmedReason)};
+      causes.push_back(std::move(row));
+    }
+    std::vector<CellLatchCause> causes;
+  } list;
+  visit_cell_latch_causes(states, list);
+  return std::move(list.causes);
 }
 
 std::string_view to_string(const ComponentLifecycle value) noexcept {

@@ -9,7 +9,6 @@
   "history_record_kinds": [
     "command_finished",
     "program_node_attempt_finished",
-    "program_node_counts",
     "program_node_mock_simulation",
     "program_run_finished",
     "program_run_started"
@@ -36,6 +35,10 @@
       "outcome": "succeeded"
     },
     "read_part_initial": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "record_ack_timeout": {
       "error_code": null,
       "outcome": "succeeded"
     },

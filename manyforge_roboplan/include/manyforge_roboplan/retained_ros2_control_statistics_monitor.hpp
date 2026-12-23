@@ -53,12 +53,14 @@ struct RetainedControllerStatisticsSnapshot final {
 
 class RetainedControllerStatisticsMonitor final {
 public:
-  using Warning = std::function<void(const std::string &)>;
+  /// The worst period of the current activation went beyond the margin
+  /// (both in seconds): called once per activation, outside the lock.
+  using Late = std::function<void(double worst_period_s, double margin_s)>;
 
   /// Throws on an unusable configuration (no names or update rate).
   RetainedControllerStatisticsMonitor(RetainedControllerStatisticsConfig config,
                                       std::shared_ptr<core::IClock> clock,
-                                      Warning warning);
+                                      Late late);
 
   /// One statistics update, received at local time `receipt_ns`.
   void Observe(const pal_statistics_msgs::msg::Statistics &message,
@@ -79,16 +81,15 @@ public:
 private:
   const RetainedControllerStatisticsConfig config_;
   std::shared_ptr<core::IClock> clock_;
-  const Warning warning_;
+  const Late late_;
   const std::string min_name_;
   const std::string sample_count_name_;
   mutable std::mutex mutex_;
   RetainedControllerStatisticsSnapshot snapshot_;
   std::optional<core::TimePoint> last_receipt_ns_;
-  /// The worst period last warned about: the statistic is a since-activation
-  /// worst, so each value is warned about once (a new worst, or a new
-  /// activation's), not repeated on every update.
-  std::optional<double> last_warned_period_s_;
+  /// The current activation was reported late. The statistic is a
+  /// since-activation worst: back within the margin is a new activation.
+  bool late_reported_{false};
 };
 
 } // namespace manyforge::roboplan_backend

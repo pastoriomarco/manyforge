@@ -1,0 +1,186 @@
+{
+  "endpoints": {
+    "127.0.0.1:8000": {
+      "response": {
+        "data": [
+          {
+            "aliases": [
+              "qwen3.6-35b-a3b-nvfp4-tq-mtp-manyforge"
+            ],
+            "created": 1797957368,
+            "id": "qwen3.6-35b-a3b-nvfp4-tq-mtp-manyforge",
+            "meta": {
+              "ftype": "Q4_K - Medium",
+              "n_ctx": 16384,
+              "n_ctx_train": 262144,
+              "n_embd": 4096,
+              "n_params": 8190735360,
+              "n_vocab": 151936,
+              "size": 5021827072,
+              "vocab_type": 2
+            },
+            "object": "model",
+            "owned_by": "llamacpp",
+            "tags": []
+          }
+        ],
+        "models": [
+          {
+            "capabilities": [
+              "completion",
+              "multimodal"
+            ],
+            "description": "",
+            "details": {
+              "families": [
+                ""
+              ],
+              "family": "",
+              "format": "gguf",
+              "parameter_size": "",
+              "parent_model": "",
+              "quantization_level": ""
+            },
+            "digest": "",
+            "model": "qwen3.6-35b-a3b-nvfp4-tq-mtp-manyforge",
+            "modified_at": "",
+            "name": "qwen3.6-35b-a3b-nvfp4-tq-mtp-manyforge",
+            "parameters": "",
+            "size": "",
+            "tags": [
+              ""
+            ],
+            "type": "model"
+          }
+        ],
+        "object": "list"
+      },
+      "status": 200
+    },
+    "127.0.0.1:8200": {
+      "response": {
+        "data": [
+          {
+            "aliases": [
+              "cosmos-reason2-8b",
+              "qwen3.6-35b-a3b-nvfp4-tq-mtp-manyforge"
+            ],
+            "created": 1797957368,
+            "id": "cosmos-reason2-8b",
+            "meta": {
+              "ftype": "Q4_K - Medium",
+              "n_ctx": 16384,
+              "n_ctx_train": 262144,
+              "n_embd": 4096,
+              "n_params": 8190735360,
+              "n_vocab": 151936,
+              "size": 5021827072,
+              "vocab_type": 2
+            },
+            "object": "model",
+            "owned_by": "llamacpp",
+            "tags": []
+          }
+        ],
+        "models": [
+          {
+            "capabilities": [
+              "completion",
+              "multimodal"
+            ],
+            "description": "",
+            "details": {
+              "families": [
+                ""
+              ],
+              "family": "",
+              "format": "gguf",
+              "parameter_size": "",
+              "parent_model": "",
+              "quantization_level": ""
+            },
+            "digest": "",
+            "model": "cosmos-reason2-8b",
+            "modified_at": "",
+            "name": "cosmos-reason2-8b",
+            "parameters": "",
+            "size": "",
+            "tags": [
+              ""
+            ],
+            "type": "model"
+          }
+        ],
+        "object": "list"
+      },
+      "status": 200
+    }
+  },
+  "exchanges": {
+    "sha256:ad2d94bcf8f0b578b603653869c2d1072c4c06a672e46768da4d87443f9e9225": {
+      "address": "127.0.0.1:8000",
+      "request": {
+        "max_tokens": 512,
+        "messages": [
+          {
+            "content": [
+              {
+                "text": "You are planning a top-down pick for a UR5 cell. Inspect the attached scene snapshot and choose exactly one visible target: `left_part` or `right_part`. Both parts are 0.02 m cubes on the table. In the robot's base frame the centre of `left_part` is at x 0.4, y -0.14, z 0.009 and the centre of `right_part` is at x 0.4, y 0.14, z 0.009 (metres). Return JSON only, with exactly these members: - `selected_object_id`: string, one of `left_part` or `right_part` - `approach_pose`: a pose - `grasp_pose`: a pose - `confidence`: number from 0.0 to 1.0 - `reason`: short string. A pose is an object with exactly three members: `frame_ref`, always {'kind': 'target_frame', 'frame': {'component_id': 'ur5_robot', 'frame_id': 'base'}}; `position_m`, a list [x, y, z] in metres; `orientation`, always {'rpy_deg': [180.0, 0.0, -90.0]} (the tool points down). A pose places the gripper's mounting face, not its fingertips. `grasp_pose` has the x and y of the chosen part and z 0.174. `approach_pose` is straight above it, at z 0.254.",
+                "type": "text"
+              },
+              {
+                "image_url": {
+                  "url": "sha256:dba49abb470088a4b4a674ecbbee177166bb329e7fc5c79bf5f2219a397182a0"
+                },
+                "type": "image_url"
+              }
+            ],
+            "role": "user"
+          }
+        ],
+        "model": "cosmos-reason2-8b",
+        "response_format": {
+          "type": "json_object"
+        },
+        "stream": false
+      },
+      "response": {
+        "choices": [
+          {
+            "finish_reason": "stop",
+            "index": 0,
+            "message": {
+              "content": "```json\n{\n  \"selected_object_id\": \"left_part\",\n  \"approach_pose\": {\n    \"frame_ref\": {\n      \"kind\": \"target_frame\",\n      \"frame\": {\n        \"component_id\": \"ur5_robot\",\n        \"frame_id\": \"base\"\n      }\n    },\n    \"position_m\": [\n      0.4,\n      -0.14,\n      0.254\n    ],\n    \"orientation\": {\n      \"rpy_deg\": [\n        180.0,\n        0.0,\n        -90.0\n      ]\n    }\n  },\n  \"grasp_pose\": {\n    \"frame_ref\": {\n      \"kind\": \"target_frame\",\n      \"frame\": {\n        \"component_id\": \"ur5_robot\",\n        \"frame_id\": \"base\"\n      }\n    },\n    \"position_m\": [\n      0.4,\n      -0.14,\n      0.174\n    ],\n    \"orientation\": {\n      \"rpy_deg\": [\n        180.0,\n        0.0,\n        -90.0\n      ]\n    }\n  },\n  \"confidence\": 0.95,\n  \"reason\": \"The left part is positioned closer to the robot's base, making it more accessible for a top-down pick. Its coordinates (x 0.4, y -0.14) place it within the robot's operational range, and the approach and grasp poses align with the robot's mounting face orientation.\"\n}\n```",
+              "role": "assistant"
+            }
+          }
+        ],
+        "created": 1797957384,
+        "id": "chatcmpl-LPCyl6yRWWfcAl0Ae7UvSnXx2uzNPdof",
+        "model": "qwen3.6-35b-a3b-nvfp4-tq-mtp-manyforge",
+        "object": "chat.completion",
+        "system_fingerprint": "b10373-38406d597",
+        "timings": {
+          "cache_n": 0,
+          "predicted_ms": 13327.04,
+          "predicted_n": 326,
+          "predicted_per_second": 24.461545849641027,
+          "predicted_per_token_ms": 40.88049079754602,
+          "prompt_ms": 1141.495,
+          "prompt_n": 641,
+          "prompt_per_second": 561.5442906013606,
+          "prompt_per_token_ms": 1.7808034321372854
+        },
+        "usage": {
+          "completion_tokens": 326,
+          "prompt_tokens": 641,
+          "prompt_tokens_details": {
+            "cached_tokens": 0
+          },
+          "total_tokens": 967
+        }
+      },
+      "status": 200
+    }
+  }
+}

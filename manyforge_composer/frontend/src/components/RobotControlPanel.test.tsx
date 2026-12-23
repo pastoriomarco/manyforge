@@ -12,6 +12,7 @@ import type { LogicalSceneProjection } from '../types/api';
 import { buildGripperCommandIntent, initialRobotControlState, robotControlReducer, selectedStatusForState } from '../state/robotControl';
 import { gripperReceiptFixture, readyState, statusFixture } from '../testFixtures/robotControl';
 import { tcpEntryIdentityKey } from '../types/robotControl';
+import { requestOpenSettings } from '../state/settingsNavigation';
 
 it('rounds clearance distances around 10 mm and preserves negative values', () => {
   expect(formatClearanceDistanceMm(0.6133268110570969)).toBe('0.61 mm');
@@ -1037,4 +1038,38 @@ it('starts at the final sample, and Play and replay restart from sample zero', a
     await act(() => root.unmount());
     vi.useRealTimers();
   }
+});
+
+it('a recovery request puts the focus on Reset operation of the open panel', async () => {
+  // Node has no global event target; the browser's is the window.
+  const events = new EventTarget();
+  vi.stubGlobal('addEventListener', events.addEventListener.bind(events));
+  vi.stubGlobal('removeEventListener', events.removeEventListener.bind(events));
+  vi.stubGlobal('dispatchEvent', events.dispatchEvent.bind(events));
+  const ready = readyState();
+  const state = { ...ready, phase: 'completed' as const, preview: null, ghost: null, operation: {
+    operationId: 1, operationRevision: 2, resident: true, state: 'intervention_required' as const,
+    progress: 0.16, stopEventId: 37, payloadKind: 'motion' as const,
+    terminalError: { code: 'component_fault', producer: 'kernel',
+      details: { component_id: 'lite6', fault_code: 'fault_communication' } },
+  } };
+  const base = useRobotControl(true);
+  const host = robotPanelHost();
+  const root = createRoot(host.host as unknown as Element);
+  await act(() => root.render(<RobotControlPanelView enabled controller={{
+    ...base, state, currentStatus: state.status, selectedStatus: selectedStatusForState(state),
+    motionTargets: [state.status!.directControl!], manualControlAllowed: true,
+    manualControlUnavailableReason: null,
+    setManualPanelVisible: vi.fn(), reportAuthoringPending: vi.fn(),
+  }} />));
+  const button = host.findElement('Reset operation') as { focus: unknown };
+  const focus = vi.fn();
+  button.focus = focus;
+  requestOpenSettings('robot');
+  expect(focus).not.toHaveBeenCalled();
+  requestOpenSettings('robot-recovery');
+  expect(focus).toHaveBeenCalledOnce();
+  await act(() => root.unmount());
+  requestOpenSettings('robot-recovery');
+  expect(focus).toHaveBeenCalledOnce();
 });

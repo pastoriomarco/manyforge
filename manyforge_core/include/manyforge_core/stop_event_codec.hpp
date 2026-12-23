@@ -30,7 +30,8 @@ namespace manyforge::core {
 
 /// Canonical JSON of the `stop_event_completed` row: result, completion time
 /// and the outcome of every covered participant (contract §5.11 "Completed",
-/// with the containing stage as index and stage kind, coordinator N4).
+/// with the containing stage as index and stage kind, coordinator N4), and why
+/// a Stop ran differently than asked (`StopDeviation`), its errors whole.
 [[nodiscard]] std::string EncodeStopEventCompleted(const StopEventRecord& record);
 
 /// Text of an encoded error code (`StopCoveredEntry::error_code`,

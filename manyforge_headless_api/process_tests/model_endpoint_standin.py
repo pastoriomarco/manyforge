@@ -31,6 +31,9 @@ recording, never over an existing one. The viewer frame for a recording is
 MANYFORGE_SNAPSHOT_RECORD_IMAGE: a JPEG of the Scenario's scene from a real
 viewer (Composer's `/api/scene/snapshot/render?width=640&height=480&format=jpeg`
 with the Scenario loaded in a browser).
+
+The committed recordings are the answers of Cosmos-Reason2-8B (Q4_K_M,
+llama.cpp, temperature 0), served under each Deployment's model name.
 """
 
 from __future__ import annotations

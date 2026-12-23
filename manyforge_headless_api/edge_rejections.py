@@ -1,8 +1,9 @@
 """Requests rejected at Headless's edge, counted per source (C25, OD-549 (9)).
 
 A request rejected before it reaches any component (a malformed or
-oversized body, a missing member, an unknown id) is answered with its error
-whole and no reference, and is not recorded one by one. Headless counts
+oversized body, a missing member, an unknown id), a connection over the
+limit and a control session closed for a broken link rule are answered with
+their error whole and no reference, and are not recorded one by one. Headless counts
 these rejections per source (the client address) in fixed one-minute
 windows; when a window closes with a nonzero count it writes one History
 record per source (``requests_rejected``): the window's start and end, the
@@ -26,6 +27,9 @@ import logging
 import time
 from typing import Any, Final
 
+from .error_render import cut_to_ceiling
+from .native import HeadlessApiError
+
 _LOGGER = logging.getLogger(__name__)
 
 #: The window's length: fixed one-minute windows on the monotonic clock.
@@ -42,7 +46,7 @@ class EdgeRejectionWindows:
     def __init__(
         self,
         capacity: int,
-        core: Any,
+        write: Callable[[list[dict[str, Any]]], None],
         *,
         monotonic_ns: Callable[[], int] = time.monotonic_ns,
         wall_ns: Callable[[], int] = time.time_ns,
@@ -52,7 +56,8 @@ class EdgeRejectionWindows:
             # C16: a capacity is refused at configuration.
             raise ValueError("the edge-rejection source capacity must be at least 1")
         self._capacity = capacity
-        self._core = core
+        # Takes one closed window's records, together.
+        self._write = write
         self._monotonic_ns = monotonic_ns
         self._wall_ns = wall_ns
         self._timer = timer
@@ -106,19 +111,56 @@ class EdgeRejectionWindows:
         self._start_ns = None
         self._sources = {}
         self._other = None
-        for source, count, first in entries:
-            try:
-                self._core.record_request_rejections(
-                    source=source,
-                    window_start_ns=start_wall,
-                    window_end_ns=start_wall + WINDOW_NS,
-                    count=count,
-                    first_rejection=first,
-                )
-            except Exception:  # noqa: BLE001 - a lost History line never fails a request
-                _LOGGER.warning(
-                    "request_rejections_record_failed", extra={"source": source}, exc_info=True
-                )
+        self._write([{
+            "source": source,
+            "window_start_ns": start_wall,
+            "window_end_ns": start_wall + WINDOW_NS,
+            "count": count,
+            "first_rejection": first,
+        } for source, count, first in entries])
+
+
+def record_windows(core: Any, records: list[dict[str, Any]]) -> None:
+    """Hand one closed window's records to the core's History."""
+
+    for record in records:
+        try:
+            core.record_request_rejections(**record)
+        except Exception:  # noqa: BLE001 - a lost History line never fails a request
+            _LOGGER.warning(
+                "request_rejections_record_failed",
+                extra={"source": record["source"], "lost_requests": record["count"]},
+                exc_info=True,
+            )
+
+
+class EdgeRefusal(HeadlessApiError):
+    """A request refused before it reached any owner (a missing or malformed
+    key, a value of another application start): counted per source, unless a
+    command's own record keeps it (its ``reference`` is set)."""
+
+
+def invalid_request_rejection(code: str, producer: str, message: str) -> dict[str, Any]:
+    """A request-validation refusal as the window keeps it: its message names
+    each refused field and why (the field paths are the caller's, so the text
+    is outside text)."""
+
+    text = cut_to_ceiling(message)
+    return {
+        "code": code,
+        "producer": producer,
+        "external_text": {"text": text.text, "cut": text.cut},
+    }
+
+
+def refusal_rejection(error: HeadlessApiError) -> dict[str, Any]:
+    """An ``EdgeRefusal`` as the window keeps it, whole."""
+
+    kept = {"code": error.code, "producer": error.producer}
+    for name in ("reason", "details", "cause", "external_text"):
+        if value := getattr(error, name, None):
+            kept[name] = value
+    return kept
 
 
 def request_source(scope: Mapping[str, Any]) -> str | None:
@@ -128,4 +170,12 @@ def request_source(scope: Mapping[str, Any]) -> str | None:
     return str(client[0]) if client else None
 
 
-__all__ = ["EdgeRejectionWindows", "WINDOW_NS", "request_source"]
+__all__ = [
+    "EdgeRefusal",
+    "EdgeRejectionWindows",
+    "WINDOW_NS",
+    "invalid_request_rejection",
+    "record_windows",
+    "refusal_rejection",
+    "request_source",
+]

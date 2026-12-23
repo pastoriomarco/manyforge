@@ -311,6 +311,51 @@ TEST(AttemptInputs, ASourcedPoseInARuntimeObjectsFrameFollowsItsSource) {
   EXPECT_EQ(Member(problem.as_object(), "problem"), Text("unknown_reference"));
 }
 
+// The motions of a planned pick read its result as Plan pick sequence stores
+// it: each pose in the base frame the plan was made in.
+TEST(AttemptInputs, AMotionTakesItsGoalAndPathFromAStoredPickPlan) {
+  const auto list = [](CanonicalValue::Array items) { return CanonicalValue(std::move(items)); };
+  const CanonicalValue pose(Object{
+      {"frame_ref",
+       CanonicalValue(Object{{"kind", CanonicalValue("target_frame")},
+                             {"frame", CanonicalValue(Object{{"component_id", CanonicalValue("lite6_robot")},
+                                                             {"frame_id", CanonicalValue("base")}})}})},
+      {"position_m", list({CanonicalValue(0.1), CanonicalValue(0.0), CanonicalValue(0.2)})},
+      {"orientation", CanonicalValue(Object{{"xyzw", list({CanonicalValue(1.0), CanonicalValue(0.0),
+                                                           CanonicalValue(0.0), CanonicalValue(0.0)})}})}});
+  const CanonicalValue plan(Object{
+      {"approach_pose", pose}, {"descend_path", list({pose, pose})}, {"pick_pose", pose},
+      {"retreat_path", list({pose, pose})}, {"retreat_pose", pose},
+      {"selected_object_id", CanonicalValue("part")},
+      {"tool_position", CanonicalValue(Object{{"kind", CanonicalValue("linear_m")}, {"value_m", CanonicalValue(0.0)}})}});
+  auto store = OpenStore(Program({Key("plan", "pick_planning_result")}));
+  WriteNodeResult(*store, "plan", plan, "plan_pick");
+  struct Use {
+    const char *node;
+    const char *parameter;
+    const char *field;
+    link::ProgramValueType type;
+  };
+  for (const Use &use : {Use{"motion.move_to_pose", "goal", "approach_pose", link::ProgramValueType::stored_pose},
+                         Use{"motion.follow_cartesian_path", "path", "descend_path",
+                             link::ProgramValueType::cartesian_path}}) {
+    SCOPED_TRACE(use.field);
+    AttemptInputRequest request = Request(use.node, "move");
+    request.value_sources.push_back(
+        Source(request, use.parameter, SourceKind::kBlackboardField, "plan", use.field));
+    request.value_sources.back().value_type = use.type;
+    const auto resolved = ResolveAttemptInputs(*store, Catalog(), request);
+    if (const auto *failure = std::get_if<NodeFailure>(&resolved)) {
+      const CanonicalValue::Object details = PresentedDetails(*failure);
+      const CanonicalValue problem = Member(details, "problem");
+      ADD_FAILURE() << Member(problem.as_object(), "path").as_string() << ": "
+                    << Member(problem.as_object(), "problem").as_string();
+      continue;
+    }
+    EXPECT_NE(Json(std::get<AttemptInputs>(resolved).parameters).find_object_member(use.parameter), nullptr);
+  }
+}
+
 TEST(AttemptInputs, UnknownAndMissingParametersAndACatalogProblemAreNamed) {
   auto store = OpenStore(Program({Key("speed", "float64", KeyAccess::kReadWrite, CanonicalValue(1.5))}));
   const CatalogParameterRules &catalog = Catalog();

@@ -437,6 +437,41 @@ TEST(MotionAutomaticRetryReference, CollisionNeedsClosePermissionAndAcceptedClos
   EXPECT_EQ(refused.context.sent.size(), 2U);
 }
 
+// A Stop for a lost robot state contains the motion (execution Stopped), and
+// the Kernel ends the operation itself for intervention, with Reset as the
+// only way on. The move fails with that cause; it never waits for another
+// assessment, whichever of the two arrives first.
+TEST(MotionAutomaticRetryReference, AContainedStopThatNeedsInterventionFailsTheMoveAtOnce) {
+  const auto assessment = [](const std::string &status) {
+    auto row = WithRecovery(Assessment(false, status, false, "Stopped", "effect_uncertain"), "recovery_class",
+                            Text("runtime_collision"));
+    row.emplace_back("operation", Obj({{"state", Text("intervention_required")}}));
+    return row;
+  };
+  const auto result = [] {
+    return WithParticipants(Failed("runtime_monitor_observation_lost", {}, {{"caused_by", CanonicalValue()}}),
+                            "intervention_required", true,
+                            {ParticipantFact("intervention_required", "preempted_by_addressed_stop", "effect_settled")});
+  };
+  for (const bool result_first : {false, true}) {
+    Move move;
+    std::optional<LeafStep> step;
+    if (result_first) {
+      const auto submit = LastSent(move.context);
+      ASSERT_TRUE(JudgeAct(*move.action, move.context, CompleteResultOf(move.context, submit, result())).running());
+      // The motion's own cleanup still runs: not decided yet.
+      ASSERT_TRUE(JudgeAct(*move.action, move.context, AssessmentOf(submit, assessment("waiting"))).running());
+      step = JudgeAct(*move.action, move.context, AssessmentOf(submit, assessment("reset_required")));
+    } else {
+      step = move.Fail(assessment("reset_required"), result());
+    }
+    ASSERT_TRUE(step->failed()) << result_first;
+    EXPECT_EQ(step->failure()->code(), "runtime_monitor_observation_lost");
+    EXPECT_EQ(Acknowledged(move.rig), 0U);
+    EXPECT_EQ(move.context.sent.size(), 1U);  // neither retried nor closed
+  }
+}
+
 TEST(MotionAutomaticRetryReference, NoCollisionRetryWithZeroBudgetOrWhenEndedDuringDelay) {
   Move disabled(With(MoveParameters(), "automatic_retries", Num(0.0)));
   ASSERT_TRUE(disabled.Fail(CollisionAssessment(), CollisionResult()).running());
@@ -1369,13 +1404,13 @@ TEST(MotionAutomaticRetryReference, AMovedNewcomerWhoseRestIsRefusedOnResumeFail
   ASSERT_TRUE(again->Enter(context).running());
   const LeafStep failed = JudgeAct(*again,
       context, RefusedWith(LastSent(context), "operation_recovery_invalid",
-                           "Cartesian continuation lacks exact original-path progress"));
+                           "motion dispatch outcome is not settled"));
   ASSERT_TRUE(failed.failed());
   // C18 (OD-517 E-1): the host's refusal is the typed cause; its words are
   // the cause's outside text.
   ASSERT_NE(failed.failure()->cause(), nullptr);
   ASSERT_NE(failed.failure()->cause()->external_text(), nullptr);
-  EXPECT_NE(failed.failure()->cause()->external_text()->text()->string_view().find("original-path progress"),
+  EXPECT_NE(failed.failure()->cause()->external_text()->text()->string_view().find("dispatch outcome"),
             std::string_view::npos);
 }
 

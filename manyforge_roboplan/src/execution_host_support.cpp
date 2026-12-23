@@ -1,6 +1,9 @@
 #include <manyforge_roboplan/execution_host_support.hpp>
 
 #include <manyforge_core/process_diagnostics.hpp>
+#include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_roboplan/host_error_report.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -53,19 +56,18 @@ std::string_view safety_path_fault_reason(core::SchedulerPriority priority) {
   return "scheduler_unknown_lane_callback_exception";
 }
 
-// Written for the first throw per lane only, so a repeating throw cannot grow
-// the log. A contained lane's later throws are counted by the Kernel internal
-// fault (`later_count` in the runtime-fault status).
-void log_scheduler_callback_exception(core::SchedulerPriority priority,
-                                      const char* exception_text,
-                                      bool contained) {
-  core::LogLine(core::LogSeverity::kError,
-                core::LogText("manyforge_scheduler_callback_exception",
-                              " priority=",
-                              core::scheduler_priority_name(priority),
-                              " contained=", contained ? "true" : "false",
-                              " exception=", exception_text,
-                              " later_throws=not_logged"));
+// History's record of a lane's first throw, with the exception whole; one per
+// lane, so a repeating throw cannot flood. A contained lane's later throws are
+// counted by the Kernel internal fault (`later_count` in the runtime-fault
+// status), which carries no exception text.
+void report_scheduler_callback_exception(core::SchedulerPriority priority,
+                                         std::optional<core::ErrorDTO> thrown) {
+  const std::string_view lane = core::scheduler_priority_name(priority);
+  link::ErrorDetailsExecutionTimingT details;
+  details.element = std::string(lane);
+  RecordHostCondition(core::LogText("scheduler_lane:", lane),
+                  core::MakeError(core::error_codes::kInternalError, std::move(details)),
+                  core::LogSeverity::kError, std::move(thrown));
 }
 
 }  // namespace
@@ -442,7 +444,9 @@ void SimpleScheduler::Worker::worker_loop(std::stop_token st) {
         finish_callback();
         const auto fault = safety_path_fault_reason(priority);
         if (callback_exceptions++ == 0U)
-          log_scheduler_callback_exception(priority, e.what(), !fault.empty());
+          report_scheduler_callback_exception(
+              priority,
+              core::CauseOf(e, core::error_codes::kInvariantViolation, "kernel"));
         if (!fault.empty()) {
           owner->contain_safety_path_fault(fault);
         }
@@ -451,9 +455,7 @@ void SimpleScheduler::Worker::worker_loop(std::stop_token st) {
         finish_callback();
         const auto fault = safety_path_fault_reason(priority);
         if (callback_exceptions++ == 0U)
-          log_scheduler_callback_exception(priority,
-                                           "unknown_non_std_exception",
-                                           !fault.empty());
+          report_scheduler_callback_exception(priority, std::nullopt);
         if (!fault.empty()) {
           owner->contain_safety_path_fault(fault);
         }

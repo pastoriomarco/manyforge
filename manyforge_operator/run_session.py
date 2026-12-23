@@ -26,9 +26,10 @@ import sys
 import tempfile
 import time
 from typing import Callable, Mapping
+import unicodedata
 import uuid
 
-from manyforge_headless_api.error_render import render_token
+from manyforge_headless_api.error_render import cut_to_ceiling, render_token
 
 # v3: the marker carries the run's application end and the Manager's exit;
 # the selection, which holds a marker, follows it.
@@ -260,13 +261,75 @@ def _manager_exit_value(value: object) -> bool:
             and _optional_int(value["exit_status"]) and _optional_int(value["signal"]))
 
 
+# The launcher's own facts, in the marker and the report only when there are
+# any: why it could not start the application, the files it removed for room.
+_LAUNCHER_FACTS = frozenset({"launch_failure", "removed_files"})
+_MAXIMUM_NAMED_FILES = 64
+
+
+def launch_failure(code: str, text: str) -> dict:
+    """Why the launcher could not start (or keep) the application."""
+    kept = cut_to_ceiling(text)
+    return {"code": code, **({"external_text": {"text": kept.text, "cut": kept.cut}} if kept.text else {})}
+
+
+class RemovedFiles:
+    """What the launcher removed for room, until the session's report takes it:
+    the first names, how many in all, and the last pass's warning."""
+
+    def __init__(self) -> None:
+        self.items: list[str] = []
+        self.count = 0
+        self.warning: str | None = None
+
+    def add(self, deleted: tuple[str, ...], warning: str | None) -> None:
+        self.items.extend(deleted[:_MAXIMUM_NAMED_FILES - len(self.items)])
+        self.count += len(deleted)
+        self.warning = warning or self.warning
+
+    def value(self, earlier: object = None) -> dict | None:
+        """These after ``earlier`` ones; None when there is nothing to say."""
+        before = earlier if _removed_files_value(earlier) else {"items": [], "count": 0}
+        count = before["count"] + self.count
+        warning = self.warning or before.get("warning")
+        if not count and not warning:
+            return None
+        items = [_launcher_text(item) for item in (before["items"] + self.items)[:_MAXIMUM_NAMED_FILES]]
+        return {"items": items, "count": count, **({"warning": _launcher_text(warning)} if warning else {})}
+
+
+def _launcher_text(text: str) -> str:
+    # Names are paths below the root; the report's bound is 1 KiB a text.
+    return unicodedata.normalize("NFC", text).encode("utf-8", "replace")[:512].decode("utf-8", "ignore")
+
+
+def _launcher_text_value(value: object) -> bool:
+    return isinstance(value, str) and 0 < len(value.encode("utf-8", "replace")) <= 1024
+
+
+def _removed_files_value(value: object) -> bool:
+    return (isinstance(value, dict) and set(value) - {"warning"} == {"items", "count"}
+            and isinstance(value["items"], list) and len(value["items"]) <= _MAXIMUM_NAMED_FILES
+            and all(_launcher_text_value(item) for item in value["items"])
+            and type(value["count"]) is int and value["count"] >= len(value["items"])
+            and ("warning" not in value or _launcher_text_value(value["warning"])))
+
+
+def _launch_failure_value(value: object) -> bool:
+    return (isinstance(value, dict) and set(value) - {"external_text"} == {"code"}
+            and _launcher_text_value(value["code"])
+            and ("external_text" not in value or isinstance(value["external_text"], dict)))
+
+
 def _marker(folder: Path) -> dict | None:
     try:
         marker = _read(folder / "session.json")
-        if (set(marker) != {"schema_version", "session_id", "started_at_wall", "disposition", "shutdown", "effects", "launcher_claimed", "previous_session", "process_boundary", "application_end", "manager_exit"}
+        if (set(marker) - _LAUNCHER_FACTS != {"schema_version", "session_id", "started_at_wall", "disposition", "shutdown", "effects", "launcher_claimed", "previous_session", "process_boundary", "application_end", "manager_exit"}
                 or marker.get("schema_version") != MARKER_SCHEMA
                 or (marker["application_end"] is not None and not _application_end_value(marker["application_end"]))
                 or (marker["manager_exit"] is not None and not _manager_exit_value(marker["manager_exit"]))
+                or ("launch_failure" in marker and not _launch_failure_value(marker["launch_failure"]))
+                or ("removed_files" in marker and not _removed_files_value(marker["removed_files"]))
                 or not _ID.fullmatch(str(marker.get("session_id", "")))
                 or marker.get("disposition") not in {"started", "stopped"}
                 or marker.get("shutdown") not in {"unknown", "clean"}
@@ -470,7 +533,20 @@ def _unfinished_operations(root: Path, folder: Path) -> tuple[list[int], int, st
     return [int(row[0]) for row in rows], int(count), starts[0][0]
 
 
-def _report(root: Path, identity: str, marker: dict | None) -> dict:
+def _launcher_facts(marker: dict | None, removed: RemovedFiles | None) -> dict:
+    """The report's launcher members: how the Manager itself ended, why the
+    start failed, the files removed during that session and since."""
+    marker = marker or {}
+    exited = marker.get("manager_exit")
+    facts = {
+        "manager_exit": exited if exited and any(value is not None for value in exited.values()) else None,
+        "launch_failure": marker.get("launch_failure"),
+        "removed_files": (removed or RemovedFiles()).value(marker.get("removed_files")),
+    }
+    return {name: value for name, value in facts.items() if value is not None}
+
+
+def _report(root: Path, identity: str, marker: dict | None, removed: RemovedFiles | None = None) -> dict:
     shutdown = "clean" if marker and marker.get("disposition") == "stopped" and marker.get("shutdown") == "clean" else "unknown"
     source = _safe_path(root / "previous-runs" / identity, root)
     if not source.exists():
@@ -522,6 +598,7 @@ def _report(root: Path, identity: str, marker: dict | None) -> dict:
         "started_at_utc_ns": _utc_ns(marker["started_at_wall"]) if marker is not None else None,
         "reported_at_utc_ns": str(time.time_ns()),
     }
+    facts = _launcher_facts(marker, removed)
     reports = _directory(root, "session-reports")
     completed = reports / (identity + ".json")
     pending = _directory(reports, "pending") / (identity + ".json")
@@ -533,10 +610,14 @@ def _report(root: Path, identity: str, marker: dict | None) -> dict:
         # An interrupted selection can contain the exact old report text.
         # Keep that report byte-for-byte so the durable selection still matches.
         legacy = dict(value, message=legacy_message)
-        if recorded != value and recorded != legacy:
+        # The launcher's members stay as first written: files removed since
+        # then, or a report of a launcher without them, are no conflict.
+        archived = {name: member for name, member in recorded.items() if name not in (*_LAUNCHER_FACTS, "manager_exit")}
+        if archived != value and archived != legacy:
             raise ValueError("recorded previous-session report conflicts with its archive; preserved")
         value = recorded
     else:
+        value.update(facts)
         _write(pending, value)
     return value
 
@@ -600,13 +681,16 @@ def _finish_selection(root: Path, plan: dict) -> dict:
 def prepare_session(root: Path, session_id: str, *, lock_fd: int,
                     stable_entries: frozenset[str],
                     process_boundary: dict | None = None,
-                    locked_identity: tuple[int, int] | None = None) -> dict:
+                    locked_identity: tuple[int, int] | None = None,
+                    removed: RemovedFiles | None = None) -> dict:
     """Select a fresh, empty current before any owner starts.
 
     ``stable_entries`` names the root's own kept entries besides the session
     entries; any other entry is preserved and refused. When ``locked_identity``
     is given, the host launcher holds the root flock on that ``(st_dev, st_ino)``
     and this helper verifies the identity without taking a second lock.
+    ``removed``: what was removed for room just before; the previous session's
+    report names it.
     """
     if not _ID.fullmatch(session_id):
         raise ValueError("invalid session identity")
@@ -633,7 +717,7 @@ def prepare_session(root: Path, session_id: str, *, lock_fd: int,
         previous = _directory(root, "previous-runs")
         if (previous / archive_id).exists() or (previous / archive_id).is_symlink():
             raise ValueError("previous session archive already exists; preserved")
-        report = _report(root, archive_id, marker)
+        report = _report(root, archive_id, marker, removed)
     marker = {"schema_version": MARKER_SCHEMA, "session_id": session_id,
               "started_at_wall": datetime.now(timezone.utc).isoformat(),
               "disposition": "started", "shutdown": "unknown", "effects": "unknown",
@@ -655,12 +739,15 @@ def claim_selected(root: Path, marker: dict) -> dict:
 
 
 def record_stopped(root: Path, lock_fd: int, marker: dict, *, verified: bool,
-                   manager_returncode: int | None) -> None:
+                   manager_returncode: int | None, failure: dict | None = None,
+                   removed: RemovedFiles | None = None) -> None:
     """Close the session marker after every application process exited.
 
     ``manager_returncode`` is the Manager's ``Popen.returncode`` (negative:
     the signal that ended it; None: it did not run or was not reaped). The
-    marker also takes the application end the Manager wrote, if any.
+    marker also takes the application end the Manager wrote, if any,
+    ``failure`` (:func:`launch_failure`) and the files ``removed`` while
+    running, for the next start's report.
     """
     _check_root_identity(root, lock_fd)
     signaled = manager_returncode is not None and manager_returncode < 0
@@ -669,6 +756,11 @@ def record_stopped(root: Path, lock_fd: int, marker: dict, *, verified: bool,
                    application_end=application_end(root / "current"),
                    manager_exit={"exit_status": None if signaled else manager_returncode,
                                  "signal": -manager_returncode if signaled else None})
+    files = removed.value() if removed is not None else None
+    if failure is not None:
+        stopped["launch_failure"] = failure
+    if files is not None:
+        stopped["removed_files"] = files
     _write(root / "current/session.json", stopped)
 
 
@@ -1412,18 +1504,24 @@ def check_disk_floor(root: Path, root_fd: int, limits: DiskLimits, *,
 
 
 def prepare_disk(root: Path, root_fd: int, limits: DiskLimits, *,
-                 reader: Callable[[int], DiskReading] | None = None) -> None:
+                 reader: Callable[[int], DiskReading] | None = None,
+                 removed: RemovedFiles | None = None) -> None:
     """At start, before the session selection writes anything: prune, then check the floor."""
     deleted, warning = prune_own_files(root, root_fd, limits, reader=reader)
+    if removed is not None:
+        removed.add(deleted, warning)
     _log_pruning(deleted, warning, limits)
     check_disk_floor(root, root_fd, limits, reader=reader)
 
 
 def prune_while_running(root: Path, root_fd: int, limits: DiskLimits, *,
-                        reader: Callable[[int], DiskReading] | None = None) -> None:
+                        reader: Callable[[int], DiskReading] | None = None,
+                        removed: RemovedFiles | None = None) -> None:
     """The launcher's periodic pass; a failure is logged and never ends the run."""
     try:
         deleted, warning = prune_own_files(root, root_fd, limits, reader=reader, only_over_limit=True)
     except (OSError, ValueError) as error:
         deleted, warning = (), f"pass failed: {str(error)[:200]}"
+    if removed is not None:
+        removed.add(deleted, warning)
     _log_pruning(deleted, warning, limits)

@@ -20,6 +20,7 @@ import numpy as np
 
 from .board import Board, BoardPose, Detection
 from .geometry import pose_diff, pose_to_dict
+from .history import RecordSolve
 from .models import CalibrationRecord, PlannedPoseRow, SessionRequest
 from .planning import PlannedPose, dwell_index, generate_poses, moving_side, program_subtree
 from .solve import (Acceptance, Sample, SolveRefusal, mount_pose, new_calibration_id, solve, touch_points)
@@ -61,13 +62,15 @@ def _progress(state: str) -> None:
 
 
 class Session:
-    def __init__(self, session_id: str, request: SessionRequest) -> None:
+    def __init__(self, session_id: str, request: SessionRequest,
+                 record_solve: RecordSolve = lambda *_end: None) -> None:
         b = request.board
         try:
             self.board = Board(b.squares_x, b.squares_y, b.square_length_m, b.marker_length_m, b.dictionary)
         except ValueError as error:
             raise Refusal("board_invalid", 422) from error
         self.session_id = session_id
+        self._record_solve = record_solve
         self.request = request
         self._lock = threading.Lock()
         self._camera: tuple[np.ndarray, np.ndarray, tuple[int, int]] | None = None
@@ -376,17 +379,21 @@ class Session:
             with self._lock:
                 self._solve = {"state": "refused", "method": method, "code": refusal.code}
             _progress("failed")
+            self._record_solve(self.session_id, method, refusal.code, None)
             return
-        except Exception:
+        except Exception as error:
             logging.getLogger(__name__).exception("Hand-eye solver could not produce a calibration record")
             with self._lock:
                 self._solve = {"state": "refused", "method": method, "code": "method_failed"}
             _progress("failed")
+            self._record_solve(
+                self.session_id, method, "method_failed", type(error).__name__)
             return
         with self._lock:
             self._record = record
             self._solve = {"state": "done", "method": method, "code": None}
         _progress("done")
+        self._record_solve(self.session_id, method, None, None)
 
     def record(self) -> dict[str, Any] | None:
         with self._lock:
@@ -430,8 +437,9 @@ def _planned_row(p: PlannedPose) -> dict[str, Any]:
 class Registry:
     """At most one session per container (one camera, one calibration at a time)."""
 
-    def __init__(self) -> None:
+    def __init__(self, record_solve: RecordSolve = lambda *_end: None) -> None:
         self._lock = threading.Lock()
+        self._record_solve = record_solve
         self._session: Session | None = None
         self._counter = 0
 
@@ -445,7 +453,7 @@ class Registry:
                 raise Refusal("session_active")
             self._counter += 1
             session_id = f"s{self._counter}"
-        session = Session(session_id, request)   # board checks outside the lock
+        session = Session(session_id, request, self._record_solve)   # board checks outside the lock
         with self._lock:
             if self._session is not None:
                 raise Refusal("session_active")

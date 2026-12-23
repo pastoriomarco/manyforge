@@ -116,6 +116,9 @@ class HeadlessConnectionAdmission:
         self._clock = clock
         self._window_start: float | None = None
         self._window_refused = 0
+        # Counts a refused connection by its client address (on the event
+        # loop); None before the application started and after it stopped.
+        self.refused_observer: Callable[[str | None, Mapping[str, Any]], None] | None = None
 
     def configure(self, limit: int) -> None:
         """Sets the limit at serve start; none left refuses the start."""
@@ -130,11 +133,19 @@ class HeadlessConnectionAdmission:
     def limit(self) -> int:
         return self._limit
 
-    def admit(self) -> AdmittedConnection | None:
+    def admit(self, client_address: str | None = None) -> AdmittedConnection | None:
         """A new connection's slot, or None: over the limit."""
 
         if self._admitted >= self._limit:
-            self._count_refusal()
+            self._refused += 1
+            if self.refused_observer is not None:
+                self.refused_observer(client_address, {
+                    "code": CONNECTION_LIMIT_CODE,
+                    "details": {"maximum_admitted": self._limit},
+                    "producer": "headless_api",
+                })
+            else:
+                self._log_refusal()
             return None
         self._admitted += 1
         return AdmittedConnection(self)
@@ -142,8 +153,7 @@ class HeadlessConnectionAdmission:
     def _release(self) -> None:
         self._admitted -= 1
 
-    def _count_refusal(self) -> None:
-        self._refused += 1
+    def _log_refusal(self) -> None:
         now = self._clock()
         if self._window_start is None or now - self._window_start >= _REFUSAL_WINDOW_SECONDS:
             if self._window_refused:
@@ -223,7 +233,8 @@ def admitted_protocols(
         _admitted: AdmittedConnection | None = None
 
         def connection_made(self, transport: Any) -> None:  # type: ignore[override]
-            admitted = admission.admit()
+            peer = transport.get_extra_info("peername")
+            admitted = admission.admit(str(peer[0]) if peer else None)
             if admitted is None:
                 # C21: one typed answer, written without waiting, then closed.
                 transport.write(admission.refusal())

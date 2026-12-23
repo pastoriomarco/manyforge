@@ -295,7 +295,7 @@ PreparationFailureDisposition(const std::exception &error) {
     const auto &retained = status->terminal_outcome->terminal_outcome.failure->error;
     if (retained.reference != nullptr) core::SetReference(error, *retained.reference);
   } else if (record) {
-    error = record(error);
+    error = record(error, "apply_terminal_failure");
   }
   const ManagerApplyTerminalOutcomeDTO outcome{
       durable_intent.intent.apply_id,
@@ -916,17 +916,23 @@ bool ManagerNamedApplyCoordinator::SettleSuccessfulAdmission(
   return true;
 }
 
+void ManagerNamedApplyCoordinator::RecordNotReleased(const core::ErrorDTO &error,
+                                                     const std::string_view event_type,
+                                                     const core::ApplyId &apply_id) const {
+  if (failure_recorder_ && failure_recorder_(error, event_type).reference != nullptr) return;
+  core::LogLine(core::LogSeverity::kError,
+                core::LogText("Manager Apply ", apply_id.value(), ": ", event_type, ": ",
+                              core::ErrorJson(error)),
+                error.code);
+}
+
 void ManagerNamedApplyCoordinator::DeferSettlement(const ManagerApplyIntentDTO &intent,
                                                    const std::exception &error) {
   const auto cause = ManagerCauseOf<link::ErrorDetailsComponentActionT>(
       error, "manager_command_rejected", kApplyProducer);
   last_settlement_retry_error_ = core::ErrorJson(cause);
-  core::LogLine(core::LogSeverity::kWarning,
-                core::LogText("Manager Apply ", intent.apply_id.value(),
-                              ": its admission claim release did not settle "
-                              "and is retried on the heartbeat: ",
-                              *last_settlement_retry_error_),
-                cause.code);
+  // The heartbeat retries it.
+  RecordNotReleased(cause, "apply_settlement_deferred", intent.apply_id);
   pending_settlement_ = core::NamedApplyPublicationTransactionDTO{
       intent.apply_id, intent.apply_generation};
 }
@@ -1043,16 +1049,12 @@ ManagerNamedApplyCoordinator::RetryPendingSettlementOnHeartbeat(
   } catch (const std::exception &error) {
     // OD-188 P1: the terminal outcome is written; only the release is left.
     // It stays pending and the next heartbeat retries it until it settles.
-    // Each distinct failure is logged once, with its typed code.
+    // Each distinct failure is recorded once, whole.
     const auto cause = ManagerCauseOf<link::ErrorDetailsComponentActionT>(
         error, "manager_command_rejected", kApplyProducer);
     auto text = core::ErrorJson(cause);
     if (last_settlement_retry_error_ != text) {
-      core::LogLine(core::LogSeverity::kWarning,
-                    core::LogText("Manager Apply ", reference.apply_id.value(),
-                                  ": admission claim release retry failed: ",
-                                  text),
-                    cause.code);
+      RecordNotReleased(cause, "apply_settlement_deferred", reference.apply_id);
       last_settlement_retry_error_ = std::move(text);
     }
     return still_pending;
@@ -1274,11 +1276,9 @@ ManagerNamedApplyResult ManagerNamedApplyCoordinator::ContinueOriginalConfigurat
             "manager: execution host refused the candidate before any effect", false);
       } catch (const std::exception &release_error) {
         // The failure stays retained; its fence and claim stay held.
-        core::LogLine(core::LogSeverity::kError,
-                      core::LogText("Manager Apply ", intent.apply_id.value(),
-                                    ": host refusal could not release its "
-                                    "fence and claim: ",
-                                    release_error.what()));
+        RecordNotReleased(ManagerCauseOf<link::ErrorDetailsComponentActionT>(
+                              release_error, "manager_command_rejected", kApplyProducer),
+                          "apply_settlement_deferred", intent.apply_id);
       }
     }
     return result;
@@ -1770,11 +1770,7 @@ ManagerNamedApplyCoordinator::RecoverIncompleteApply() {
       } catch (const std::exception &error) {
         const auto cause = ManagerCauseOf<link::ErrorDetailsValidationProblemT>(
             error, "scene_adoption_end_failed", kApplyProducer);
-        core::LogLine(core::LogSeverity::kError,
-                      core::LogText("Manager Apply ", intent.apply_id.value(),
-                                    ": its Scene adoption could not be ended: ",
-                                    core::ErrorJson(cause)),
-                      cause.code);
+        RecordNotReleased(cause, "scene_adoption_not_ended", intent.apply_id);
       }
     }
     if (result.state != ManagerNamedApplyResultState::kPending) {

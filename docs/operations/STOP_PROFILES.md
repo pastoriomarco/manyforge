@@ -8,7 +8,9 @@ Each robot target's Stop settings in the Deployment choose how the robot
 stops and which fallback modes are available. They are edited on the
 component page's **Stop settings** card and stored as
 `components[].target_settings.<target>.controlled_stop`. ManyForge reports the
-outcome in Runtime/history. Nothing acknowledges a Stop: once the robot has
+outcome in Runtime/history. When a Stop ran differently than asked (a stage
+could not be carried out, another mode was used, or the hard stop used the
+controller's cancel), the completed Stop's History detail says so and why. Nothing acknowledges a Stop: once the robot has
 stopped, the next command starts from fresh state. The internals are in
 [Controlled Stop internals](../reference/STOP_PROFILES_INTERNALS.md).
 
@@ -98,8 +100,9 @@ if that comes first). See
 
 A Program's operator Stop policy controls which Program work is held. Depending
 on the selected policy, supervisory work may continue while motion is held.
-Resume always plans from fresh state; it never continues the stopped
-trajectory. Never infer physical standstill from a browser state or a lost
+Resume always plans from the robot's current position; it never continues the
+stopped trajectory. This holds after every kind of Stop, the hard brake
+included. On a path with several points, the points already passed are skipped. Never infer physical standstill from a browser state or a lost
 response.
 
 ## Stop settings for blending

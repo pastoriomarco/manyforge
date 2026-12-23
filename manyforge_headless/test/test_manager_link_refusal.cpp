@@ -14,11 +14,14 @@
 #include <gtest/gtest.h>
 
 #include <cstddef>
+#include <cstdint>
+#include <latch>
 #include <memory>
 #include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace manyforge::headless::detail {
@@ -221,6 +224,168 @@ TEST(ManagerLinkRefusal, AManagerRefusalCarriesAReferenceThatNamesItsRecord) {
   EXPECT_EQ(all.back().payload.find_object_member("error_reference")->as_string(),
             core::ErrorReferenceText(*refused.reference));
 }
+
+// The same refusal repeated is one whole record and, at the episode's end, one
+// count; every copy names the one record. Another cause gets its own record.
+TEST(ManagerLinkRefusal, ARepeatedRefusalIsOneRecordAndOneCount) {
+  auto store = std::make_shared<KeptStore>();
+  AsyncEventHistorian historian(store);
+  core::ErrorReferenceSource references(5U);
+  RefusalEpisodes episodes("manager:5");
+  const ManagerErrorWriter writer(references, &historian, &episodes);
+  const RefusedRequest apply{std::nullopt, {}, "apply"};
+  const auto first = writer.Keep(core::MakeError("apply_busy"), apply);
+  ASSERT_NE(first.reference, nullptr);
+  for (int repeat = 0; repeat < 99; ++repeat) {
+    const auto again = writer.Keep(core::MakeError("apply_busy"), apply);
+    ASSERT_NE(again.reference, nullptr);
+    EXPECT_EQ(again.reference->sequence, first.reference->sequence);
+  }
+  const auto other = writer.Keep(core::MakeError("manager_command_rejected"), apply);
+  EXPECT_NE(other.reference->sequence, first.reference->sequence);
+  // Still running: nothing ends before the quiet time.
+  const auto now = HostHistorianRecordTime();
+  episodes.Flush(historian, now);
+  episodes.Flush(historian, {now.occurred_at_ns + 2 * RefusalEpisodes::kQuietNs,
+                             now.occurred_at_utc_ns + 2 * RefusalEpisodes::kQuietNs});
+  // Ended: nothing left to count.
+  episodes.Flush(historian, now, true);
+  historian.Shutdown();
+  const auto events = store->events();
+  ASSERT_EQ(events.size(), 3U);
+  EXPECT_EQ(events[0].event_type, "manager_command_refused");
+  EXPECT_EQ(events[0].payload.find_object_member("command")->as_string(), "apply");
+  EXPECT_EQ(events[0].payload.find_object_member("request_id"), nullptr);
+  EXPECT_EQ(events[1].event_type, "manager_command_refused");
+  const auto &count = events[2];
+  EXPECT_EQ(count.event_type, "requests_rejected");
+  EXPECT_EQ(count.component, "manyforge.manager");
+  EXPECT_EQ(count.payload.find_object_member("count")->as_number(), 100.0);
+  EXPECT_EQ(count.payload.find_object_member("source")->as_string(), "apply");
+  EXPECT_EQ(count.payload.find_object_member("first_rejection")
+                ->find_object_member("code")->as_string(),
+            "apply_busy");
+}
+
+// Lanes that meet the same refusal at the same time: one of them is first.
+TEST(ManagerLinkRefusal, SimultaneousFirstRefusalsAreOneRecordAndOneCount) {
+  constexpr std::size_t kLanes = 8U;
+  constexpr std::size_t kRounds = 50U;
+  auto store = std::make_shared<KeptStore>();
+  AsyncEventHistorian historian(store);
+  core::ErrorReferenceSource references(5U);
+  RefusalEpisodes episodes("manager:5");
+  const ManagerErrorWriter writer(references, &historian, &episodes);
+  for (std::size_t round = 0U; round < kRounds; ++round) {
+    const auto command = "command_" + std::to_string(round);
+    std::vector<std::uint64_t> sequences(kLanes);
+    std::latch start(static_cast<std::ptrdiff_t>(kLanes));
+    {
+      std::vector<std::jthread> lanes;
+      for (std::size_t lane = 0U; lane < kLanes; ++lane)
+        lanes.emplace_back([&, lane] {
+          const auto error = core::MakeError("apply_busy");
+          start.arrive_and_wait();
+          const auto kept = writer.Keep(error, {std::nullopt, {}, command});
+          if (kept.reference != nullptr) sequences[lane] = kept.reference->sequence;
+        });
+    }
+    for (const auto sequence : sequences) EXPECT_EQ(sequence, round + 1U);
+    episodes.Flush(historian, HostHistorianRecordTime(), true);
+  }
+  historian.Shutdown();
+  const auto events = store->events();
+  ASSERT_EQ(events.size(), 2U * kRounds);
+  for (std::size_t round = 0U; round < kRounds; ++round) {
+    EXPECT_EQ(events[2U * round].event_type, "manager_command_refused");
+    EXPECT_EQ(events[2U * round + 1U].event_type, "requests_rejected");
+    EXPECT_EQ(events[2U * round + 1U].payload.find_object_member("count")->as_number(),
+              static_cast<double>(kLanes));
+  }
+}
+
+// Details that change with each refusal do not make another record; another
+// reason does.
+TEST(ManagerLinkRefusal, ARefusalWithChangingDetailsIsOneEpisode) {
+  auto store = std::make_shared<KeptStore>();
+  AsyncEventHistorian historian(store);
+  core::ErrorReferenceSource references(5U);
+  RefusalEpisodes episodes("manager:5");
+  const ManagerErrorWriter writer(references, &historian, &episodes);
+  const RefusedRequest apply{std::nullopt, {}, "apply"};
+  for (int repeat = 0; repeat < 20; ++repeat) {
+    auto error = core::MakeError("manager_command_rejected");
+    core::SetExternalText(error, "revision " + std::to_string(repeat));
+    static_cast<void>(writer.Keep(error, apply));
+  }
+  auto other = core::MakeError("manager_command_rejected");
+  other.reason = link::ErrorReason::member_over_capacity;
+  static_cast<void>(writer.Keep(other, apply));
+  episodes.Flush(historian, HostHistorianRecordTime(), true);
+  historian.Shutdown();
+  const auto events = store->events();
+  ASSERT_EQ(events.size(), 3U);
+  EXPECT_EQ(events[0].event_type, "manager_command_refused");
+  EXPECT_EQ(events[1].event_type, "manager_command_refused");
+  EXPECT_EQ(events[2].event_type, "requests_rejected");
+  EXPECT_EQ(events[2].payload.find_object_member("count")->as_number(), 20.0);
+  EXPECT_EQ(events[2].payload.find_object_member("first_rejection")
+                ->find_object_member("external_text")->find_object_member("text")->as_string(),
+            "revision 0");
+}
+
+// A failure of the Manager's own names what it concerns, and the same failure
+// of another gripper is another record.
+TEST(ManagerLinkRefusal, AFailureOfTheManagerNamesWhatItConcerns) {
+  auto store = std::make_shared<KeptStore>();
+  AsyncEventHistorian historian(store);
+  core::ErrorReferenceSource references(5U);
+  RefusalEpisodes episodes("manager:5");
+  const ManagerErrorWriter writer(references, &historian, &episodes);
+  const auto error = core::MakeError("carried_object_lost_signal_unavailable");
+  for (int repeat = 0; repeat < 3; ++repeat)
+    static_cast<void>(writer.Keep(error, {.component_id = "gripper.1", .command_target_id = "main"},
+                                  "carried_object_lost_not_cleared"));
+  static_cast<void>(writer.Keep(error, {.component_id = "gripper.2", .command_target_id = "main"},
+                                "carried_object_lost_not_cleared"));
+  static_cast<void>(writer.Keep(core::MakeError("component_process_killed"),
+                                {.component_id = "headless", .pid = 42},
+                                "application_stop_incomplete"));
+  historian.Shutdown();
+  const auto events = store->events();
+  ASSERT_EQ(events.size(), 3U);
+  EXPECT_EQ(events[0].payload.find_object_member("component_id")->as_string(), "gripper.1");
+  EXPECT_EQ(events[0].payload.find_object_member("command_target_id")->as_string(), "main");
+  EXPECT_EQ(events[0].payload.find_object_member("pid"), nullptr);
+  EXPECT_EQ(events[1].payload.find_object_member("component_id")->as_string(), "gripper.2");
+  EXPECT_EQ(events[2].payload.find_object_member("component_id")->as_string(), "headless");
+  EXPECT_EQ(events[2].payload.find_object_member("pid")->as_number(), 42.0);
+}
+
+// More causes than the table holds: each is still recorded whole.
+TEST(ManagerLinkRefusal, AFullEpisodeTableStillRecordsEveryCause) {
+  auto store = std::make_shared<KeptStore>();
+  AsyncEventHistorian historian(store);
+  core::ErrorReferenceSource references(5U);
+  RefusalEpisodes episodes("manager:5");
+  const ManagerErrorWriter writer(references, &historian, &episodes);
+  constexpr auto kCauses = RefusalEpisodes::kMaximumEpisodes + 5U;
+  for (std::size_t index = 0U; index < kCauses; ++index) {
+    const auto command = "command_" + std::to_string(index);
+    EXPECT_NE(writer.Keep(core::MakeError("apply_busy"), {std::nullopt, {}, command}).reference,
+              nullptr);
+  }
+  episodes.Flush(historian, HostHistorianRecordTime(), true);
+  historian.Shutdown();
+  EXPECT_EQ(store->events().size(), kCauses);
+}
+
+// "Nothing applied" answers a state read; the same code on a command, or
+// another code on the read, is a refusal.
+static_assert(IsNothingAppliedAnswer("applied_selection", "program_applied_selection_not_found"));
+static_assert(IsNothingAppliedAnswer("committed_activation", "program_not_selected"));
+static_assert(!IsNothingAppliedAnswer("applied_status", "program_applied_selection_invalid"));
+static_assert(!IsNothingAppliedAnswer("apply", "program_applied_selection_not_active"));
 
 // Without History the error leaves as it is: no reference names a record
 // that does not exist.

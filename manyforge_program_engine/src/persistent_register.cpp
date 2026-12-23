@@ -225,21 +225,24 @@ RegisterEditIdentity RegisterEditIdentity::FromOrigin(const WriteOrigin &origin)
 
 PersistentRegister::PersistentRegister(std::filesystem::path path,
                                        std::string application_start_id,
-                                       LogSink &log)
+                                       LogSink &log, RecordSubmitter *records,
+                                       const std::chrono::nanoseconds records_quiet)
     : path_(std::move(path)),
       application_start_id_(std::move(application_start_id)),
-      log_(log) {}
+      log_(log),
+      records_(records),
+      records_quiet_(records_quiet) {}
 
 std::variant<std::unique_ptr<PersistentRegister>, TypedError> PersistentRegister::Open(
     const std::filesystem::path &directory, std::string application_start_id,
-    LogSink &log) {
+    LogSink &log, RecordSubmitter *records, const std::chrono::nanoseconds records_quiet) {
   if (!directory.is_absolute())
     return StorageError(ErrorReason::directory_not_absolute);
   if (!IsStartId(application_start_id))
     return StorageError(ErrorReason::start_id_invalid);
   std::unique_ptr<PersistentRegister> registry(new PersistentRegister(
       directory / std::string(kRegisterFileName), std::move(application_start_id),
-      log));
+      log, records, records_quiet));
   if (auto refused = registry->Load())
     return std::move(*refused);
   const bool migrated = registry->migrated_;
@@ -509,6 +512,7 @@ Reconciliation PersistentRegister::Reconcile(const CommittedActivation &activati
   delta.activation = RegisterActivation{activation.record_digest, activation.project_path,
                                         application_start_id_, activation.apply_id};
   Change(std::move(delta));
+  notices_.insert(notices_.end(), notices.begin(), notices.end());
   return Reconciliation{ReconcileOutcome::kReconciled, std::move(notices)};
 }
 
@@ -832,17 +836,59 @@ std::string PersistentRegister::WriteState(const State &state) const {
   }
 }
 
+void PersistentRegister::RecordSaveFailed(const std::string &failure, const Delta *delta) {
+  if (records_ == nullptr)
+    return;
+  CommandFinishedFacts facts;
+  facts.command = std::string(kStoredValuesSave);
+  facts.outcome = link::P4ResetOutcome::failed;
+  facts.error = TypedError::Make(codes::kPersistentKeyStorageUnavailable, std::nullopt, {.external_text = failure});
+  if (delta != nullptr && !delta->rows.empty()) {
+    facts.keys.emplace();
+    facts.key_count = delta->rows.size();
+    for (const auto &[identity, row] : delta->rows)
+      AppendKey(*facts.keys, identity.second);
+  }
+  if (const auto frame = encoder_.CommandFinished(facts); !frame.empty())
+    records_->SubmitRecord(frame);
+}
+
+void PersistentRegister::RecordSavedAgain(const FailedSaves &failed) {
+  if (records_ == nullptr)
+    return;
+  CommandFinishedFacts facts;
+  facts.command = std::string(kStoredValuesSave);
+  facts.failed_writes = failed.count;
+  facts.duration_ms = std::chrono::duration<double, std::milli>(*failed.saved - failed.first).count();
+  if (const auto frame = encoder_.CommandFinished(facts); !frame.empty())
+    records_->SubmitRecord(frame);
+}
+
 void PersistentRegister::Write(const std::stop_token stop) {
   // The writer applies each merged change to its own copy of the document
   // and writes it whole. A failed write: the next change, or the stop,
   // writes the latest document again (persistent_keys.py `_flush`).
   bool unwritten = false;
+  FailedSaves failed;
   for (;;) {
     std::optional<Delta> delta;
     {
       std::unique_lock lock(slot_mutex_);
-      slot_ready_.wait(lock, stop, [this] { return pending_.has_value(); });
+      const auto changed = [this] { return pending_.has_value(); };
+      if (failed.saved.has_value())
+        static_cast<void>(slot_ready_.wait_until(lock, stop, *failed.saved + records_quiet_, changed));
+      else
+        slot_ready_.wait(lock, stop, changed);
       delta = std::exchange(pending_, std::nullopt);
+    }
+    if (failed.saved.has_value() &&
+        (!delta.has_value() || std::chrono::steady_clock::now() >= *failed.saved + records_quiet_)) {
+      // Saved for a while (changes may keep coming), or the engine ends: the
+      // failures are over.
+      RecordSavedAgain(failed);
+      failed = {};
+      if (!delta.has_value())
+        continue;
     }
     const bool last = !delta.has_value();
     if (last && (!stop.stop_requested() || !unwritten))
@@ -862,12 +908,25 @@ void PersistentRegister::Write(const std::stop_token stop) {
     }
     const std::string failure = WriteState(written_);
     unwritten = !failure.empty();
-    if (unwritten)
+    if (unwritten) {
+      if (failed.count == 0U) {
+        failed.first = std::chrono::steady_clock::now();
+        RecordSaveFailed(failure, delta.has_value() ? &*delta : nullptr);
+      }
+      ++failed.count;
+      failed.saved.reset();
+      // Kept beside the record: a full disk may take no History either.
       log_.Line(core::LogSeverity::kError, codes::kPersistentKeyStorageUnavailable,
                 "stored values could not be written (" + failure +
                     "); the next change or shutdown writes the latest state again");
-    if (last)
+    } else if (failed.count != 0U && !failed.saved.has_value()) {
+      failed.saved = std::chrono::steady_clock::now();
+    }
+    if (last) {
+      if (failed.saved.has_value())
+        RecordSavedAgain(failed);  // the last try saved them
       return;
+    }
   }
 }
 

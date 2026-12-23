@@ -328,6 +328,40 @@ TEST(CycleOwner, ARunResetClosesTheRunOnTheHostBeforeItsSceneAndPositionEffects)
   ASSERT_NE(rig.Last("cell_admission_release"), nullptr);  // the run's claim
 }
 
+// A run's Reset releases the ended manual operations after close_run and
+// before its effects; a refusal fails the Reset with the host's error, and
+// the next Reset asks again without closing the run twice.
+TEST(CycleOwner, ARunResetReleasesTheEndedManualOperationsAfterClosingTheRun) {
+  CycleRig rig;
+  rig.hold_manual_release = true;
+  rig.Capability(true);
+  rig.Start();
+  rig.Post(2U, "reset_cycle", {{"reset_robot_position", CanonicalValue(true)}}, "k-reset");
+  rig.ProgramEnd();
+  ASSERT_NE(rig.Last("close_run"), nullptr);
+  EXPECT_EQ(rig.Last("release_manual_operations"), nullptr);
+  rig.AnswerHost("close_run", {});
+  ASSERT_NE(rig.Last("release_manual_operations"), nullptr);
+  EXPECT_EQ(rig.Last("reset_robot_position"), nullptr);
+  rig.RefuseHost("release_manual_operations", "operation_reset_failed", {{"operation_id", IntegerValue(7)}}, {},
+                 link::ErrorReason::operation_still_resident);
+  EXPECT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
+  const Object frame = FrameOf(rig.owner);
+  const Object &failure = Member(frame, "failure").as_object();
+  EXPECT_EQ(Member(failure, "code"), Text("operation_reset_failed"));
+  EXPECT_EQ(Member(failure, "failed_phase"), Text("settling"));
+  EXPECT_EQ(rig.Last("cell_admission_release"), nullptr);
+
+  rig.Post(3U, "reset_cycle", {{"reset_robot_position", CanonicalValue(true)}}, "k-reset-2");
+  ASSERT_EQ(rig.Sent("release_manual_operations").size(), 2U);
+  EXPECT_EQ(rig.Sent("close_run").size(), 1U);
+  rig.AnswerHost("release_manual_operations", {});
+  EXPECT_NE(rig.Last("reset_robot_position"), nullptr);
+  rig.AnswerHost("reset_robot_position", {});
+  rig.AnswerReleases();
+  EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
+}
+
 // A run's Reset whose position step fails after the run closed on the host:
 // the next Reset does not close it again (the host knows the run no more)
 // and runs the position again.
@@ -955,6 +989,7 @@ TEST(CycleHistory, EveryResetsOutcomeIsAP4Record) {
   EXPECT_EQ(Field(refused, "outcome"), Text("refused"));
   EXPECT_EQ(Field(Field(refused, "error"), "code"), Text("program_cycle_reset_position_unavailable"));
   EXPECT_EQ(Field(Field(refused, "reset"), "reset_robot_position"), CanonicalValue(true));
+  EXPECT_EQ(Field(refused, "request_key"), Text("k-r1"));
   rig.Start();
   rig.Post(2U, "reset_cycle", {{"reset_stored_values", CanonicalValue(true)}},
            "k-reset");
@@ -2446,6 +2481,104 @@ void ExpectEveryFrameValidForPeers(const CycleRig &rig, const std::size_t from) 
 
 const std::string kIdleResetKey = "40000000000000070000000000000007";
 
+// A Program Reset releases the ended manual operations on the host, also
+// with no option selected: under the Reset's own source and its key with the
+// operation Reset part; the cycle stays Idle and ends after the answer.
+TEST(IdleResetPublication, AResetWithoutOptionsReleasesTheEndedManualOperationsFirst) {
+  CycleRig rig;
+  rig.hold_manual_release = true;
+  const std::size_t from = rig.frames.frames.size();
+  rig.Post(1U, "reset_cycle", {{"source_label", Text("pendant")}}, kIdleResetKey);
+  ASSERT_EQ(rig.replies.accepted.size(), 1U);
+  const SentRequest *release = rig.Last("release_manual_operations");
+  ASSERT_NE(release, nullptr);
+  const Object &context = Member(release->members, "request_context").as_object();
+  EXPECT_EQ(Member(context, "request_key"), Text(*WithKeyPart(kIdleResetKey, 10U)));
+  EXPECT_EQ(Member(context, "source_label"), Text("pendant"));
+  EXPECT_EQ(rig.owner.cycle_generation(), 1U);  // not finished before the answer
+  rig.AnswerHost("release_manual_operations", {});
+  EXPECT_EQ(rig.owner.cycle_generation(), 2U);
+  EXPECT_EQ(rig.Sent("release_manual_operations").size(), 1U);
+  EXPECT_EQ(rig.Last("cell_admission_acquire"), nullptr);
+  EXPECT_EQ(PublishedStates(rig, from), std::vector<std::string>{"idle_after_reset"});
+  ExpectEveryFrameValidForPeers(rig, from);
+}
+
+// The Kernel admits the Program Reset claim only with no manual operation:
+// a reload asks for it after the release.
+TEST(IdleResetPublication, AReloadAcquiresItsClaimAfterTheManualRelease) {
+  CycleRig rig;
+  rig.hold_manual_release = true;
+  rig.Post(1U, "reset_cycle", {{"reload_initial_scene", CanonicalValue(true)}}, kIdleResetKey);
+  EXPECT_EQ(rig.Last("release_manual_operations"), nullptr);  // the Applied selection check first
+  rig.AnswerManager(CycleRig::Applied());
+  ASSERT_NE(rig.Last("release_manual_operations"), nullptr);
+  EXPECT_EQ(rig.Last("cell_admission_acquire"), nullptr);
+  EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
+  rig.AnswerHost("release_manual_operations", {});
+  EXPECT_NE(rig.Last("cell_admission_acquire"), nullptr);
+  EXPECT_EQ(rig.owner.state(), CycleState::kResetting);
+}
+
+// A refused release ends the idle Reset with the host's error, before any
+// effect of its own: the cycle stays Idle; the next Reset asks again.
+TEST(IdleResetPublication, ARefusedManualReleaseRefusesTheResetWithTheHostsError) {
+  CycleRig rig;
+  rig.WithHistory();
+  rig.hold_manual_release = true;
+  rig.Post(1U, "reset_cycle", {{"reset_stored_values", CanonicalValue(true)}}, kIdleResetKey);
+  ASSERT_NE(rig.Last("release_manual_operations"), nullptr);
+  rig.RefuseHost("release_manual_operations", "operation_reset_failed", {{"operation_id", IntegerValue(7)}}, {},
+                 link::ErrorReason::operation_still_resident);
+  EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
+  EXPECT_EQ(rig.owner.cycle_generation(), 1U);
+  EXPECT_EQ(rig.starter.stored_value_resets, 0);
+  const Object frame = FrameOf(rig.owner);
+  const auto &ended = Member(Member(frame, "runner_commands").as_object(), "ended").as_array();
+  ASSERT_EQ(ended.size(), 1U);
+  const Object &end = Member(ended[0].as_object(), "end").as_object();
+  EXPECT_EQ(Member(end, "outcome"), Text("refused"));
+  EXPECT_EQ(Member(Member(end, "error").as_object(), "code"), Text("operation_reset_failed"));
+  ASSERT_EQ(rig.ResetRecords().size(), 1U);
+  rig.Post(2U, "reset_cycle", {}, "40000000000000080000000000000008");
+  EXPECT_EQ(rig.Sent("release_manual_operations").size(), 2U);
+  rig.AnswerHost("release_manual_operations", {});
+  EXPECT_EQ(rig.owner.cycle_generation(), 2U);
+}
+
+// The host link lost during the release ends the Reset: an idle cycle stays
+// Idle, a run's Reset leaves the run to reset again.
+TEST(IdleResetPublication, ALinkLostDuringTheManualReleaseEndsTheReset) {
+  engine_link::LinkClosed closed;
+  closed.code = "execution_owner_connection_lost";
+  closed.cause = engine_link::CloseCause::kPeerClosed;
+  {
+    CycleRig rig;
+    rig.hold_manual_release = true;
+    rig.Post(1U, "reset_cycle", {}, kIdleResetKey);
+    ASSERT_NE(rig.Last("release_manual_operations"), nullptr);
+    rig.engine.loop.LinkClosed(LinkId::kExecutionHost, closed);
+    EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
+    EXPECT_EQ(rig.owner.cycle_generation(), 1U);
+    const Object frame = FrameOf(rig.owner);
+    const auto &ended = Member(Member(frame, "runner_commands").as_object(), "ended").as_array();
+    ASSERT_EQ(ended.size(), 1U);
+    EXPECT_EQ(Member(Member(Member(ended[0].as_object(), "end").as_object(), "error").as_object(), "code"),
+              Text("execution_owner_connection_lost"));
+  }
+  {
+    CycleRig rig;
+    rig.hold_manual_release = true;
+    rig.Start();
+    rig.Post(2U, "reset_cycle", {}, "k-reset");
+    rig.ProgramEnd();
+    rig.AnswerHost("close_run", {});
+    ASSERT_NE(rig.Last("release_manual_operations"), nullptr);
+    rig.engine.loop.LinkClosed(LinkId::kExecutionHost, closed);
+    EXPECT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
+  }
+}
+
 // OD-563 (1), runtime.py `_reset_idle_cycle` 7129-7147 (`publish_idle_reset`):
 // the stored values alone never leave Idle; the row is `admitting`
 // throughout; at the end only the generation moves.
@@ -2619,6 +2752,147 @@ TEST(IdleResetPublication, ARefusedClaimAfterBeginSettlesOnceWithItsTypedError) 
   EXPECT_EQ(PublishedStates(rig, from),
             (std::vector<std::string>{"idle_after_reset", "resetting/restoring_position", "terminal_awaiting_reset"}));
   ExpectEveryFrameValidForPeers(rig, from);
+}
+
+}  // namespace
+}  // namespace manyforge::program_engine::test
+
+namespace manyforge::program_engine::test {
+namespace {
+
+/// The `program_command_finished.v1` records captured so far.
+[[nodiscard]] std::vector<CanonicalValue> CommandRecords(const CycleRig &rig) {
+  std::vector<CanonicalValue> found;
+  for (const auto &record : rig.records.records)
+    if (Field(record, "schema_version") == Text("manyforge.program_command_finished.v1"))
+      found.push_back(record);
+  return found;
+}
+
+/// One Execute accepted, then refused: another record was applied meanwhile.
+void RefusedStart(CycleRig &rig, const std::uint64_t reply, const std::string &key) {
+  Object members = CycleRig::StartMembers();
+  for (auto &[name, value] : members)
+    if (name == "request_key")
+      value = Text(key);
+  members.emplace_back("source_label", Text("operator_ui"));
+  rig.Post(reply, "start_run", std::move(members), key);
+  rig.AnswerManager(CycleRig::Applied("sha256:other"));
+}
+
+// The caller of an accepted command is only told of its acceptance: its later
+// error is a History record under the same key.
+TEST(CycleHistory, AnAcceptedCommandThatEndsWithAnErrorIsRecordedWithItsKeySourceAndError) {
+  CycleRig rig;
+  rig.WithHistory();
+  RefusedStart(rig, 1U, "k-1");
+  ASSERT_EQ(rig.replies.accepted.size(), 1U);
+  ASSERT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
+  const auto records = CommandRecords(rig);
+  ASSERT_EQ(records.size(), 1U);
+  EXPECT_EQ(Field(records[0], "command"), Text("start_run"));
+  EXPECT_EQ(Field(records[0], "outcome"), Text("failed"));
+  EXPECT_EQ(Field(Field(records[0], "error"), "code"), Text("program_run_applied_selection_stale"));
+  EXPECT_EQ(Field(Field(records[0], "error"), "reason"), Text("changed_before_admission"));
+  EXPECT_EQ(Field(records[0], "request_key"), Text("k-1"));
+  EXPECT_EQ(Field(records[0], "source_label"), Text("operator_ui"));
+  EXPECT_EQ(Field(records[0], "repeat_count"), IntegerValue(1));
+  // A command refused before its acceptance is its reply (Headless records it).
+  rig.Post(2U, "resume_halt", {}, "k-2");
+  ASSERT_EQ(rig.replies.refused.size(), 1U);
+  EXPECT_EQ(CommandRecords(rig).size(), 1U);
+  EXPECT_EQ(rig.history->refused(), 0U);
+}
+
+TEST(CycleHistory, RepeatsOfTheSameFailedCommandAreOneRecordWithTheirCount) {
+  CycleRig rig;
+  rig.WithHistory();
+  for (std::uint64_t i = 1U; i <= 50U; ++i) {
+    RefusedStart(rig, i, "k-" + std::to_string(i));
+    rig.engine.clock.Advance(1'000'000'000);
+  }
+  EXPECT_EQ(CommandRecords(rig).size(), 1U);
+  rig.engine.clock.Advance(kHistoryEpisodeQuiet);
+  rig.engine.Settle();
+  const auto records = CommandRecords(rig);
+  ASSERT_EQ(records.size(), 2U);
+  EXPECT_EQ(Field(records[1], "repeat_count"), IntegerValue(49));
+  EXPECT_EQ(Field(records[1], "request_key"), Text("k-50"));
+  EXPECT_EQ(Field(records[1], "duration_ms"), CanonicalValue(49'000.0));
+  EXPECT_EQ(Field(Field(records[1], "error"), "code"), Text("program_run_applied_selection_stale"));
+  // Nothing more is due, and the next failure is recorded again.
+  EXPECT_FALSE(rig.history->Deadline().has_value());
+  RefusedStart(rig, 51U, "k-51");
+  EXPECT_EQ(CommandRecords(rig).size(), 3U);
+}
+
+// The engine ends within an episode: its repeats are recorded, once.
+TEST(CycleHistory, TheEnginesEndRecordsTheRepeatsOfAnOpenEpisode) {
+  CycleRig rig;
+  rig.WithHistory();
+  for (std::uint64_t i = 1U; i <= 3U; ++i)
+    RefusedStart(rig, i, "k-" + std::to_string(i));
+  ASSERT_EQ(CommandRecords(rig).size(), 1U);
+  rig.history->Finish();
+  const auto records = CommandRecords(rig);
+  ASSERT_EQ(records.size(), 2U);
+  EXPECT_EQ(Field(records[1], "repeat_count"), IntegerValue(2));
+  EXPECT_EQ(Field(records[1], "request_key"), Text("k-3"));
+  rig.history->Finish();
+  EXPECT_EQ(CommandRecords(rig).size(), 2U);
+}
+
+// The Program would start these keys from `initial:`: History says which
+// stored values went and why, once.
+TEST(CycleHistory, StoredValuesDroppedByAnApplyAreOneRecord) {
+  CycleRig rig;
+  rig.WithHistory();
+  const auto directory = std::filesystem::temp_directory_path() /
+                         ("program-engine-cycle-dropped-" + std::to_string(::getpid()));
+  std::filesystem::remove_all(directory);
+  std::filesystem::create_directories(directory);
+  {
+    auto opened = PersistentRegister::Open(directory, "0123456789abcdef", rig.engine.log);
+    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<PersistentRegister>>(opened));
+    auto stored = std::get<std::unique_ptr<PersistentRegister>>(std::move(opened));
+    // The earlier Program also kept `gone` and `old`.
+    ProgramValuesInput input;
+    for (const auto *name : {"count", "gone", "old"}) {
+      KeyDeclaration key;
+      key.key = name;
+      key.type = "int64";
+      key.persistence = KeyPersistence::kPersistent;
+      key.initial = IntegerValue(0);
+      input.keys.push_back(key);
+    }
+    CommittedActivation before;
+    before.record_digest = "sha256:before";
+    before.project_path = "/projects/cell";
+    before.program = std::get<std::shared_ptr<const ProgramValues>>(ProgramValues::Compile(std::move(input)));
+    before.apply_id = 1U;
+    static_cast<void>(stored->Reconcile(before));
+    for (const auto *name : {"gone", "old"})
+      ASSERT_FALSE(stored->Commit("/projects/cell", *before.program->Find(name), IntegerValue(3), {}).has_value());
+    OneKeyApplied applied;
+    rig.owner.SetStoredValues(stored.get(), &applied);
+    const Object edit{{"request_key", Text("k-set")},     {"source_label", Text("operator_ui")},
+                      {"project_path", Text("/projects/cell")}, {"key", Text("count")},
+                      {"expected_program_revision", Text("p1")}, {"value", IntegerValue(4)}};
+    rig.Post(1U, "set_persistent_value", edit, "k-set");
+    rig.AnswerAppliedArtifacts();
+    const auto records = CommandRecords(rig);
+    ASSERT_EQ(records.size(), 1U);
+    EXPECT_EQ(Field(records[0], "command"), Text("stored_values_dropped"));
+    EXPECT_EQ(Field(records[0], "outcome"), Text("succeeded"));
+    EXPECT_EQ(Field(records[0], "reason"), Text("key_not_declared_persistent"));
+    EXPECT_EQ(Field(records[0], "keys"), Text("gone, old"));
+    EXPECT_EQ(Field(records[0], "key_count"), IntegerValue(2));
+    // The next command finds nothing dropped.
+    rig.Post(2U, "resume_halt", {}, "k-2");
+    EXPECT_EQ(CommandRecords(rig).size(), 1U);
+    rig.owner.SetStoredValues(nullptr, nullptr);
+  }
+  std::filesystem::remove_all(directory);
 }
 
 }  // namespace

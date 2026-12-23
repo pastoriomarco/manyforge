@@ -121,7 +121,6 @@ reasons:
 - cartesian_path_incomplete
 - cartesian_path_tolerance_exceeded
 - cartesian_resource_budget_exceeded
-- cartesian_resume_progress_unavailable
 - cartesian_time_parameterization_failed
 - cartesian_tracking_stalled
 - cartesian_trajectory_joint_order_invalid
@@ -1523,7 +1522,6 @@ reasons:
 - prepared_motion_cancelled_pre_dispatch
 - prepared_motion_collision_rules_mismatch
 - prepared_motion_control_path_missing
-- prepared_motion_cursor_invalid
 - prepared_motion_diagnostics_missing
 - prepared_motion_dispatch_mismatch
 - prepared_motion_dispatch_outcome_unresolved
@@ -3124,6 +3122,64 @@ reasons:
 - confirm_value_changed
 - motion_replacement_goal_moved
 codes:
+  automatic_goal_cancel_not_sent:
+    arm: host_event
+    members:
+    - component_id
+    - operation_id
+    - ordinal
+    - goal_generation
+    reasons:
+    - cancel_binding_retired
+    - cancel_deadline_expired
+    - cancel_handle_changed_before_admission
+    - cancel_owner_failed
+    - late_goal_cancel_unscheduled
+    producers:
+    - manyforge_ros2_control_execution/src/ros2_control_execution_backend.cpp
+    note: host History record
+  automatic_goal_cancel_sent:
+    arm: host_event
+    members:
+    - component_id
+    - operation_id
+    - ordinal
+    - goal_generation
+    producers:
+    - manyforge_ros2_control_execution/src/ros2_control_execution_backend.cpp
+    note: host History record
+  component_driver_restarted:
+    arm: host_event
+    members:
+    - component_id
+    producers:
+    - manyforge_roboplan/src/ros_managed_runtime_host.cpp
+    note: host History record
+  component_process_killed:
+    arm: host_event
+    members:
+    - component_id
+    - pid
+    producers:
+    - manyforge_roboplan/src/controller_launch_process.cpp
+    - manyforge_headless/src/manager_daemon.cpp
+    note: host History record; the Manager's application_stop_incomplete record (component_id = the process's role)
+  component_group_action_ended:
+    arm: component_action
+    members:
+    - component_id
+    - action
+    producers:
+    - manyforge_headless_api/service.py
+  controller_cycle_late:
+    arm: host_event
+    members:
+    - component_id
+    - worst_period_s
+    - margin_s
+    producers:
+    - manyforge_roboplan/src/retained_ros2_control_statistics_monitor.cpp
+    note: host History record
   data_exchange_adapter_error:
     arm: data_exchange
     members: [adapter_code, adapter_reason]
@@ -5794,6 +5850,7 @@ codes:
     arm: component_reference
     members:
     - component_id
+    - missing
     reasons:
     - configured_robot_missing
     - continuous_measured_joint_source_required
@@ -7225,6 +7282,15 @@ codes:
     reasons:
     - frame_resolver_missing
     - scene_projection_missing
+  execution_host_condition_ended:
+    arm: host_event
+    members:
+    - count
+    - duration_ns
+    - late_by_ns
+    producers:
+    - manyforge_roboplan/src/execution_host_history_record.cpp
+    note: host History record; the ended condition is the cause
   execution_host_exited:
     producers:
     - manyforge_component_manager/include/manyforge_component_manager/retained_execution_host_unit_adapter.hpp:50
@@ -7282,8 +7348,20 @@ codes:
     - waited_ms
     - effect
   execution_host_planned_stop_overrun:
+    arm: host_event
+    members:
+    - stage
     producers:
     - manyforge_roboplan/src/ros_managed_runtime_host.cpp:9967
+  execution_host_shutdown_step_incomplete:
+    arm: host_event
+    members:
+    - component_id
+    - stage
+    producers:
+    - manyforge_roboplan/src/ros_managed_runtime_host.cpp
+    - manyforge_roboplan/src/retained_ros2_control_runtime_handle.cpp
+    note: host History record; the step's failure is the cause
   execution_host_scale_preparation_invalid:
     producers:
     - manyforge_roboplan/src/roboplan_candidate_computer.cpp:988
@@ -7565,7 +7643,6 @@ codes:
     - captured_node_interrupt_scope_invalid
     - captured_node_interrupt_stop_profile_unqualified
     - captured_node_interrupt_target_mismatch
-    - cartesian_resume_progress_unavailable
     - command_option_unsupported
     - component_lifecycle_effects_not_settled
     - component_lifecycle_resources_not_settled
@@ -8153,7 +8230,6 @@ codes:
     - manyforge_core/src/resource_addressed_kernel_runtime.cpp:1498
     - manyforge_core/src/resource_addressed_kernel_runtime.cpp:1514
     - manyforge_core/src/resource_addressed_kernel_runtime.cpp:1523
-    - manyforge_core/include/manyforge_core/detail/motion_resume_intent.hpp:36
     - manyforge_core/src/execution_kernel.cpp
     - manyforge_core/src/execution_port_participant.cpp (fault/refuse/reject/rejected/refused)
     - manyforge_core/src/execution_port_participant.cpp
@@ -8351,7 +8427,10 @@ codes:
     note: members are scanner floors (u)
     arm: component_fault
     members:
+    - component_id
     - pid
+    - signal
+    - exit_status
     - core_dumped
     - robot_description_sha256
     - controllers_sha256
@@ -9067,6 +9146,9 @@ codes:
     producers:
     - manyforge_headless_api/read_client.py:112
     note: text forms fstr1
+  headless_request_body_oversized:
+    producers:
+    - manyforge_headless_api/app.py
   headless_runtime_fault_invalid:
     producers:
     - manyforge_headless/python/bindings.cpp:783
@@ -11557,7 +11639,6 @@ codes:
     - prepared_execution_handle_observer_missing
     - prepared_execution_handle_request_identity_invalid
     - prepared_motion_cancel_threw
-    - prepared_motion_cursor_invalid
     - prepared_motion_diagnostics_missing
     - prepared_motion_dispatch_outcome_unresolved
     - prepared_motion_dispatch_source_invalid
@@ -11962,6 +12043,10 @@ codes:
     - outstanding
     producers:
     - manyforge_roboplan/src/execution_host_engine_routing.cpp:111
+  io_ingress_blocked:
+    producers:
+    - manyforge_roboplan/src/host_io_signal_runtime.hpp
+    note: host History record; the ingress error is the cause
   io_input_not_matched:
     arm: io_signal
     members:
@@ -12236,6 +12321,10 @@ codes:
     producers:
     - manyforge_core/src/resource_addressed_kernel_global_io_rules.cpp:163
     note: members are scanner floors (u)
+  io_rule_evaluation_failed:
+    producers:
+    - manyforge_roboplan/src/host_io_signal_runtime.hpp
+    note: host History record; the processing error is the cause
   io_rule_outcome_invalid:
     arm: validation_problem
     members:
@@ -14724,6 +14813,15 @@ codes:
     - manyforge_headless_api/app.py:2031
     note: text forms lit1
   operation_recovery_invalid:
+    reasons:
+    - motion_continuation_capture_failed
+    - motion_continuation_dispatch_unsettled
+    - motion_continuation_identity_mismatch
+    - motion_continuation_unavailable
+    - prepared_motion_dispatch_outcome_unresolved
+    - prepared_motion_dispatch_source_invalid
+    - prepared_motion_execution_id_mismatch
+    - prepared_motion_session_missing
     producers:
     - manyforge_core/src/resource_addressed_kernel_takeover.cpp:1118
     - manyforge_core/src/resource_addressed_kernel_status.cpp:947 (capture error as cause)
@@ -15791,6 +15889,18 @@ codes:
     - manyforge_component_manager/src/manager_named_apply_coordinator.cpp:1596
     - manyforge_component_manager/src/manager_named_apply_coordinator.cpp:1633
     note: fam RT
+  planner_worker_exited:
+    arm: host_event
+    members:
+    - component_id
+    - stage
+    - pid
+    - signal
+    - exit_status
+    - core_dumped
+    producers:
+    - manyforge_roboplan/src/process_contained_candidate_client.cpp
+    note: host History record
   planning_cancelled_by_interrupt:
     arm: planning_job
     members:
@@ -18145,6 +18255,15 @@ codes:
     - active_tcp_owner_missing
     - tool_context_source_incomplete
     - tcp_retained_association_missing
+  retired_composition_not_released:
+    arm: host_event
+    members:
+    - component_id
+    - stage
+    - publication_generation
+    producers:
+    - manyforge_roboplan/src/retired_composition_release.hpp
+    note: host History record; the release failure is the cause
   robot_controller_call_failed:
     arm: controller_call
     members:
@@ -18410,9 +18529,14 @@ codes:
     members:
     - problem
   runtime_collision_checks_late:
+    arm: host_event
+    members:
+    - component_id
+    - late_by_ns
+    - period_ns
     producers:
-    - manyforge_core/src/execution_kernel.cpp:8226
-    note: members are scanner floors (u)
+    - manyforge_roboplan/src/retained_execution_host.cpp
+    note: host History record
   runtime_collision_lookahead:
     producers: []
   runtime_collision_lookahead_resource_conflict:
@@ -18616,9 +18740,13 @@ codes:
     - manyforge_roboplan/src/retained_execution_host.cpp:2716
     note: no §12 row; producers = the HOST sites binding its reasons (§3/§4)
   runtime_monitor_checks_stopped:
-    arm: validation_problem
+    arm: execution_abort
     members:
-    - problem
+    - runtime_monitor
+    - runtime_collision_reason
+    - surface
+    - in_collision
+    - stop_event_id
     reasons:
     - runtime_monitor_checks_stopped
     - stop_path_collision
@@ -18627,12 +18755,15 @@ codes:
     - manyforge_headless/src/headless_api_core.cpp:3247
     - manyforge_headless/src/headless_api_core.cpp:3480
     - manyforge_core/src/resource_addressed_kernel_events.cpp:2118
-    note: core sites 2 (sheet gives first + 1); members are scanner floors (u); 1 producer site(s) in other packages
-      | fam VAL; typed problem at 2 sites (OD-516 (3.1))
+    note: the monitor's execution_abort details under the Stop's own code (resource_addressed_kernel_events.cpp)
   runtime_monitor_observation_lost:
-    arm: validation_problem
+    arm: execution_abort
     members:
-    - problem
+    - runtime_monitor
+    - runtime_collision_reason
+    - surface
+    - in_collision
+    - observed_state
     reasons:
     - runtime_monitor_observation_lost
     producers:
@@ -18640,8 +18771,7 @@ codes:
     - manyforge_headless/src/headless_api_core.cpp:3245
     - manyforge_headless/src/headless_api_core.cpp:3478
     - manyforge_core/src/resource_addressed_kernel_events.cpp:2118
-    note: members are scanner floors (u); 1 producer site(s) in other packages | fam VAL; typed problem at 2 sites
-      (OD-516 (3.1))
+    note: the monitor's execution_abort details under the Stop's own code (resource_addressed_kernel_events.cpp)
   runtime_projection_invalid:
     producers: []
   runtime_projection_unavailable:
@@ -22472,6 +22602,10 @@ arms:
           type: string
           capacity: identity
         note: OD-530; simulated_plc_readiness.cpp:119
+      signal:
+        type: integer
+        presence: omittable
+        note: the signal that ended the process (ControllerLaunchExitEvidence.signal)
   component_reference:
     members:
       component_id:
@@ -26771,3 +26905,21 @@ arms:
         type: unsigned
         presence: omittable
         note: Closed EstimateInstances result reason.
+  host_event:
+    members:
+      component_id: {type: string, presence: omittable, capacity: identity}
+      stage: {type: string, presence: omittable, capacity: identity}
+      operation_id: {type: unsigned, presence: omittable}
+      ordinal: {type: unsigned, presence: omittable}
+      goal_generation: {type: unsigned, presence: omittable}
+      publication_generation: {type: unsigned, presence: omittable}
+      count: {type: unsigned, presence: omittable, note: occurrences in the ended condition}
+      duration_ns: {type: unsigned, presence: omittable, note: first occurrence to the end}
+      worst_period_s: {type: number, presence: omittable}
+      margin_s: {type: number, presence: omittable}
+      pid: {type: integer, presence: omittable}
+      signal: {type: integer, presence: omittable}
+      exit_status: {type: integer, presence: omittable}
+      core_dumped: {type: bool, presence: omittable}
+      late_by_ns: {type: unsigned, presence: omittable, note: "how long after it was due the check ended; in the ended condition the worst of all"}
+      period_ns: {type: unsigned, presence: omittable, note: "the check period"}

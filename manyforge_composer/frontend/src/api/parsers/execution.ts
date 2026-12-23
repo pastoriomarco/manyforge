@@ -1988,8 +1988,11 @@ function motionPreviewResolvedTcpAt(
 export function parseManualControlAvailability(value: unknown): ManualControlAvailability {
   const path = 'manualControlAvailability';
   const envelope = objectAt(value, path);
+  // Headless adds the application start and the request key's display form.
   exactKeysAt(envelope, ['api_version', 'command', 'ok', 'request_key',
-    'intent_digest', 'availability', 'manual_handover'], path);
+    'intent_digest', 'availability', 'manual_handover', 'application_start_id', 'display'], path);
+  nonEmptyStringAt(envelope.application_start_id, `${path}.application_start_id`);
+  nonEmptyStringAt(envelope.display, `${path}.display`);
   if (!isRequestKey(envelope.request_key)) return fail(`${path}.request_key`, '32 lowercase hex characters');
   if (envelope.api_version !== 'manyforge.execution_command_response.v8'
     || envelope.command !== 'read_manual_handover' || envelope.ok !== true) {

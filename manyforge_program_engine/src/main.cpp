@@ -137,6 +137,7 @@ class RecordsSocketChannel final : public engine::RecordsChannel {
   explicit RecordsSocketChannel(gateway::ProgramRecordsPublisher &publisher)
       : publisher_(publisher) {}
   bool Send(const std::string_view frame) override { return publisher_.Send(frame); }
+  void EndWaits() noexcept override { publisher_.EndWaits(); }
 
  private:
   gateway::ProgramRecordsPublisher &publisher_;
@@ -197,7 +198,7 @@ int Serve(const engine::EngineOptions &options) {
   std::unique_ptr<engine::PersistentRegister> stored_values;
   if (options.persistent_key_register_directory.has_value()) {
     auto opened = engine::PersistentRegister::Open(*options.persistent_key_register_directory,
-                                                   options.application_start_id, log);
+                                                   options.application_start_id, log, &log);
     if (auto *refused = std::get_if<engine::TypedError>(&opened))
       throw StartRefused(std::move(*refused));
     stored_values = std::move(std::get<std::unique_ptr<engine::PersistentRegister>>(opened));
@@ -305,8 +306,10 @@ int Serve(const engine::EngineOptions &options) {
     liveness.LatchInternalError(EngineError(error));
   });
 
-  // Shutdown: commands first, then status and liveness, the links, the
-  // disk writers, and P4 last (its writer's queued records are counted lost).
+  // Shutdown: commands first, then status and liveness, the links, the open
+  // History episodes, the disk writers. P4 is last, by its objects' order:
+  // the records writer ends with what its queue still holds (no wait for the
+  // socket; what does not go is counted lost), then the socket closes.
   g_wake_fd.store(-1, std::memory_order_release);
   commands.Close();
   status.Close();
@@ -316,8 +319,8 @@ int Serve(const engine::EngineOptions &options) {
   manager.Close();
   urgent.Close();
   host.Close();
+  history.Finish();
   stored_values.reset();
-  records_socket.Close();
   return 0;
 }
 

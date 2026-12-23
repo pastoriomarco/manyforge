@@ -169,6 +169,14 @@ jobs:
           path: ${{ env.CCACHE_HOST_DIR }}
           key: ccache-ros-${{ matrix.suite }}-${{ github.run_id }}
 
+      # The container wrote it as another user, some files for their owner only.
+      - name: Make the Mock-cell evidence readable
+        if: ${{ failure() && (matrix.suite == 'ros-e2e' || matrix.suite == 'e2e') }}
+        run: |
+          if [[ -d "$BUILD_HOST_DIR/ros-e2e-evidence" ]]; then
+            sudo chown -R "$(id -u):$(id -g)" "$BUILD_HOST_DIR/ros-e2e-evidence"
+          fi
+
       - name: Upload Mock-cell evidence
         if: ${{ failure() && (matrix.suite == 'ros-e2e' || matrix.suite == 'e2e') }}
         uses: actions/upload-artifact@v4

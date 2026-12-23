@@ -624,6 +624,8 @@ class RunOwner final : public RunObserver,
     /// arm with neither a commit nor a miss, so the run owner records it (at
     /// A's exact end, or at the arm's answer when that comes later).
     std::optional<link::P2BlendReasonCode> blend_withdrawn;
+    /// With `preparation_failed`: why B could not be planned.
+    TypedError blend_preparation_error;
     /// The node instance B whose motion joined this request's blend: its
     /// attempt record's `blend_joined_into`.
     std::optional<std::string> blend_joined_into;
@@ -1297,8 +1299,9 @@ class RunOwner final : public RunObserver,
     /// The gap node `join_miss` names (`tree_not_there_yet`, model §2.5).
     std::optional<std::string> join_miss_node;
     std::optional<link::ErrorDetailsPlanningFailureJoinFailure> join_failure;
-    /// With joined_path_unavailable: the join's typed refusal (its details
-    /// name the failing check), empty when none came.
+    /// With joined_path_unavailable or joined_path_in_collision: the join's
+    /// typed refusal (its details name the failing check or the colliding
+    /// bodies), empty when none came.
     TypedError join_error;
     /// OD-651: the I/O confirm reads of this preparation, ended with it.
     std::vector<ConfirmRead> confirm_reads;
@@ -1411,8 +1414,9 @@ class RunOwner final : public RunObserver,
   /// prepared at the blend point. `reason_node`: the node the reason names
   /// when not A (the gap or confirm item that missed; A by default);
   /// `error_reason`: the original typed refusal at B's send behind `reason`;
-  /// `join_error`: the joined path's typed refusal (joined_path_unavailable),
-  /// whose cause gives `error_reason` and whose details the failing check.
+  /// `join_error`: the joined path's typed refusal, or why B could not be
+  /// planned (preparation_failed); recorded whole. Its cause gives
+  /// `error_reason` and its details the failing check.
   void RecordBlendMiss(const NodeAttempt &attempt, link::P2BlendReasonCode reason,
                        std::optional<std::uint64_t> operation_id, std::optional<std::uint64_t> stop_id,
                        bool prepared,

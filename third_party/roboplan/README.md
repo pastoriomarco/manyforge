@@ -163,7 +163,19 @@ dependency-internal changes are carried:
    cancellation rows pass without it. Notes:
    `upstream/roboplan-080-planner-stop-request.md`.
 
-Patches 0010, 0011, 0013, 0015, 0016, 0017, 0018 and 0019 are offered upstream; 0020 is carried locally only. The 0.7 series
+11. `0021-bounded-cartesian-consistent-samples.patch` makes Bounded Cartesian
+   timing emit positions, velocities and accelerations of one motion. Between
+   two resolved samples all three come from one cubic Hermite curve; 0.8
+   interpolates the position linearly while the derivatives follow the
+   finite-difference slopes, which a controller's quintic interpolation sees
+   as hundreds of rad/s³ of joint jerk. The speed and acceleration caps use
+   the largest derivatives of that curve, so the joint limits also hold
+   between samples. Remove after an upstream release emits consistent Bounded
+   samples and the RoboPlan consistency test and the candidate-computer
+   constant-speed Stop row pass without it. Dossier:
+   `upstream/roboplan-080-bounded-cartesian-consistent-samples.md`.
+
+Patches 0010, 0011, 0013, 0015, 0016, 0017, 0018 and 0019 are offered upstream; 0021 is not offered yet and 0020 is carried locally only. The 0.7 series
 (same numbers, `070` names) and the retired 0012 DynoTree initialization patch
 (RoboPlan 0.8 replaced DynoTree with nanoflann) are bound to their exact Git
 blobs by the external-delta ledger. Patches 0010 through 0013 descend from the

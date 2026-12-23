@@ -167,6 +167,12 @@ describe('History row text', () => {
       .toBe('History fell behind: Member too large');
   });
 
+  it('names a completed Stop\'s stage that was not carried out', () => {
+    expect(historianEventText({
+      eventType: 'stop_event_completed', code: 'motion_interrupt_backend_stop_failed', reason: 'member_over_capacity',
+    })).toMatch(/^stop event completed · stage not carried out: .+: Member too large$/);
+  });
+
   it('falls back to the humanized event type without a code', () => {
     expect(historianEventText(row)).toBe('clock anchor');
   });

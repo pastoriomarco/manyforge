@@ -73,6 +73,8 @@ RecordsWriter::RecordsWriter(std::string application_start_id,
       }) {}
 
 RecordsWriter::~RecordsWriter() {
+  if (channel_ != nullptr)
+    channel_->EndWaits();
   writer_.request_stop();
   if (writer_.joinable())
     writer_.join();
@@ -100,16 +102,13 @@ void RecordsWriter::Line(const core::LogSeverity severity,
   }
 }
 
-void RecordsWriter::LoseLocked(Delivery &delivery, const std::uint64_t count,
-                               const bool batch) {
+void RecordsWriter::LoseLocked(Delivery &delivery, const std::uint64_t count) {
   delivery.lost = Saturated(delivery.lost, count);
   if (!delivery.failed)
     delivery.notice_pending = true;
   delivery.failed = true;
-  if (batch) {
-    const std::int64_t now = utc_();
-    Unreport(Loss{count, now, now});
-  }
+  const std::int64_t now = utc_();
+  Unreport(Loss{count, now, now});
 }
 
 void RecordsWriter::Unreport(const Loss &loss) {
@@ -124,7 +123,7 @@ void RecordsWriter::Unreport(const Loss &loss) {
 
 RecordsWriter::Entry *RecordsWriter::FreeSlotLocked() {
   if (closed_ || entries_count_ >= entries_.size()) {
-    LoseLocked(attempts_, 1U, true);
+    LoseLocked(attempts_, 1U);
     return nullptr;
   }
   return &entries_[(entries_head_ + entries_count_++) % entries_.size()];
@@ -182,11 +181,24 @@ void RecordsWriter::SubmitRecord(const std::span<const std::uint8_t> frame) noex
     {
       const std::lock_guard lock(mutex_);
       if (closed_ || records_count_ >= records_.size()) {
-        LoseLocked(records_delivery_, 1U, false);
+        LoseLocked(records_delivery_, 1U);
         return;
       }
       records_[(records_head_ + records_count_++) % records_.size()].assign(
           reinterpret_cast<const char *>(frame.data()), frame.size());
+    }
+    ready_.notify_one();
+  } catch (...) {
+  }
+}
+
+void RecordsWriter::CountLost(const std::uint64_t count) noexcept {
+  try {
+    {
+      const std::lock_guard lock(mutex_);
+      const std::int64_t now = utc_();
+      Unreport(Loss{count, now, now});
+      report_losses_ = true;
     }
     ready_.notify_one();
   } catch (...) {
@@ -296,7 +308,7 @@ void RecordsWriter::Deliver(const std::size_t count) {
     if (delivered != 0U)
       attempts_.sent = Saturated(attempts_.sent, delivered);
     if (delivered != count) {
-      LoseLocked(attempts_, count - delivered, true);
+      LoseLocked(attempts_, count - delivered);
     } else {
       recovered = attempts_.failed && lost == attempts_.lost;
       if (recovered)
@@ -313,6 +325,23 @@ void RecordsWriter::Deliver(const std::size_t count) {
            "Program node-attempt delivery recovered; prior gaps remain recorded", {});
 }
 
+void RecordsWriter::ReportLosses() {
+  std::optional<Loss> unreported;
+  {
+    const std::lock_guard lock(mutex_);
+    report_losses_ = false;
+    unreported = std::exchange(unreported_, std::nullopt);
+  }
+  if (!unreported.has_value())
+    return;
+  const HistoryEncoder::Loss loss{unreported->count, unreported->first_utc, unreported->last_utc};
+  if (Send(encoder_.Batch(application_start_id_, {}, {}, loss)))
+    return;
+  // Kept for the next batch or the next record that goes through.
+  const std::lock_guard lock(mutex_);
+  Unreport(*unreported);
+}
+
 void RecordsWriter::DeliverRecord() {
   const bool sent = Send(std::span(reinterpret_cast<const std::uint8_t *>(standalone_.data()), standalone_.size()));
   bool notice = false;
@@ -320,7 +349,7 @@ void RecordsWriter::DeliverRecord() {
   {
     const std::lock_guard lock(mutex_);
     if (!sent) {
-      LoseLocked(records_delivery_, 1U, false);
+      LoseLocked(records_delivery_, 1U);
     } else {
       records_delivery_.sent = Saturated(records_delivery_.sent, 1U);
       recovered = records_delivery_.failed;
@@ -334,6 +363,8 @@ void RecordsWriter::DeliverRecord() {
   if (recovered)
     lines_(core::LogSeverity::kInfo,
            "Program record delivery recovered; prior gaps remain recorded", {});
+  if (sent)
+    ReportLosses();
 }
 
 void RecordsWriter::Write(const std::stop_token stop) {
@@ -342,48 +373,59 @@ void RecordsWriter::Write(const std::stop_token stop) {
     std::uint64_t dropped = 0U;
     std::size_t batch = 0U;
     bool standalone = false;
+    bool report = false;
     bool last = false;
     {
       std::unique_lock lock(mutex_);
       ready_.wait(lock, stop, [this] {
-        return !log_lines_.empty() || entries_count_ != 0U || records_count_ != 0U;
+        return !log_lines_.empty() || entries_count_ != 0U || records_count_ != 0U || report_losses_;
       });
       lines.swap(log_lines_);
       dropped = std::exchange(dropped_lines_, 0U);
-      if (stop.stop_requested()) {
-        // Delivery never extends the shutdown: what is queued is lost.
+      // At the stop nothing more is taken in, and what is queued goes out
+      // without a wait (EndWaits): a Send without room fails and is counted.
+      if (stop.stop_requested())
         closed_ = true;
-        if (entries_count_ != 0U)
-          LoseLocked(attempts_, entries_count_, true);
-        if (records_count_ != 0U)
-          LoseLocked(records_delivery_, records_count_, false);
-        entries_count_ = 0U;
-        records_count_ = 0U;
-        last = true;
-      } else {
-        // Swapped, not copied: each side keeps its buffers (memory only).
-        batch = std::min(batch_.size(), entries_count_);
-        for (std::size_t i = 0U; i < batch; ++i) {
-          std::swap(batch_[i], entries_[entries_head_]);
-          entries_head_ = (entries_head_ + 1U) % entries_.size();
-        }
-        entries_count_ -= batch;
-        if (records_count_ != 0U) {
-          standalone_.swap(records_[records_head_]);
-          records_head_ = (records_head_ + 1U) % records_.size();
-          --records_count_;
-          standalone = true;
-        }
+      report = std::exchange(report_losses_, false);
+      // Swapped, not copied: each side keeps its buffers (memory only).
+      batch = std::min(batch_.size(), entries_count_);
+      for (std::size_t i = 0U; i < batch; ++i) {
+        std::swap(batch_[i], entries_[entries_head_]);
+        entries_head_ = (entries_head_ + 1U) % entries_.size();
       }
+      entries_count_ -= batch;
+      if (records_count_ != 0U) {
+        standalone_.swap(records_[records_head_]);
+        records_head_ = (records_head_ + 1U) % records_.size();
+        --records_count_;
+        standalone = true;
+      }
+      last = closed_ && entries_count_ == 0U && records_count_ == 0U;
     }
     WriteLines(std::move(lines), dropped);
-    if (last)
-      return;
     if (batch != 0U)
       Deliver(batch);
     if (standalone)
       DeliverRecord();
+    if (report || last)
+      ReportLosses();
+    if (last) {
+      WriteUnreportedLosses();
+      return;
+    }
   }
+}
+
+void RecordsWriter::WriteUnreportedLosses() {
+  std::uint64_t lost = 0U;
+  {
+    const std::lock_guard lock(mutex_);
+    if (unreported_.has_value())
+      lost = unreported_->count;
+  }
+  if (lost != 0U)
+    lines_(core::LogSeverity::kError,
+           "Program History ended with records lost and not reported there: lost_count=" + std::to_string(lost), {});
 }
 
 }  // namespace manyforge::program_engine

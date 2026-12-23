@@ -1,5 +1,6 @@
 #include "host_io_signal_runtime.hpp"
 #include "bound_io_changed_outside.hpp"
+#include "fake_host_error_history.hpp"
 #include "io_provider_lifecycle_product.hpp"
 #include "host_rule_capacities.hpp"
 
@@ -439,13 +440,7 @@ protected:
       extra_sources;
 };
 
-// OD-497 (32) B7: a `ros2_control_gpio` output linked to its state interface
-// is an in-process source; the read-back its device publishes through the
-// adapter update sink is that output's sample.
-TEST(HostIoSignalRuntimeGpioReadBackTest, GpioOutputWithStateInstallsAndPublishesItsReadBack) {
-  auto clock = std::make_shared<core::FakeClock>();
-  auto scheduler = std::make_shared<core::ManualScheduler>();
-  const core::IoSignalId lamp{core::ControllableComponentId("io"), "lamp"};
+deployment::RetainedIoSignalConfiguration GpioReadBackRow(const core::IoSignalId &lamp) {
   core::IoSignalDescriptorDTO descriptor{lamp,
                                           core::InterruptSourceId("source.lamp"),
                                           core::IoSignalValueType::kBoolean,
@@ -464,9 +459,19 @@ TEST(HostIoSignalRuntimeGpioReadBackTest, GpioOutputWithStateInstallsAndPublishe
   provider.interface_name = "lamp";
   provider.state =
       deployment::IoGpioOutputState{"/io_device/states", "digital_outputs", "lamp", 50.0};
-  deployment::RetainedIoSignalConfiguration row{
+  return deployment::RetainedIoSignalConfiguration{
       core::RuntimeUnitId("runtime.io"), core::CommandTargetId("outputs"),
       core::ResourceRoleId("lamp"), std::move(descriptor), std::move(provider)};
+}
+
+// OD-497 (32) B7: a `ros2_control_gpio` output linked to its state interface
+// is an in-process source; the read-back its device publishes through the
+// adapter update sink is that output's sample.
+TEST(HostIoSignalRuntimeGpioReadBackTest, GpioOutputWithStateInstallsAndPublishesItsReadBack) {
+  auto clock = std::make_shared<core::FakeClock>();
+  auto scheduler = std::make_shared<core::ManualScheduler>();
+  const core::IoSignalId lamp{core::ControllableComponentId("io"), "lamp"};
+  const auto row = GpioReadBackRow(lamp);
   auto runtime = HostIoSignalRuntime::Create(1, {}, clock, scheduler, 0U, {}, {row});
   ASSERT_NE(runtime, nullptr);
   runtime->Start();
@@ -481,6 +486,106 @@ TEST(HostIoSignalRuntimeGpioReadBackTest, GpioOutputWithStateInstallsAndPublishe
   EXPECT_EQ(sample.value, (std::optional<std::variant<bool, double>>(true)));
   EXPECT_EQ(sample.source, core::IoSignalSampleSource::kDevice);
   runtime->Shutdown();
+}
+
+// A sample the subsystem refuses blocks the queue behind it: History gets the
+// condition with the refusal, and its end; every drain meanwhile is a repeat of
+// the same condition, not another one.
+TEST(HostIoSignalRuntimeConditionTest, ABlockedIngressIsOneConditionUntilItDrains) {
+  using Kind = HostErrorReport::Kind;
+  testing_support::ScopedHostErrorHistory history;
+  auto clock = std::make_shared<core::FakeClock>();
+  auto scheduler = std::make_shared<core::ManualScheduler>();
+  const core::IoSignalId lamp{core::ControllableComponentId("io"), "lamp"};
+  auto runtime = HostIoSignalRuntime::Create(1, {}, clock, scheduler, 0U, {},
+                                             {GpioReadBackRow(lamp)});
+  ASSERT_NE(runtime, nullptr);
+  runtime->Start();
+  const auto publish = [&] {
+    runtime->PublishAdapterUpdates("io",
+                                   {{lamp, core::IoSampleValidity::kValid, true, std::nullopt,
+                                     core::IoSignalSampleSource::kDevice}},
+                                   clock->now());
+  };
+  const auto drain = [&] { scheduler->advance_to(100, core::SchedulerPriority::RuntimeSafety); };
+  drain();
+  EXPECT_TRUE(history->reports().empty());
+  clock->set(10);
+  publish();
+  clock->set(0);  // received later than the subsystem's now: refused at the drain
+  drain();
+  publish();
+  drain();
+  auto reports = history->reports();
+  ASSERT_EQ(reports.size(), 2U);
+  for (const auto &report : reports) {
+    EXPECT_EQ(report.kind, Kind::kRaised);
+    EXPECT_TRUE(report.key.starts_with("io_ingress#"));
+    EXPECT_EQ(report.key, reports.front().key);
+    EXPECT_EQ(report.error.code, "io_ingress_blocked");
+    ASSERT_TRUE(report.source.has_value());
+    ASSERT_NE(report.error.cause, nullptr);
+    EXPECT_EQ(report.error.cause->code, report.source->code);
+  }
+  clock->set(10);
+  publish();
+  drain();
+  publish();
+  drain();
+  EXPECT_EQ(history->count(Kind::kRaised), 2U);
+  EXPECT_EQ(history->count(Kind::kCleared), 1U);
+  runtime->Shutdown();
+  EXPECT_EQ(history->count(Kind::kCleared), 1U);
+}
+
+// A replaced runtime's conditions are its own: its end does not clear what its
+// successor raised, and after its end it raises nothing.
+TEST(HostIoSignalRuntimeConditionTest, AReplacedRuntimeEndsOnlyItsOwnCondition) {
+  using Kind = HostErrorReport::Kind;
+  testing_support::ScopedHostErrorHistory history;
+  auto clock = std::make_shared<core::FakeClock>();
+  auto scheduler = std::make_shared<core::ManualScheduler>();
+  const core::IoSignalId lamp{core::ControllableComponentId("io"), "lamp"};
+  const auto blocked = [&](const std::uint64_t generation) {
+    auto runtime = HostIoSignalRuntime::Create(generation, {}, clock, scheduler, 0U, {},
+                                               {GpioReadBackRow(lamp)});
+    runtime->Start();
+    clock->set(10);
+    runtime->PublishAdapterUpdates("io",
+                                   {{lamp, core::IoSampleValidity::kValid, true, std::nullopt,
+                                     core::IoSignalSampleSource::kDevice}},
+                                   clock->now());
+    clock->set(0);
+    scheduler->advance_to(100, core::SchedulerPriority::RuntimeSafety);
+    return runtime;
+  };
+  const auto predecessor = blocked(1);
+  const auto successor = blocked(2);
+  ASSERT_EQ(history->count(Kind::kRaised), 2U);
+  const auto raised = history->reports();
+  EXPECT_NE(raised[0].key, raised[1].key);
+  predecessor->Shutdown();
+  auto reports = history->reports();
+  ASSERT_EQ(reports.size(), 3U);
+  EXPECT_EQ(reports.back().kind, Kind::kCleared);
+  EXPECT_EQ(reports.back().key, raised[0].key);
+  successor->Shutdown();
+  reports = history->reports();
+  ASSERT_EQ(reports.size(), 4U);
+  EXPECT_EQ(reports.back().key, raised[1].key);
+}
+
+TEST(HostCondition, ARaiseAfterTheOwnersEndIsDropped) {
+  testing_support::ScopedHostErrorHistory history;
+  HostCondition condition("io_rules");
+  condition.Clear();  // Nothing raised: no report.
+  EXPECT_TRUE(history->reports().empty());
+  condition.Raise(core::MakeError("internal_error"));
+  condition.End();
+  condition.Raise(core::MakeError("internal_error"));
+  condition.End();
+  EXPECT_EQ(history->count(HostErrorReport::Kind::kRaised), 1U);
+  EXPECT_EQ(history->count(HostErrorReport::Kind::kCleared), 1U);
 }
 
 TEST_F(HostIoSignalRuntimeTest, ManualInputsReserveOneChangePerSignalPerIngressSlot) {

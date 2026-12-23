@@ -236,6 +236,26 @@ TEST_F(ProgramEngineSocketsTest, CloseEndsASendWaitingForRoom) {
   ::close(reader);
 }
 
+// The engine's shutdown: what fits is still delivered, nothing waits for room.
+TEST_F(ProgramEngineSocketsTest, AfterEndWaitsASendTakesOnlyTheRoomThereIs) {
+  ProgramRecordsPublisher publisher(root_, kEngineHello);
+  publisher.Start();
+  const auto link = RecordsReader();
+  const auto subscription = link.SubscribeStatus(ManagerHello());
+  ASSERT_TRUE(AwaitSubscribed(publisher));
+  publisher.EndWaits();
+  EXPECT_TRUE(publisher.Send("{\"record\":1}"));
+  // The subscriber reads nothing: the send that finds no room ends at once.
+  const std::string record = "{\"record\":\"" + std::string(256U * 1024U, 'y') + "\"}";
+  int sent = 0;
+  while (sent < 10000 && publisher.Send(record))
+    ++sent;
+  EXPECT_LT(sent, 10000);
+  publisher.Close();
+  EXPECT_EQ(subscription->Next(5000ms), std::optional<std::string>(kEngineHello));
+  EXPECT_EQ(subscription->Next(5000ms), std::optional<std::string>("{\"record\":1}"));
+}
+
 TEST_F(ProgramEngineSocketsTest, ASecondEngineOnTheSameSocketsIsRefusedByCode) {
   ProgramRecordsPublisher first(root_, kEngineHello);
   first.Start();

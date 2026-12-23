@@ -1796,6 +1796,11 @@
   margin-top: 0.2rem;
 }
 
+/* A stopped manual operation: what Reset Program clears too, and the smaller reset. */
+.transport-reset-manual p {
+  margin: 0;
+}
+
 /* Reset options: each checkbox with its effect underneath. */
 .transport-reset-options {
   display: grid;

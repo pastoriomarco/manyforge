@@ -676,7 +676,7 @@ TEST(FrameBytes, AnOperatorStopHoldsOfferAndItsReset) {
   EXPECT_TRUE(rig.replies.refused.empty());
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   EXPECT_EQ(Digest("operator_stop_hold", Record(rig)),
-            "sha256:207a0bfa8c4cfba5286b4a1a69f22c64f71592f68c521b78e8afd4ea8efe1667");
+            "sha256:25eaeb1b2ed2e7f884c475444dbc178ac6f9d65f11aca3c539db915aaf4e92ba");
 }
 
 // An operator question: asked, asked again unchanged, changed, answered.

@@ -8627,6 +8627,9 @@
             "$ref": "#/components/schemas/manyforge_link_ErrorDetailsObservationFailure"
           },
           {
+            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsHostEvent"
+          },
+          {
             "$ref": "#/components/schemas/manyforge_link_ErrorDetailsNone"
           }
         ]
@@ -9826,6 +9829,11 @@
           "robot_description_sha256": {
             "type": "string"
           },
+          "signal": {
+            "maximum": 9223372036854775807,
+            "minimum": -9223372036854775808,
+            "type": "integer"
+          },
           "vendor_code": {
             "type": "string"
           }
@@ -11011,6 +11019,83 @@
           },
           "problem": {
             "$ref": "#/components/schemas/manyforge_link_ValidationProblem"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "manyforge_link_ErrorDetailsHostEvent": {
+        "additionalProperties": false,
+        "properties": {
+          "component_id": {
+            "type": "string"
+          },
+          "core_dumped": {
+            "type": "boolean"
+          },
+          "count": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "duration_ns": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "exit_status": {
+            "maximum": 9223372036854775807,
+            "minimum": -9223372036854775808,
+            "type": "integer"
+          },
+          "goal_generation": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "late_by_ns": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "margin_s": {
+            "type": "number"
+          },
+          "operation_id": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "ordinal": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "period_ns": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pid": {
+            "maximum": 9223372036854775807,
+            "minimum": -9223372036854775808,
+            "type": "integer"
+          },
+          "publication_generation": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "signal": {
+            "maximum": 9223372036854775807,
+            "minimum": -9223372036854775808,
+            "type": "integer"
+          },
+          "stage": {
+            "type": "string"
+          },
+          "worst_period_s": {
+            "type": "number"
           }
         },
         "required": [],
@@ -14119,6 +14204,7 @@
                     "component_action_result_not_observed",
                     "component_action_unsupported",
                     "component_driver_restart_failed",
+                    "component_group_action_ended",
                     "component_not_enabled",
                     "component_not_ready",
                     "component_recovery_confirmation_changed",
@@ -14439,6 +14525,8 @@
                 "code": {
                   "enum": [
                     "execution_aborted",
+                    "runtime_monitor_checks_stopped",
+                    "runtime_monitor_observation_lost",
                     "stopped_by_earlier_failure"
                   ]
                 },
@@ -15816,8 +15904,6 @@
                     "run_readiness_request_invalid",
                     "runtime_contract_offer_decode_failed",
                     "runtime_contract_requirement_decode_failed",
-                    "runtime_monitor_checks_stopped",
-                    "runtime_monitor_observation_lost",
                     "scenario_artifact_overwrite_confirmation_required",
                     "scenario_artifact_path_invalid",
                     "scenario_deployment_intent_invalid",
@@ -15978,6 +16064,42 @@
             }
           },
           {
+            "if": {
+              "properties": {
+                "code": {
+                  "enum": [
+                    "automatic_goal_cancel_not_sent",
+                    "automatic_goal_cancel_sent",
+                    "component_driver_restarted",
+                    "component_process_killed",
+                    "controller_cycle_late",
+                    "execution_host_condition_ended",
+                    "execution_host_planned_stop_overrun",
+                    "execution_host_shutdown_step_incomplete",
+                    "planner_worker_exited",
+                    "retired_composition_not_released",
+                    "runtime_collision_checks_late"
+                  ]
+                },
+                "details": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "code"
+              ]
+            },
+            "then": {
+              "properties": {
+                "details": {
+                  "$ref": "#/components/schemas/manyforge_link_ErrorDetailsHostEvent"
+                }
+              }
+            }
+          },
+          {
             "else": {
               "properties": {
                 "details": {
@@ -16049,6 +16171,7 @@
                         "component_action_result_not_observed",
                         "component_action_unsupported",
                         "component_driver_restart_failed",
+                        "component_group_action_ended",
                         "component_not_enabled",
                         "component_not_ready",
                         "component_recovery_confirmation_changed",
@@ -16144,6 +16267,8 @@
                         "composer_workspace_stale",
                         "draft_arguments_invalid",
                         "execution_aborted",
+                        "runtime_monitor_checks_stopped",
+                        "runtime_monitor_observation_lost",
                         "stopped_by_earlier_failure",
                         "execution_control_command_unsupported",
                         "execution_control_ingress_busy",
@@ -16596,8 +16721,6 @@
                         "run_readiness_request_invalid",
                         "runtime_contract_offer_decode_failed",
                         "runtime_contract_requirement_decode_failed",
-                        "runtime_monitor_checks_stopped",
-                        "runtime_monitor_observation_lost",
                         "scenario_artifact_overwrite_confirmation_required",
                         "scenario_artifact_path_invalid",
                         "scenario_deployment_intent_invalid",
@@ -16636,7 +16759,18 @@
                         "data_exchange_adapter_error",
                         "data_exchange_result_invalid",
                         "part_not_listed",
-                        "observation_failed"
+                        "observation_failed",
+                        "automatic_goal_cancel_not_sent",
+                        "automatic_goal_cancel_sent",
+                        "component_driver_restarted",
+                        "component_process_killed",
+                        "controller_cycle_late",
+                        "execution_host_condition_ended",
+                        "execution_host_planned_stop_overrun",
+                        "execution_host_shutdown_step_incomplete",
+                        "planner_worker_exited",
+                        "retired_composition_not_released",
+                        "runtime_collision_checks_late"
                       ]
                     }
                   },
@@ -16904,6 +17038,7 @@
                     "component_action_result_not_observed",
                     "component_action_unsupported",
                     "component_driver_restart_failed",
+                    "component_group_action_ended",
                     "component_not_enabled",
                     "component_not_ready",
                     "component_recovery_confirmation_changed",
@@ -17224,6 +17359,8 @@
                 "reason_code": {
                   "enum": [
                     "execution_aborted",
+                    "runtime_monitor_checks_stopped",
+                    "runtime_monitor_observation_lost",
                     "stopped_by_earlier_failure"
                   ]
                 }
@@ -18601,8 +18738,6 @@
                     "run_readiness_request_invalid",
                     "runtime_contract_offer_decode_failed",
                     "runtime_contract_requirement_decode_failed",
-                    "runtime_monitor_checks_stopped",
-                    "runtime_monitor_observation_lost",
                     "scenario_artifact_overwrite_confirmation_required",
                     "scenario_artifact_path_invalid",
                     "scenario_deployment_intent_invalid",
@@ -18758,6 +18893,42 @@
             }
           },
           {
+            "if": {
+              "properties": {
+                "details": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "reason_code": {
+                  "enum": [
+                    "automatic_goal_cancel_not_sent",
+                    "automatic_goal_cancel_sent",
+                    "component_driver_restarted",
+                    "component_process_killed",
+                    "controller_cycle_late",
+                    "execution_host_condition_ended",
+                    "execution_host_planned_stop_overrun",
+                    "execution_host_shutdown_step_incomplete",
+                    "planner_worker_exited",
+                    "retired_composition_not_released",
+                    "runtime_collision_checks_late"
+                  ]
+                }
+              },
+              "required": [
+                "reason_code"
+              ]
+            },
+            "then": {
+              "properties": {
+                "details": {
+                  "$ref": "#/components/schemas/manyforge_link_ErrorDetailsHostEvent"
+                }
+              }
+            }
+          },
+          {
             "else": {
               "properties": {
                 "details": {
@@ -18829,6 +19000,7 @@
                         "component_action_result_not_observed",
                         "component_action_unsupported",
                         "component_driver_restart_failed",
+                        "component_group_action_ended",
                         "component_not_enabled",
                         "component_not_ready",
                         "component_recovery_confirmation_changed",
@@ -18924,6 +19096,8 @@
                         "composer_workspace_stale",
                         "draft_arguments_invalid",
                         "execution_aborted",
+                        "runtime_monitor_checks_stopped",
+                        "runtime_monitor_observation_lost",
                         "stopped_by_earlier_failure",
                         "execution_control_command_unsupported",
                         "execution_control_ingress_busy",
@@ -19376,8 +19550,6 @@
                         "run_readiness_request_invalid",
                         "runtime_contract_offer_decode_failed",
                         "runtime_contract_requirement_decode_failed",
-                        "runtime_monitor_checks_stopped",
-                        "runtime_monitor_observation_lost",
                         "scenario_artifact_overwrite_confirmation_required",
                         "scenario_artifact_path_invalid",
                         "scenario_deployment_intent_invalid",
@@ -19416,7 +19588,18 @@
                         "data_exchange_adapter_error",
                         "data_exchange_result_invalid",
                         "part_not_listed",
-                        "observation_failed"
+                        "observation_failed",
+                        "automatic_goal_cancel_not_sent",
+                        "automatic_goal_cancel_sent",
+                        "component_driver_restarted",
+                        "component_process_killed",
+                        "controller_cycle_late",
+                        "execution_host_condition_ended",
+                        "execution_host_planned_stop_overrun",
+                        "execution_host_shutdown_step_incomplete",
+                        "planner_worker_exited",
+                        "retired_composition_not_released",
+                        "runtime_collision_checks_late"
                       ]
                     }
                   },
@@ -19562,7 +19745,6 @@
           "cartesian_path_incomplete",
           "cartesian_path_tolerance_exceeded",
           "cartesian_resource_budget_exceeded",
-          "cartesian_resume_progress_unavailable",
           "cartesian_time_parameterization_failed",
           "cartesian_tracking_stalled",
           "cartesian_trajectory_joint_order_invalid",
@@ -20964,7 +21146,6 @@
           "prepared_motion_cancelled_pre_dispatch",
           "prepared_motion_collision_rules_mismatch",
           "prepared_motion_control_path_missing",
-          "prepared_motion_cursor_invalid",
           "prepared_motion_diagnostics_missing",
           "prepared_motion_dispatch_mismatch",
           "prepared_motion_dispatch_outcome_unresolved",
@@ -23252,11 +23433,24 @@
           "activation_id": {
             "type": "string"
           },
+          "apply_generation": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "apply_id": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
           "client_sequence": {
             "type": "string"
           },
           "command_kind": {
             "$ref": "#/components/schemas/manyforge_link_HistActivityCommandCommandKind"
+          },
+          "component_id": {
+            "type": "string"
           },
           "condition_id": {
             "type": "string"
@@ -23269,7 +23463,23 @@
           "disposition": {
             "$ref": "#/components/schemas/manyforge_link_HistActivityCommandDisposition"
           },
+          "duration_ms": {
+            "type": "number"
+          },
+          "failed_writes": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
           "key": {
+            "type": "string"
+          },
+          "key_count": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "keys": {
             "type": "string"
           },
           "members": {
@@ -23277,10 +23487,22 @@
             "minimum": 0,
             "type": "integer"
           },
+          "method": {
+            "type": "string"
+          },
+          "node_instance_id": {
+            "type": "string"
+          },
           "operation_id": {
             "maximum": 18446744073709551615,
             "minimum": 0,
             "type": "integer"
+          },
+          "operation_kind": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
           },
           "program_run_id": {
             "maximum": 18446744073709551615,
@@ -23303,6 +23525,21 @@
           },
           "scale": {
             "type": "number"
+          },
+          "scenario_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "signal_id": {
+            "type": "string"
+          },
+          "step": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
           }
         },
         "required": [
@@ -23314,7 +23551,17 @@
         "enum": [
           "set",
           "reset",
-          "clear"
+          "clear",
+          "prepare",
+          "enable",
+          "disable",
+          "recover",
+          "reset_position",
+          "power_off",
+          "reboot",
+          "sim_reset",
+          "start_handeye_calibration",
+          "end_handeye_calibration"
         ],
         "type": "string"
       },
@@ -23488,6 +23735,18 @@
           },
           {
             "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeComponentFault"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeComponentEstop"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeComponentOffline"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeManagerDescriptorsExhausted"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeProgramEngineSilent"
           },
           {
             "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeIoOutputOverwritten"
@@ -23759,7 +24018,19 @@
         ],
         "type": "object"
       },
+      "manyforge_link_HistAlarmCorrelationsManyforgeRuntimeComponentEstop": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
       "manyforge_link_HistAlarmCorrelationsManyforgeRuntimeComponentFault": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
+      "manyforge_link_HistAlarmCorrelationsManyforgeRuntimeComponentOffline": {
         "additionalProperties": false,
         "properties": {},
         "required": [],
@@ -23975,6 +24246,12 @@
         "required": [],
         "type": "object"
       },
+      "manyforge_link_HistAlarmCorrelationsManyforgeRuntimeManagerDescriptorsExhausted": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
+        "type": "object"
+      },
       "manyforge_link_HistAlarmCorrelationsManyforgeRuntimeOperationJournalWriteFault": {
         "additionalProperties": false,
         "properties": {
@@ -24039,6 +24316,12 @@
         "required": [
           "incident_id"
         ],
+        "type": "object"
+      },
+      "manyforge_link_HistAlarmCorrelationsManyforgeRuntimeProgramEngineSilent": {
+        "additionalProperties": false,
+        "properties": {},
+        "required": [],
         "type": "object"
       },
       "manyforge_link_HistAlarmCorrelationsManyforgeRuntimeProgramRunnerLoss": {
@@ -24759,6 +25042,110 @@
                 },
                 "definition_id": {
                   "enum": [
+                    "manyforge.runtime.component_estop"
+                  ]
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "correlations": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeComponentEstop"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "correlations": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "definition_id": {
+                  "enum": [
+                    "manyforge.runtime.component_offline"
+                  ]
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "correlations": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeComponentOffline"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "correlations": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "definition_id": {
+                  "enum": [
+                    "manyforge.runtime.manager_descriptors_exhausted"
+                  ]
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "correlations": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeManagerDescriptorsExhausted"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "correlations": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "definition_id": {
+                  "enum": [
+                    "manyforge.runtime.program_engine_silent"
+                  ]
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "correlations": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmCorrelationsManyforgeRuntimeProgramEngineSilent"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "correlations": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "definition_id": {
+                  "enum": [
                     "manyforge.io.output_overwritten"
                   ]
                 }
@@ -24864,6 +25251,10 @@
                         "manyforge.runtime.disk_cannot_keep_records",
                         "manyforge.runtime.kernel_internal_fault",
                         "manyforge.runtime.component_fault",
+                        "manyforge.runtime.component_estop",
+                        "manyforge.runtime.component_offline",
+                        "manyforge.runtime.manager_descriptors_exhausted",
+                        "manyforge.runtime.program_engine_silent",
                         "manyforge.io.output_overwritten",
                         "manyforge.io.wrong_io_seq_number",
                         "manyforge.io.output_externally_set"
@@ -24956,6 +25347,18 @@
           },
           {
             "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeComponentFault"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeComponentEstop"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeComponentOffline"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeProgramEngineSilent"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeManagerDescriptorsExhausted"
           },
           {
             "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeIoOutputOverwritten"
@@ -25338,6 +25741,33 @@
         ],
         "type": "string"
       },
+      "manyforge_link_HistAlarmDetailsManyforgeRuntimeComponentEstop": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "external_text": {
+            "$ref": "#/components/schemas/manyforge_link_ExternalText"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeComponentEstopReason"
+          },
+          "vendor_code": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
+      "manyforge_link_HistAlarmDetailsManyforgeRuntimeComponentEstopReason": {
+        "enum": [
+          "stop_ended"
+        ],
+        "type": "string"
+      },
       "manyforge_link_HistAlarmDetailsManyforgeRuntimeComponentFault": {
         "additionalProperties": false,
         "properties": {
@@ -25355,6 +25785,9 @@
           },
           "failure": {
             "$ref": "#/components/schemas/manyforge_link_ErrorCause"
+          },
+          "fault_details": {
+            "$ref": "#/components/schemas/manyforge_link_ErrorDetailsComponentFault"
           },
           "operator_action": {
             "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeComponentFaultOperatorAction"
@@ -25384,6 +25817,27 @@
       "manyforge_link_HistAlarmDetailsManyforgeRuntimeComponentFaultReason": {
         "enum": [
           "fault_ended"
+        ],
+        "type": "string"
+      },
+      "manyforge_link_HistAlarmDetailsManyforgeRuntimeComponentOffline": {
+        "additionalProperties": false,
+        "properties": {
+          "offline_reason": {
+            "type": "string"
+          },
+          "reason": {
+            "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeComponentOfflineReason"
+          }
+        },
+        "required": [
+          "offline_reason"
+        ],
+        "type": "object"
+      },
+      "manyforge_link_HistAlarmDetailsManyforgeRuntimeComponentOfflineReason": {
+        "enum": [
+          "offline_ended"
         ],
         "type": "string"
       },
@@ -25590,6 +26044,9 @@
       "manyforge_link_HistAlarmDetailsManyforgeRuntimeKernelInternalFault": {
         "additionalProperties": false,
         "properties": {
+          "error": {
+            "$ref": "#/components/schemas/manyforge_link_LinkError"
+          },
           "later_count": {
             "maximum": 18446744073709551615,
             "minimum": 0,
@@ -25602,6 +26059,18 @@
         "required": [
           "later_count",
           "reason_code"
+        ],
+        "type": "object"
+      },
+      "manyforge_link_HistAlarmDetailsManyforgeRuntimeManagerDescriptorsExhausted": {
+        "additionalProperties": false,
+        "properties": {
+          "failure": {
+            "$ref": "#/components/schemas/manyforge_link_ErrorCause"
+          }
+        },
+        "required": [
+          "failure"
         ],
         "type": "object"
       },
@@ -25689,6 +26158,18 @@
           "unavailable"
         ],
         "type": "string"
+      },
+      "manyforge_link_HistAlarmDetailsManyforgeRuntimeProgramEngineSilent": {
+        "additionalProperties": false,
+        "properties": {
+          "failure": {
+            "$ref": "#/components/schemas/manyforge_link_ErrorCause"
+          }
+        },
+        "required": [
+          "failure"
+        ],
+        "type": "object"
       },
       "manyforge_link_HistAlarmDetailsManyforgeRuntimeProgramRunnerLoss": {
         "additionalProperties": false,
@@ -26538,6 +27019,110 @@
               "properties": {
                 "definition_id": {
                   "enum": [
+                    "manyforge.runtime.component_estop"
+                  ]
+                },
+                "details": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "details": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeComponentEstop"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "definition_id": {
+                  "enum": [
+                    "manyforge.runtime.component_offline"
+                  ]
+                },
+                "details": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "details": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeComponentOffline"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "definition_id": {
+                  "enum": [
+                    "manyforge.runtime.program_engine_silent"
+                  ]
+                },
+                "details": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "details": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeProgramEngineSilent"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "definition_id": {
+                  "enum": [
+                    "manyforge.runtime.manager_descriptors_exhausted"
+                  ]
+                },
+                "details": {
+                  "not": {
+                    "type": "null"
+                  }
+                }
+              },
+              "required": [
+                "definition_id"
+              ]
+            },
+            "then": {
+              "properties": {
+                "details": {
+                  "$ref": "#/components/schemas/manyforge_link_HistAlarmDetailsManyforgeRuntimeManagerDescriptorsExhausted"
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "definition_id": {
+                  "enum": [
                     "manyforge.io.output_overwritten"
                   ]
                 },
@@ -26673,6 +27258,10 @@
                         "manyforge.runtime.disk_cannot_keep_records",
                         "manyforge.runtime.kernel_internal_fault",
                         "manyforge.runtime.component_fault",
+                        "manyforge.runtime.component_estop",
+                        "manyforge.runtime.component_offline",
+                        "manyforge.runtime.program_engine_silent",
+                        "manyforge.runtime.manager_descriptors_exhausted",
                         "manyforge.io.output_overwritten",
                         "manyforge.io.wrong_io_seq_number",
                         "manyforge.io.output_externally_set",
@@ -26726,6 +27315,89 @@
             "type": "string"
           }
         ]
+      },
+      "manyforge_link_HistCellLatchChangedV1": {
+        "additionalProperties": false,
+        "properties": {
+          "api_version": {
+            "$ref": "#/components/schemas/manyforge_link_HistCellLatchChangedV1ApiVersion"
+          },
+          "causes": {
+            "items": {
+              "$ref": "#/components/schemas/manyforge_link_HistCellLatchChangedV1CausesItem"
+            },
+            "type": "array"
+          },
+          "duration_ns": {
+            "anyOf": [
+              {
+                "maximum": 9223372036854775807,
+                "minimum": -9223372036854775808,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "latched": {
+            "type": "boolean"
+          },
+          "more_causes": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "api_version",
+          "latched",
+          "causes",
+          "duration_ns"
+        ],
+        "type": "object"
+      },
+      "manyforge_link_HistCellLatchChangedV1ApiVersion": {
+        "enum": [
+          "manyforge.cell_latch_changed.v1"
+        ],
+        "type": "string"
+      },
+      "manyforge_link_HistCellLatchChangedV1CausesItem": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "component_id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/manyforge_link_HistCellLatchChangedV1CausesItemKind"
+          }
+        },
+        "required": [
+          "component_id",
+          "kind",
+          "code"
+        ],
+        "type": "object"
+      },
+      "manyforge_link_HistCellLatchChangedV1CausesItemKind": {
+        "enum": [
+          "fault",
+          "offline",
+          "activity_unknown",
+          "stop"
+        ],
+        "type": "string"
       },
       "manyforge_link_HistDataExchangeFinishedV1": {
         "additionalProperties": false,
@@ -27824,6 +28496,9 @@
           },
           {
             "$ref": "#/components/schemas/manyforge_link_HistDataExchangeFinishedV1"
+          },
+          {
+            "$ref": "#/components/schemas/manyforge_link_HistCellLatchChangedV1"
           }
         ]
       },
@@ -28116,6 +28791,32 @@
             }
           },
           {
+            "if": {
+              "properties": {
+                "journal_payload": {
+                  "not": {
+                    "type": "null"
+                  }
+                },
+                "record_kind": {
+                  "enum": [
+                    "cell_latch_changed"
+                  ]
+                }
+              },
+              "required": [
+                "record_kind"
+              ]
+            },
+            "then": {
+              "properties": {
+                "journal_payload": {
+                  "$ref": "#/components/schemas/manyforge_link_HistCellLatchChangedV1"
+                }
+              }
+            }
+          },
+          {
             "else": {
               "properties": {
                 "journal_payload": {
@@ -28139,7 +28840,8 @@
                         "interrupt_rule_state_changed",
                         "active_tcp_changed",
                         "io_anomaly_recorded",
-                        "data_exchange_finished"
+                        "data_exchange_finished",
+                        "cell_latch_changed"
                       ]
                     }
                   },
@@ -28218,6 +28920,9 @@
           },
           "prepared_contract_digest": {
             "type": "string"
+          },
+          "replan_error": {
+            "$ref": "#/components/schemas/manyforge_link_LinkError"
           },
           "requested_tcp_linear_speed_mps": {
             "anyOf": [
@@ -29677,6 +30382,14 @@
           "end_reason": {
             "$ref": "#/components/schemas/manyforge_link_P4RunEndReason"
           },
+          "late_ticks": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "longest_tick_ms": {
+            "type": "number"
+          },
           "node_instance_id": {
             "type": "string"
           },
@@ -30078,6 +30791,9 @@
               }
             ]
           },
+          "deviation": {
+            "$ref": "#/components/schemas/manyforge_link_HistStopEventV1CompletedCoveredItemDeviation"
+          },
           "error_code": {
             "anyOf": [
               {
@@ -30130,6 +30846,126 @@
           "controlled_fallback",
           "software_hard",
           "safety_system_request"
+        ],
+        "type": "string"
+      },
+      "manyforge_link_HistStopEventV1CompletedCoveredItemDeviation": {
+        "additionalProperties": false,
+        "properties": {
+          "executed_mode": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/manyforge_link_HistStopEventV1CompletedCoveredItemDeviationRefusedModesItemMode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "failed_stages": {
+            "items": {
+              "$ref": "#/components/schemas/manyforge_link_HistStopEventV1CompletedCoveredItemDeviationFailedStagesItem"
+            },
+            "type": "array"
+          },
+          "hard_stop_fallback_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "hard_stop_level": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/manyforge_link_HistStopEventV1CompletedCoveredItemDeviationHardStopLevel"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "monitoring_lost": {
+            "$ref": "#/components/schemas/manyforge_link_LinkError"
+          },
+          "refused_modes": {
+            "items": {
+              "$ref": "#/components/schemas/manyforge_link_HistStopEventV1CompletedCoveredItemDeviationRefusedModesItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "failed_stages",
+          "refused_modes",
+          "executed_mode",
+          "hard_stop_level",
+          "hard_stop_fallback_reason"
+        ],
+        "type": "object"
+      },
+      "manyforge_link_HistStopEventV1CompletedCoveredItemDeviationFailedStagesItem": {
+        "additionalProperties": false,
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/manyforge_link_LinkError"
+          },
+          "stage_index": {
+            "maximum": 9223372036854775807,
+            "minimum": -9223372036854775808,
+            "type": "integer"
+          },
+          "stage_kind": {
+            "$ref": "#/components/schemas/manyforge_link_HistStopEventV1CompletedCoveredItemContainingStageKind"
+          }
+        },
+        "required": [
+          "stage_index",
+          "stage_kind",
+          "error"
+        ],
+        "type": "object"
+      },
+      "manyforge_link_HistStopEventV1CompletedCoveredItemDeviationHardStopLevel": {
+        "enum": [
+          "goal_already_terminal",
+          "controlled_hard_stop",
+          "jtc_cancel_decelerate_on_cancel"
+        ],
+        "type": "string"
+      },
+      "manyforge_link_HistStopEventV1CompletedCoveredItemDeviationRefusedModesItem": {
+        "additionalProperties": false,
+        "properties": {
+          "mode": {
+            "$ref": "#/components/schemas/manyforge_link_HistStopEventV1CompletedCoveredItemDeviationRefusedModesItemMode"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/manyforge_link_ErrorReason"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "mode",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "manyforge_link_HistStopEventV1CompletedCoveredItemDeviationRefusedModesItemMode": {
+        "enum": [
+          "spring_back_hold",
+          "soft_on_path",
+          "hard_deceleration",
+          "spring_back_fast"
         ],
         "type": "string"
       },
@@ -34128,6 +34964,21 @@
         ],
         "type": "string"
       },
+      "manyforge_link_ManagerHistoryLaunchFailure": {
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "external_text": {
+            "$ref": "#/components/schemas/manyforge_link_ExternalText"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
       "manyforge_link_ManagerHistoryLossV5Payload": {
         "additionalProperties": false,
         "properties": {
@@ -34171,6 +35022,40 @@
           "lost_count",
           "code",
           "reason_code"
+        ],
+        "type": "object"
+      },
+      "manyforge_link_ManagerHistoryManagerExit": {
+        "additionalProperties": false,
+        "properties": {
+          "exit_status": {
+            "anyOf": [
+              {
+                "maximum": 9223372036854775807,
+                "minimum": -9223372036854775808,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "signal": {
+            "anyOf": [
+              {
+                "maximum": 9223372036854775807,
+                "minimum": -9223372036854775808,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "exit_status",
+          "signal"
         ],
         "type": "object"
       },
@@ -34762,6 +35647,15 @@
             },
             "type": "array"
           },
+          "launch_failure": {
+            "$ref": "#/components/schemas/manyforge_link_ManagerHistoryLaunchFailure"
+          },
+          "manager_exit": {
+            "$ref": "#/components/schemas/manyforge_link_ManagerHistoryManagerExit"
+          },
+          "removed_files": {
+            "$ref": "#/components/schemas/manyforge_link_ManagerHistoryRemovedFiles"
+          },
           "reported_at_utc_ns": {
             "maximum": 9223372036854775807,
             "minimum": -9223372036854775808,
@@ -34866,6 +35760,12 @@
           "command": {
             "type": "string"
           },
+          "command_target_id": {
+            "type": "string"
+          },
+          "component_id": {
+            "type": "string"
+          },
           "element": {
             "type": "string"
           },
@@ -34874,6 +35774,11 @@
           },
           "error_reference": {
             "type": "string"
+          },
+          "pid": {
+            "maximum": 9223372036854775807,
+            "minimum": -9223372036854775808,
+            "type": "integer"
           },
           "request_id": {
             "maximum": 18446744073709551615,
@@ -34884,6 +35789,30 @@
         "required": [
           "code",
           "error"
+        ],
+        "type": "object"
+      },
+      "manyforge_link_ManagerHistoryRemovedFiles": {
+        "additionalProperties": false,
+        "properties": {
+          "count": {
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "warning": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "items",
+          "count"
         ],
         "type": "object"
       },
@@ -39049,7 +39978,8 @@
           "motion_changed_before_send",
           "send_refused",
           "preparation_not_started",
-          "goal_moved_before_send"
+          "goal_moved_before_send",
+          "preparation_failed"
         ],
         "type": "string"
       },

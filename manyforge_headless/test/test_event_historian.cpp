@@ -1175,7 +1175,26 @@ TEST(EventHistorian, SummaryCarriesTheRecordsOneTypedErrorCodeAndReason) {
                {"schema_version", CanonicalValue("manyforge.alarm_condition_rejection.v2")}});
   EXPECT_EQ(member(rejected, "code"), "operator_alarm_scope_full");
   EXPECT_EQ(rejected.find_object_member("reason"), nullptr);
-  // A Stop's record keeps no single error, though it shares the operation
+  // A completed Stop: the first stage that was not carried out, of any covered
+  // participant.
+  const auto covered = [&](CanonicalValue::Array failed_stages) {
+    return CanonicalValue(CanonicalValue::Object{
+        {"deviation", CanonicalValue(CanonicalValue::Object{
+                          {"failed_stages", CanonicalValue(std::move(failed_stages))}})}});
+  };
+  const auto refused_stage =
+      summary("stop_event_completed",
+              {{"journal_payload",
+                CanonicalValue(CanonicalValue::Object{
+                    {"covered",
+                     CanonicalValue(CanonicalValue::Array{
+                         CanonicalValue(CanonicalValue::Object{}), covered({}),
+                         covered({CanonicalValue(CanonicalValue::Object{
+                             {"error", error("motion_interrupt_backend_stop_failed",
+                                             "controlled_stop_planner_failed")}})})})}})}});
+  EXPECT_EQ(member(refused_stage, "code"), "motion_interrupt_backend_stop_failed");
+  EXPECT_EQ(member(refused_stage, "reason"), "controlled_stop_planner_failed");
+  // A Stop that ran as asked has none, though it shares the operation
   // records' schema.
   const auto stop = summary("stop_event_completed",
                             {{"schema_version",
@@ -2730,6 +2749,7 @@ class ProgramHistory {
    public:
     bool SubmitAttempt(const program_engine::AttemptRecordFacts &) noexcept override { return true; }
     void SubmitRunEvent(program_engine::RunEventFacts &&) noexcept override {}
+    void CountLost(std::uint64_t) noexcept override {}
     void SubmitTriggerAnswer(const program_engine::TriggerAnswerFacts &) noexcept override {}
     // The engine hands each standalone record over as its encoded P4 frame.
     void SubmitRecord(std::span<const std::uint8_t> frame) noexcept override {

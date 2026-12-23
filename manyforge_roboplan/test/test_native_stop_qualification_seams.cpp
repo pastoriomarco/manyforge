@@ -1195,6 +1195,39 @@ TEST(CoreStopQualificationSeamTest,
 }
 
 TEST(CoreStopQualificationSeamTest,
+     HardStageMidPathRetainsTheLastObservedPathPositionForResume) {
+  CoreParticipantSeam seam;
+  auto &world = seam.world;
+  const auto stage = prepared_stage(software_hard_stage_fixture());
+  auto handle = seam.Start(stage);
+  world.PathSample(1.0);
+  ASSERT_FALSE(handle.wait_for_completion(0));
+  // At this speed the brake would end before it could take over, so the
+  // stage cancels the goal.
+  world.on_tick = [&] {
+    if (world.Calls<CoreStopSeam::Port::CancelCall>().empty())
+      return;
+    const auto key = CoreStopSeam::Key(stage);
+    world.port->MarkCancelSent(key, world.clock.now() - 1);
+    world.port->AcknowledgeCancel(key, world.clock.now());
+    world.port->FinishGoal(key, core::ExecutionGoalResult::kCanceled,
+                           std::nullopt, world.clock.now());
+    world.Sample(0.001, {0.05, -0.05}, {0.0, 0.0});
+  };
+  const auto result =
+      seam.participant->TranslateStopStage(stage, remaining_budget(stage), {});
+  ASSERT_EQ(result.outcome, core::ParticipantStopStageOutcomeDTO::kSucceeded)
+      << (result.error ? result.error->code : "no diagnostic");
+  ASSERT_EQ(world.Calls<CoreStopSeam::Port::CancelCall>().size(), 1U);
+  EXPECT_EQ(handle.get_snapshot().state, core::ExecutionState::kStopped);
+  const auto cursor =
+      seam.participant->stopped_trajectory_time_s(handle.execution_generation);
+  ASSERT_TRUE(cursor);
+  EXPECT_GE(*cursor, 1.0);
+  EXPECT_LT(*cursor, 5.0);
+}
+
+TEST(CoreStopQualificationSeamTest,
      CancelledReplacementDoesNotRetainItsPlannedPathEndpoint) {
   CoreStopSeam world;
   const auto stage = controlled_stage_fixture();

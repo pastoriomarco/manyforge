@@ -56,7 +56,7 @@ The container profile sets `ROS_DOMAIN_ID=0`,
 discovery-server/profile and Cyclone DDS variables. If an address changes,
 override `MANYFORGE_THOR_IP` and `MANYFORGE_ISAAC_SIM_IP` before sourcing it.
 Never source it in the shell that starts ManyForge: that would switch the
-cell to manual discovery (the start-up line and the GUI badge show
+cell to manual discovery (the start-up line and **ROS network** in the run information show
 "manual"). If the ManyForge checkout is not visible inside the container,
 mount or copy the profile into it, or apply the equivalent values manually:
 

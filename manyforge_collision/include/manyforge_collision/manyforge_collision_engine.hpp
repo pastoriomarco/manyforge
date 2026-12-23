@@ -405,6 +405,9 @@ class ManyForgeCollisionEngine final : public core::ICollisionQueryEngine {
       runtime_collision_observations_;
   std::vector<core::RuntimeCollisionPairObservation>
       runtime_clearance_observations_;
+  /// Why the last runtime query could not take its snapshot (its result's
+  /// `failure_text`).
+  std::string runtime_sync_error_;
   QueryMechanismCounters last_query_mechanism_counters_;
   /// The active scene's occupancy-map pairs' narrow-phase state, bound with
   /// the scene so a steady-state query never allocates for them.

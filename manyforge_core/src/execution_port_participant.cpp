@@ -2772,11 +2772,15 @@ void ExecutionPortParticipant::Evaluate(Execution& execution, std::unique_lock<s
       Finish(execution, ExecutionState::kStopped, std::nullopt);
       // Continuation: the original path's end when the original goal
       // itself completed (natural completion inside the Stop), else where the
-      // on-path replacement left it; unknown after a hard stop.
-      execution.stopped_cursor_s =
-          original && original->result == ExecutionGoalResult::kSucceeded
-              ? std::optional(duration_s(execution.trajectory))
-              : helper_->OriginalPathCursor(std::nullopt);
+      // on-path replacement left it, else its last observed position (a hard stop).
+      // The helper answers in the delivered goal's time (`delivery_clock`).
+      const double end_s = duration_s(execution.trajectory);
+      const auto delivered = helper_->OriginalPathCursor(std::nullopt);
+      const double stopped_s =
+          original && original->result == ExecutionGoalResult::kSucceeded ? end_s
+          : delivered ? original_path_cursor(execution.delivery_clock, *delivered)
+                      : execution.cursor_s;
+      execution.stopped_cursor_s = std::clamp(stopped_s, 0.0, end_s);
     } else if (!helper_->HasLiveGoal()) {
       Finish(execution, ExecutionState::kInterventionRequired, execution.last_stage_error);
     }

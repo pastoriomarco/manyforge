@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <manyforge_core/types/error_code.hpp>
+#include <manyforge_core/types/interrupt.hpp>
 #include <manyforge_core/types/json_value.hpp>
 #include <manyforge_core/types/operation_runtime.hpp>
 #include <manyforge_core/types/prepared_participant_stop_plan.hpp>
@@ -120,6 +121,24 @@ struct StopEvidenceItemDTO final {
   friend bool operator==(const StopEvidenceItemDTO&, const StopEvidenceItemDTO&) = default;
 };
 
+/// A controlled Stop mode a stage tried and refused before any effect.
+struct StopRefusedMode final {
+  MotionInterruptStopMode mode{MotionInterruptStopMode::kSoftOnPath};
+  std::optional<ErrorReason> reason;
+
+  friend bool operator==(const StopRefusedMode&, const StopRefusedMode&) = default;
+};
+
+using StopHardLevel = decltype(link::ErrorDetailsStopFailureT::hard_stop_level)::value_type;
+
+/// What a hard stage ran instead of its controlled brake, and why.
+struct StopBrakeFallback final {
+  StopHardLevel level{};
+  std::string reason;
+
+  friend bool operator==(const StopBrakeFallback&, const StopBrakeFallback&) = default;
+};
+
 struct ParticipantStopStageResultDTO final {
   ResolvedParticipantStopStageDTO request;
   StopStageAttemptDispositionDTO attempt_disposition{
@@ -135,6 +154,13 @@ struct ParticipantStopStageResultDTO final {
   std::int64_t receiver_elapsed_duration_ns{};
   std::vector<StopEvidenceItemDTO> evidence_items;
   std::optional<ErrorDTO> error;
+  /// A successful stage's refused modes in the order tried (the first is the
+  /// mode asked for; at most the primary and two fallbacks). A failed stage
+  /// names its own in its error.
+  std::vector<StopRefusedMode> refused_modes{};
+  /// The mode that ran after them.
+  std::optional<MotionInterruptStopMode> executed_mode{};
+  std::optional<StopBrakeFallback> brake_fallback{};
 
   friend bool operator==(const ParticipantStopStageResultDTO&,
                          const ParticipantStopStageResultDTO&) = default;

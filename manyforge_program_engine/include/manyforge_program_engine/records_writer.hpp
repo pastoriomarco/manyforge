@@ -21,9 +21,10 @@
 // they never wait and never do I/O. The writer takes what is queued under
 // that mutex, releases it, and only then encodes and sends; it is the one
 // thread that may wait (for P4's socket room, in RecordsChannel). No timer:
-// the writer waits on its condition only. At shutdown queued log lines are
-// written and queued records are counted lost (delivery never extends the
-// engine's shutdown, diagnostics.py `close`).
+// the writer waits on its condition only. At shutdown the channel's waits end
+// first; queued log lines are written and queued records are sent as far as
+// the socket has room, the rest counted lost and named in one last log line
+// (delivery never waits in the engine's shutdown).
 //
 // F2 (OD-496): the hand-off carries typed facts, never a name/value tree.
 // The batch entries (attempts, run events) wait in a ring of
@@ -79,6 +80,9 @@ class RecordsChannel {
  public:
   virtual ~RecordsChannel() = default;
   [[nodiscard]] virtual bool Send(std::string_view frame) = 0;
+  /// Ends a waiting Send; later ones take only the room there is. Called
+  /// once, by the thread that ends the writer.
+  virtual void EndWaits() noexcept {}
 };
 
 /// Where a log line is written: core::LogLine (stderr) in production.
@@ -112,6 +116,7 @@ class RecordsWriter final : public LogSink, public RecordSubmitter {
   /// counted, as a failed delivery is.
   RecordsWriter(std::string application_start_id, RecordsChannel *channel,
                 LogLineWriter lines, UtcClock utc, RecordsLimits limits = {});
+  /// Ends the channel's waits, then the writer once its queues are empty.
   ~RecordsWriter() override;
   RecordsWriter(const RecordsWriter &) = delete;
   RecordsWriter &operator=(const RecordsWriter &) = delete;
@@ -130,6 +135,8 @@ class RecordsWriter final : public LogSink, public RecordSubmitter {
   /// flight recorder): bounded, a full or closed queue drops it and counts it
   /// (OD-215).
   void SubmitRecord(std::span<const std::uint8_t> frame) noexcept override;
+  /// Records never made, reported with the lost ones.
+  void CountLost(std::uint64_t count) noexcept override;
 
   [[nodiscard]] DeliveryHealth AttemptHealth() const;
   [[nodiscard]] DeliveryHealth RecordHealth() const;
@@ -164,7 +171,13 @@ class RecordsWriter final : public LogSink, public RecordSubmitter {
   /// The next free slot, or null when the queue is closed or full (the
   /// entry is then lost and counted). Under `mutex_`.
   [[nodiscard]] Entry *FreeSlotLocked();
-  void LoseLocked(Delivery &delivery, std::uint64_t count, bool batch);
+  /// Counts the loss for its delivery's health and for the next report.
+  void LoseLocked(Delivery &delivery, std::uint64_t count);
+  /// Sends the unreported losses in a batch without entries, when a record
+  /// just went through and no batch carried them.
+  void ReportLosses();
+  /// The writer's end: the losses History never got go to the log.
+  void WriteUnreportedLosses();
   void Unreport(const Loss &loss);
   /// Sends the first `count` entries of `batch_`.
   void Deliver(std::size_t count);
@@ -199,6 +212,8 @@ class RecordsWriter final : public LogSink, public RecordSubmitter {
   Delivery attempts_;
   Delivery records_delivery_;
   std::optional<Loss> unreported_;
+  /// CountLost asked for a report (no entry may come to carry it).
+  bool report_losses_{false};
   bool closed_{false};
   // The writer thread's own (cold path, OD-470 (p): History is written
   // behind, never on the reaction path).

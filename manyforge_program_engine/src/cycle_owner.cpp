@@ -521,6 +521,17 @@ void CycleOwner::OnOperatorCommand(OperatorCommand command) {
   row.reply_id = command.reply_id;
   row.kind = link::EnumNameP1Command(tag);
   row.request_key = key;
+  std::visit(
+      [&row](const auto &members) {
+        if constexpr (requires { members.source_label; })
+          row.source_label = members.source_label;
+        if constexpr (requires { members.key; })
+          if (!members.key.empty())
+            row.key = members.key;
+        if constexpr (requires { members.node_instance_id; })
+          row.node_instance_id = std::string(members.node_instance_id);
+      },
+      command.request);
   if (const auto *reset = std::get_if<ResetCycleRequest>(&command.request)) {
     // Its History outcome names what the operator asked (runtime.py
     // `_record_reset`), also when it is refused at once.
@@ -1536,6 +1547,8 @@ void CycleOwner::StartReset(Row &row, const ResetCycleRequest &request, const Ob
   reset_claim_pending_ = false;
   applied_check_pending_ = false;
   applied_checked_ = false;
+  manual_release_.reset();
+  manual_released_ = false;
   reset_applied_.Clear();
   if (!run_.has_value() && !claim_.present()) {
     // OD-563 (runtime.py `_reset_idle_cycle` 7037-7150): an idle Reset keeps
@@ -1614,6 +1627,9 @@ void CycleOwner::ResetNext() {
         SendManagerRead(link::L2Request::manager_applied_selection, &kSelectionCommand);
         return;
       }
+      // Before the claim: the Kernel admits it only with no manual operation.
+      if (!ManualOperationsReleased())
+        return;
       if (reload_initial_scene_ || reset_robot_position_) {
         // cycle_journal.py `begin_idle_resetting`: the Reset and its key,
         // `resetting` in its first selected effect's phase; then the Program
@@ -1659,6 +1675,8 @@ void CycleOwner::ResetNext() {
         }
         return;
       }
+      if (!ManualOperationsReleased())
+        return;
       phase_ = Phase::kRestoringScene;
       ResetEffects();
       return;
@@ -1725,6 +1743,28 @@ void CycleOwner::ResetNext() {
     case Phase::kOpening:
       return;
   }
+}
+
+bool CycleOwner::ManualOperationsReleased() {
+  if (manual_released_ || manual_release_.has_value())
+    return manual_released_;
+  // The Reset's key with the operation Reset part (request_keys.py
+  // Part.OPERATION_RESET = 10) and its source.
+  const std::string key = WithKeyPart(reset_request_key_, 10U).value_or(reset_request_key_);
+  const Row *row = Current();
+  const link::RequestContextIn context{
+      key, row != nullptr && row->reset_request.has_value() ? std::string_view(row->reset_request->source_label)
+                                                            : std::string_view("manyforge_behavior")};
+  const link::ReleaseManualOperationsMembersIn members{&context};
+  manual_release_ = SendHostRequest(link::L1Request::run_release_manual_operations, &members);
+  return false;
+}
+
+void CycleOwner::ManualReleaseFailed(TypedError cause) {
+  if (phase_ == Phase::kAdmitting)
+    IdleResetRefused(std::move(cause));  // before any effect of the Reset
+  else if (phase_ != Phase::kNone)
+    ResetFailed(std::move(cause));
 }
 
 std::optional<RequestRef> CycleOwner::ReleaseResetClaim(const bool proven_no_effect) {
@@ -1978,6 +2018,16 @@ void CycleOwner::OnAnswer(const RequestRef request, const LinkFrame &frame) {
     held_release_.reset();
     if (const link::LinkError *error = frame.refusal(); error != nullptr && phase_ != Phase::kNone)
       ResetFailed(TypedError::Of(frame.message(), *error));
+    return;
+  }
+  if (manual_release_.has_value() && request == *manual_release_) {
+    manual_release_.reset();
+    if (const link::LinkError *error = frame.refusal()) {
+      ManualReleaseFailed(TypedError::Of(frame.message(), *error));
+      return;
+    }
+    manual_released_ = true;
+    ResetNext();  // kAdmitting or kSettling again: the Reset's effects
     return;
   }
   if (phase_ != Phase::kStopping && reset_stop_.has_value() && request == *reset_stop_) {
@@ -2243,6 +2293,11 @@ void CycleOwner::OnLinkLost(const RequestRef request, const LinkLost &lost) {
     return;
   }
   TypedError cause = lost_cause();
+  if (manual_release_.has_value() && request == *manual_release_) {
+    manual_release_.reset();
+    ManualReleaseFailed(std::move(cause));
+    return;
+  }
   if (phase_ == Phase::kOpening) {
     StartRefused(std::move(cause));
     return;
@@ -2310,11 +2365,15 @@ void CycleOwner::RecordFailureRelease(FailureRelease release) {
 }
 
 void RecordRunFinished(HistoryRecorder &history, const RunOwner &owner, const Object &status, const RunId run,
-                       const RunState state) {
+                       const RunState state, const LateCounts &late) {
   // runtime.py `_record_run_finished`: once per run, its end state, the
   // names its end gives and, for a failed run, its typed error.
   RunFinishedFacts facts;
   facts.run_revision = owner.revision();
+  if (late.late_spans != 0U) {
+    facts.late_ticks = late.late_spans;
+    facts.longest_tick_ms = static_cast<double>(late.longest_ns) / 1e6;
+  }
   std::optional<TypedError> error;
   // runtime.py 3242-3253: the names the final `run_end` gives (read from
   // the status object while it is still built; F19, E-values).
@@ -2390,7 +2449,7 @@ void CycleOwner::OnRunEnded(const RunId run, const RunState state) {
     // Immediately before the run's finished event, so an observer that closes
     // on `program_run_finished` has the sizes; the run_end counts follow it.
     RecordRunTextSizes(*history_, owner_->store(), run);
-    RecordRunFinished(*history_, *owner_, status, run, state);
+    RecordRunFinished(*history_, *owner_, status, run, state, loop_.LateCountsOf(run));
     history_->ForgetRun(run);
   }
   if (state_ == CycleState::kResetting) {
@@ -2700,6 +2759,9 @@ void CycleOwner::End(Row &row, std::optional<TypedError> refusal) {
   row.finished_at = WallNow();
   if (row.kind == "reset_cycle" || !row.nested_reset_key.empty())
     RecordReset(row, refusal);
+  else if (refusal.has_value())
+    RecordCommandFailed(row, *refusal);
+  RecordDroppedValues();
   // A completed stored-value request is never applied again (runtime.py
   // `complete_persistent_value_request`, cycle_journal.py 127-131, 1585:
   // action is `set` / `reset` / `clear`, matching the SQLite CHECK).
@@ -3719,6 +3781,10 @@ void CycleOwner::RecordReset(const Row &row, const std::optional<TypedError> &re
     facts.reset_stored_values = row.reset_request->reset_stored_values;
   }
   facts.program_run_id = row.reset_run;
+  if (const std::string &key = row.nested_reset_key.empty() ? row.request_key : row.nested_reset_key; !key.empty())
+    facts.request_key = key;
+  if (!row.source_label.empty())
+    facts.source_label = row.source_label;
   // Set only when this Reset reloaded and verified the scene (OD-305).
   if (row.reset_scene.has_value()) {
     facts.program_revision = row.reset_scene->program_revision;
@@ -3738,6 +3804,65 @@ void CycleOwner::RecordReset(const Row &row, const std::optional<TypedError> &re
       facts.cause_code = std::string(cause);
   }
   history_->ResetOutcome(facts);
+}
+
+// ---------------------------------------------------------------------------
+// What a command's caller was not told: its end after its acceptance, and
+// what happened to the stored values.
+// ---------------------------------------------------------------------------
+
+void CycleOwner::RecordCommandFailed(const Row &row, const TypedError &refusal) {
+  // A refusal before the acceptance and a scene preparation's end are the
+  // command's reply: Headless records them. The reconciliation after an Apply
+  // is answered to no operator.
+  const bool reconciliation = row.kind == "reconcile_persistent_values";
+  if (history_ == nullptr || (!reconciliation && !row.accepted_at.has_value()) || row.kind == "prepare_applied_scene")
+    return;
+  CommandFinishedFacts facts;
+  facts.command = row.kind;
+  facts.outcome = link::P4ResetOutcome::failed;
+  const std::string_view outcome = reconciliation ? std::string_view("failed") : RowOutcome(row, refusal);
+  for (const link::P4ResetOutcome value : link::EnumValuesP4ResetOutcome())
+    if (link::EnumNameP4ResetOutcome(value) == outcome)
+      facts.outcome = value;
+  facts.error = refusal;
+  if (!row.request_key.empty())
+    facts.request_key = row.request_key;
+  if (!row.source_label.empty())
+    facts.source_label = row.source_label;
+  facts.program_run_id = run_;
+  facts.node_instance_id = row.node_instance_id;
+  facts.key = row.key;
+  history_->CommandFailed(std::move(facts));
+}
+
+void CycleOwner::RecordDroppedValues() {
+  if (stored_values_ == nullptr)
+    return;
+  const auto notices = stored_values_->TakeNotices();
+  if (history_ == nullptr)
+    return;
+  // One record per reason: the Program starts these keys from `initial:`.
+  std::map<std::string_view, CommandFinishedFacts> records;
+  for (const auto &notice : notices) {
+    CommandFinishedFacts &facts = records[notice.reason];
+    if (!facts.key_count.has_value()) {
+      facts.command = std::string(kStoredValuesDropped);
+      facts.reason = notice.reason;
+      facts.program_run_id = run_;
+      facts.keys.emplace();
+      facts.key_count = 0U;
+    }
+    if (notice.error.has_value() && !facts.error.has_value()) {
+      facts.outcome = link::P4ResetOutcome::failed;
+      facts.error = notice.error;
+    }
+    ++*facts.key_count;
+    if (notice.key.has_value())
+      AppendKey(*facts.keys, *notice.key);
+  }
+  for (const auto &[reason, facts] : records)
+    history_->CommandFinished(facts);
 }
 
 }  // namespace manyforge::program_engine

@@ -91,6 +91,9 @@ def test_live_operator_stop_with_unstarted_motion_and_running_control_flow_is_ed
         [{"resident": False, "operation": {"state": "completed"}}],
         [{"resident": False, "operation": {"state": "stopped"}}],
         [{"resident": False, "operation": {"state": "failed"}}],
+        # Released by its Reset: no longer blocks the cell.
+        [{"resident": False, "operation": {"state": "interrupted"}}],
+        [{"resident": False, "operation": {"state": "intervention_required"}}],
         [{"resident": True, "operation": {"state": "cancelled_pre_dispatch"}}],
         [{"resident": False, "operation": {"state": "cancelled_pre_dispatch"}}],
     ],
@@ -117,8 +120,6 @@ def test_held_run_with_all_motion_stopped_is_editable(cycle, manual) -> None:
         # or a state the owner did not (recognizably) publish.
         (_cycle(), [{"resident": True, "operation": {"state": "intervention_required"}}]),
         (_cycle(), [{"resident": True, "operation": {"state": "interrupted"}}]),
-        (_cycle(), [{"resident": False, "operation": {"state": "interrupted"}}]),
-        (_cycle(), [{"resident": False, "operation": {"state": "intervention_required"}}]),
         (_cycle(), [{"resident": True, "operation": {"state": "completed"}}]),
         (_cycle(), [{"resident": False, "operation": {"state": "mystery"}}]),
         (_cycle(), [{"resident": False, "operation": {}}]),

@@ -5,47 +5,12 @@
 #
 #   docker compose --profile medkit up -d medkit
 #
-# The gateway is rebuilt from the ros2_medkit source in the `ros2_medkit`
-# build context (compose sets it from MANYFORGE_MEDKIT_SOURCE; its default is
-# the pinned commit): 0.7.2 plus the manifest reload and the deployer role,
-# which the bridge uses after each Apply.
-# Only the gateway is built, against the image's own installed workspace, and
-# only its install directory replaces the image's; every other package (fault
-# manager, messages, bridges, plugins) is the image's as released.
-#
 # The upstream image carries rclpy, std_msgs and ros2_medkit_msgs, which the
 # bridge needs, so the bridge runs here rather than in ManyForge's own image.
 # docs/operations/ROS2_MEDKIT.md describes the deployment.
 ARG MEDKIT_IMAGE=ghcr.io/selfpatch/ros2_medkit-lyrical:0.7.2
-ARG ROS_DISTRO=lyrical
 
-FROM ${MEDKIT_IMAGE} AS medkit
-
-# The upstream build compiles in /root/ws and copies its install/ to
-# /home/medkit/ws; the image's workspace goes back to /root/ws here as the
-# underlay, so the gateway builds where the others were built.
-FROM ros:${ROS_DISTRO}-ros-base AS builder
-ARG ROS_DISTRO
-ENV DEBIAN_FRONTEND=noninteractive
-WORKDIR /root/ws
-COPY --from=medkit /home/medkit/ws/install /root/ws/install
-COPY --from=ros2_medkit src/ros2_medkit_gateway /root/ws/src/ros2_medkit_gateway
-# The build dependencies the upstream Dockerfile installs for the gateway;
-# the medkit packages it depends on come from the underlay.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-       python3-colcon-common-extensions nlohmann-json3-dev libsqlite3-dev libsystemd-dev libssl-dev \
-       pkg-config cmake g++ git \
-    && rosdep update \
-    && bash -c "source /opt/ros/${ROS_DISTRO}/setup.bash \
-       && source install/setup.bash \
-       && rosdep install --from-paths src --ignore-src -r -y \
-          --skip-keys='ament_cmake_clang_format ament_cmake_clang_tidy ament_cmake_flake8 test_msgs sqlite3 libcpp-httplib-dev rosbag2_storage_mcap ros2_medkit_cmake ros2_medkit_msgs ros2_medkit_serialization ros2_medkit_fault_detection ros2_medkit_log_bridge ros2_medkit_action_status_bridge ros2_medkit_diagnostic_bridge' \
-       && colcon build --packages-select ros2_medkit_gateway \
-          --cmake-args -DBUILD_TESTING=OFF" \
-    && rm -rf /var/lib/apt/lists/*
-
-FROM medkit
+FROM ${MEDKIT_IMAGE}
 
 USER root
 # The bridge's WebSocket client for ManyForge's control stream.
@@ -63,9 +28,7 @@ RUN apt-get update \
     && usermod --uid 1000 --gid 1000 medkit \
     && chown -R medkit:medkit /home/medkit /etc/ros2_medkit /opt/ros2_medkit /var/lib/ros2_medkit \
     && mkdir -p /var/lib/manyforge-medkit \
-    && chown medkit:medkit /var/lib/manyforge-medkit \
-    && rm -rf "${COLCON_WS}/install/ros2_medkit_gateway"
-COPY --from=builder --chown=medkit:medkit /root/ws/install/ros2_medkit_gateway ${COLCON_WS}/install/ros2_medkit_gateway
+    && chown medkit:medkit /var/lib/manyforge-medkit
 
 COPY manyforge_medkit_adapter/manyforge_medkit_adapter /opt/manyforge/manyforge_medkit_adapter
 COPY manyforge_medkit_adapter/medkit /opt/manyforge/medkit

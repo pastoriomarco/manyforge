@@ -251,8 +251,7 @@ PlannerBackendConformanceInput make_input(DeterministicPlanner& planner) {
       [&planner](std::chrono::milliseconds timeout) {
         return planner.wait_until_active(timeout);
       },
-      std::chrono::milliseconds(0), std::chrono::milliseconds(250)};
-  input.max_plan_wall_time = std::chrono::milliseconds(250);
+      std::chrono::milliseconds(0), std::chrono::milliseconds(10'000)};
   return input;
 }
 

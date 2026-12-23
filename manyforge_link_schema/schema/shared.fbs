@@ -1210,6 +1210,8 @@ table KernelInternalFault {
   /// (OD-516 (3.3)).
   reason:ErrorReason;
   later_count:ulong;
+  /// The first cause whole.
+  error:LinkError (omittable);
 }
 
 /// RuntimeFaultsValue R:1861. Consumer: execution.py:1840

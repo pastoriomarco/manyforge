@@ -2026,11 +2026,13 @@ core::RuntimeCollisionQueryResultView ManyForgeCollisionEngine::check_runtime(
     }
     if (auto error =
             sync_snapshot_locked(snapshot, /*allow_resource_io=*/false)) {
-      (void)error;
-      return finish(
+      runtime_sync_error_ = std::move(*error);
+      auto result = finish(
           core::RuntimeCollisionQueryStatus::kInconclusive,
           core::RuntimeCollisionQueryFailureReason::kSnapshotSyncFailed,
           core::CollisionEngineStatus::kDiagnosticIncomplete);
+      result.failure_text = runtime_sync_error_;
+      return result;
     }
     const auto prepared_scene = active_prepared_scene_;
     const bool distance_requested =

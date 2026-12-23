@@ -15,7 +15,10 @@
 //            "value":...} or {...,"ok":false,"error":{code,message}}
 // Commands, one request per connection unless stated:
 //   writes            a kept writes connection: after it, each message is
-//                     {"event": <event>}, {"loss": <n>} or {"operation_loss":
+//                     {"event": <event>}, {"loss": <n>, "writer": <component>,
+//                     "writer_epoch": <text>} (the records this start of that
+//                     writer lost so far; the epoch is new for every start of
+//                     its process) or {"operation_loss":
 //                     {"position": <n>, "error": <typed error>}} (the
 //                     writer's lost operation record: the Manager latches
 //                     `writer_loss` with that cause, OD-598 (6)), taken by the
@@ -128,7 +131,9 @@ HistoryPageFromWire(const content_identity::CanonicalValue &value);
 /// keeps the Manager's code.
 class RemoteEventHistoryStore final : public IRetainedHistoryStore {
 public:
-  explicit RemoteEventHistoryStore(std::filesystem::path manager_run_root);
+  /// `writer_epoch`: this process's start as a writer, sent with its losses.
+  explicit RemoteEventHistoryStore(std::filesystem::path manager_run_root,
+                                   std::uint64_t writer_epoch = core::DrawWriterEpoch());
   ~RemoteEventHistoryStore() override;
   RemoteEventHistoryStore(const RemoteEventHistoryStore &) = delete;
   RemoteEventHistoryStore &operator=(const RemoteEventHistoryStore &) = delete;
@@ -194,6 +199,7 @@ private:
   [[nodiscard]] bool SendWrite(const content_identity::CanonicalValue &message);
 
   std::filesystem::path root_;
+  std::uint64_t writer_epoch_;
   /// Set by OpenOperationWrites: the writes connection is (re)opened with it.
   std::string application_start_id_;
   // The writes connection: used only by the historian's writer thread
@@ -202,37 +208,6 @@ private:
   // is held across the connect and send any more).
   int writes_fd_{-1};
   std::atomic<bool> owner_losing_{false};
-};
-
-/// The store as the Manager's historian writes it (S1.10b): the store's
-/// coverage counts the Manager's writer's losses and Headless's together.
-class ManagerHistoryStore final : public IEventHistoryStore {
-public:
-  explicit ManagerHistoryStore(std::shared_ptr<SqliteEventHistoryStore> store)
-      : store_(std::move(store)) {}
-  void ObserveDeliveryLoss(std::uint64_t cumulative_losses) override;
-  /// Headless's writer's cumulative losses (its writes connection).
-  void ObserveRemoteLoss(std::uint64_t cumulative_losses);
-  [[nodiscard]] AppendStatus Append(const HistorianEvent &event) override {
-    return store_->Append(event);
-  }
-  [[nodiscard]] AppendBatchResult
-  AppendBatch(std::span<const HistorianEvent> events) override {
-    return store_->AppendBatch(events);
-  }
-  [[nodiscard]] HistorianPage Query(const HistorianQuery &query) override {
-    return store_->Query(query);
-  }
-  [[nodiscard]] std::optional<HistorianStoredEvent>
-  Read(std::uint64_t sequence) override {
-    return store_->Read(sequence);
-  }
-
-private:
-  std::shared_ptr<SqliteEventHistoryStore> store_;
-  std::mutex mutex_;
-  std::uint64_t own_{};
-  std::uint64_t remote_{};
 };
 
 // --- The Manager's side -------------------------------------------------------
@@ -280,8 +255,7 @@ public:
   /// owns it and closes it after Close). `application_start_id`: this
   /// start (16 hex), the scope of the W answers.
   HistoryServer(int listening, std::shared_ptr<SqliteEventHistoryStore> store,
-                AsyncEventHistorian &historian, std::string application_start_id,
-                std::shared_ptr<ManagerHistoryStore> losses = nullptr);
+                AsyncEventHistorian &historian, std::string application_start_id);
   ~HistoryServer();
   HistoryServer(const HistoryServer &) = delete;
   HistoryServer &operator=(const HistoryServer &) = delete;
@@ -325,6 +299,8 @@ private:
     // one being served (Close shuts it down); -1 when none.
     int handed{-1};
     int serving{-1};
+    /// That connection's number, in the order they were accepted.
+    std::uint64_t connection{0U};
     std::condition_variable_any wake;
     /// Raised by WakeWriters and Close for a writes connection (eventfd,
     /// made with the server).
@@ -346,7 +322,15 @@ private:
   /// One decoded writes message into the historian queue; false: an
   /// operation record the full queue could not take (held by the caller).
   [[nodiscard]] bool TakeWrite(const content_identity::CanonicalValue &message,
+                               std::uint64_t connection,
                                std::optional<HistorianEvent> &held) noexcept;
+  /// The writer's own loss count, when `message` is one; false: it is not.
+  /// Its increase goes into the historian's losses.
+  bool TakeLoss(const content_identity::CanonicalValue &message, std::uint64_t connection);
+  /// A connection refused busy: the records a record writer (the execution
+  /// host) sent before the refusal are counted lost here, its loss count is
+  /// taken; what it sends later fails at its side, which counts it.
+  void CountRefusedWrites(int client, std::uint64_t connection) noexcept;
   /// One accepted connection's intake ended (its command read, or it ended).
   void EndIntake() noexcept;
   /// The acceptor's poll found the time-set timer ready: its read goes to
@@ -363,7 +347,19 @@ private:
   int listening_;
   std::shared_ptr<SqliteEventHistoryStore> store_;
   AsyncEventHistorian &historian_;
-  std::shared_ptr<ManagerHistoryStore> losses_;
+  /// What one remote writer reported: its current start and last count.
+  struct RemoteLoss final {
+    std::string epoch;
+    std::uint64_t count{0U};
+    /// The connection that brought this epoch. A restarted writer connects
+    /// after its earlier start did, so another epoch on an earlier
+    /// connection is a late message of that earlier start.
+    std::uint64_t since{0U};
+  };
+  std::mutex remote_losses_mutex_;  // Leaf: guards the two below.
+  RemoteLoss headless_loss_;
+  RemoteLoss execution_host_loss_;
+  std::uint64_t accepted_{0U};  // The acceptor's.
   std::string application_start_id_;
   int stop_fd_{-1};
   /// A timerfd on CLOCK_REALTIME set far ahead and cancelled by any set of

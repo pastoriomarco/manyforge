@@ -297,6 +297,14 @@ constexpr std::array kSummaryErrorLocations{
     SummaryErrorLocation{"manager_command_refused", {"error"}},
     SummaryErrorLocation{"apply_terminal_failure", {"error"}},
     SummaryErrorLocation{"carrier_stop_not_accepted", {"error"}},
+    SummaryErrorLocation{"application_start_failed", {"error"}},
+    SummaryErrorLocation{"application_end_cause", {"error"}},
+    SummaryErrorLocation{"application_stop_incomplete", {"error"}},
+    SummaryErrorLocation{"apply_settlement_deferred", {"error"}},
+    SummaryErrorLocation{"scene_adoption_not_ended", {"error"}},
+    SummaryErrorLocation{"scene_admission_closed", {"error"}},
+    SummaryErrorLocation{"manager_reconcile_failed", {"error"}},
+    SummaryErrorLocation{"carried_object_lost_not_cleared", {"error"}},
     SummaryErrorLocation{"execution_event_stream_failed", {"error"}},
     SummaryErrorLocation{"execution_target_observation_unavailable", {"error"}},
     // A window's edge rejections of one source (C25): its first rejection.
@@ -321,6 +329,9 @@ constexpr std::array kSummaryErrorLocations{
     SummaryErrorLocation{"manyforge.runtime.operation_journal_write_fault", {"details", "error"}},
     SummaryErrorLocation{"manyforge.runtime.disk_cannot_keep_records", {"details", "failure"}},
     SummaryErrorLocation{"manyforge.runtime.component_fault", {"details", "failure"}},
+    SummaryErrorLocation{"manyforge.runtime.component_estop", {"details"}},
+    SummaryErrorLocation{"manyforge.runtime.program_engine_silent", {"details", "failure"}},
+    SummaryErrorLocation{"manyforge.runtime.manager_descriptors_exhausted", {"details", "failure"}},
 };
 
 /// The event types whose payload keeps its event token (a catalog row of kind
@@ -330,9 +341,33 @@ constexpr std::array<std::string_view, 5U> kSummaryEventTypes{
     "clock_anchor", "historian_records_lost", "program_node_counts", "program_flight_recorder",
     "program_run_text_sizes"};
 
+/// A completed Stop: the error of the first stage that was not carried out, of
+/// any covered participant, else the loss of the collision checks during it;
+/// null when neither happened.
+const CanonicalValue *StopStageError(const CanonicalValue &payload) {
+  const auto member = [](const CanonicalValue *value, const std::string_view name) {
+    return value != nullptr && value->is_object() ? value->find_object_member(name) : nullptr;
+  };
+  const auto *covered = member(member(&payload, "journal_payload"), "covered");
+  if (covered == nullptr || !covered->is_array()) return nullptr;
+  const CanonicalValue *monitoring_lost = nullptr;
+  for (const auto &entry : covered->as_array()) {
+    const auto *deviation = member(&entry, "deviation");
+    if (monitoring_lost == nullptr) monitoring_lost = member(deviation, "monitoring_lost");
+    const auto *failed = member(deviation, "failed_stages");
+    if (failed == nullptr || !failed->is_array() || failed->as_array().empty()) continue;
+    const auto *error = member(&failed->as_array().front(), "error");
+    if (error != nullptr && StringMember(*error, "code") != nullptr) return error;
+  }
+  return monitoring_lost != nullptr && StringMember(*monitoring_lost, "code") != nullptr
+             ? monitoring_lost
+             : nullptr;
+}
+
 /// The record's one typed error: its code and, when it has one, its reason
 /// token; null when the record keeps none.
 const CanonicalValue *SummaryError(const HistorianEvent &event) {
+  if (event.event_type == "stop_event_completed") return StopStageError(event.payload);
   const auto location = [](const std::string_view kind) -> const SummaryErrorLocation * {
     const auto found = std::ranges::find(kSummaryErrorLocations, kind, &SummaryErrorLocation::kind);
     return found == kSummaryErrorLocations.end() ? nullptr : &*found;
@@ -1070,6 +1105,18 @@ void AsyncEventHistorian::ReportDeliveryFailure(core::ErrorDTO error) {
   std::lock_guard lock(mutex_);
   Advance(delivery_failure_count_);
   MarkLossLocked(std::move(error));
+}
+
+void AsyncEventHistorian::ReportRemoteLosses(const std::uint64_t lost,
+                                             std::optional<core::ErrorDTO> cause) {
+  std::lock_guard lock(mutex_);
+  const auto counted = std::min(lost, kMaximumSafeInteger - delivery_failure_count_);
+  if (counted == 0U) return;
+  delivery_failure_count_ += counted;
+  if (cause)
+    MarkLossLocked(std::move(*cause));
+  else
+    reported_losses_ += counted;
 }
 
 bool AsyncEventHistorian::WaitUntilIdle(

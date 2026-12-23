@@ -1,5 +1,7 @@
 #include <fcntl.h>
 #include <gtest/gtest.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <Eigen/Core>
@@ -23,6 +25,7 @@
 #include <manyforge_roboplan/process_contained_candidate_client.hpp>
 #include <manyforge_roboplan/roboplan_occupancy_map.hpp>
 #include <poll.h>
+#include "fake_host_error_history.hpp"
 #include "process_contained_candidate_client_test_access.hpp"
 #include <octomap/OcTree.h>
 #include <limits>
@@ -1894,6 +1897,61 @@ TEST(ProcessContainedCandidateClientTest,
   return pids;
 }
 
+// How a planner worker ended is History's: a crash under a request with its own
+// exit status and the refusal it caused, one that died between requests at the
+// next one; a worker asked to stop is no event.
+TEST(ProcessContainedCandidateClientTest, AWorkerThatEndsByItselfIsReportedWithItsExit) {
+  using Kind = HostErrorReport::Kind;
+  testing_support::ScopedHostErrorHistory history;
+  auto fixture = make_fixture();
+  const auto marker = std::filesystem::temp_directory_path() /
+                      ("manyforge-worker-exit-" + std::to_string(::getpid()));
+  std::error_code ignored;
+  std::filesystem::remove(marker, ignored);
+  fixture.model.native_scene_name = "crash-once:" + marker.string();
+  {
+    ProcessContainedRoboPlanCandidateClient client(
+        fixture.model, fixture.binding,
+        RoboPlanCandidateComputerConfig{0x1234U, 65'536U, 0.01},
+        config(MANYFORGE_ROBOPLAN_FAKE_WORKER_PATH));
+    const auto crashed = client.compute(request(fixture), {});
+    ASSERT_FALSE(crashed.ok());
+    auto reports = history->reports();
+    ASSERT_EQ(reports.size(), 1U);
+    EXPECT_EQ(reports[0].kind, Kind::kOccurred);
+    EXPECT_EQ(reports[0].error.code, "planner_worker_exited");
+    const auto *details = core::DetailsOf<link::ErrorDetailsHostEventT>(reports[0].error);
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->stage, "request");
+    ASSERT_TRUE(details->exit_status.has_value());
+    EXPECT_EQ(*details->exit_status, 42);
+    EXPECT_FALSE(details->signal.has_value());
+    ASSERT_TRUE(reports[0].source.has_value());
+    EXPECT_EQ(reports[0].source->code, crashed.error().code);
+
+    ASSERT_TRUE(client.compute(request(fixture), {}).ok());
+    ASSERT_TRUE(client.compute(request(fixture), {}).ok());
+    EXPECT_EQ(history->reports().size(), 1U);  // Working requests report nothing.
+
+    const auto workers = child_pids();
+    ASSERT_EQ(workers.size(), 1U);
+    ASSERT_EQ(::kill(*workers.begin(), SIGKILL), 0);
+    siginfo_t ended{};
+    ASSERT_EQ(::waitid(P_PID, static_cast<id_t>(*workers.begin()), &ended, WEXITED | WNOWAIT), 0);
+    ASSERT_TRUE(client.compute(request(fixture), {}).ok());  // A new one started.
+    reports = history->reports();
+    ASSERT_EQ(reports.size(), 2U);
+    details = core::DetailsOf<link::ErrorDetailsHostEventT>(reports[1].error);
+    ASSERT_NE(details, nullptr);
+    EXPECT_EQ(details->stage, "idle");
+    ASSERT_TRUE(details->signal.has_value());
+    EXPECT_EQ(*details->signal, SIGKILL);
+    EXPECT_EQ(reports[1].key, reports[0].key);  // Repeats share one episode.
+  }
+  EXPECT_EQ(history->reports().size(), 2U);  // Asked to stop: no event.
+  std::filesystem::remove(marker, ignored);
+}
+
 TEST(ProcessContainedCandidateClientTest,
      RetainedWorkerIsReusedForTheSameSceneMeshContentAndRestartedForNew) {
   // The fake worker records each start with the scene mesh digests it was
@@ -3420,6 +3478,8 @@ TEST(ProcessContainedCandidateClientTest,
 // revision is what a request reports), the refused revision is not offered
 // again, and a newer one is.
 TEST(ProcessContainedCandidateClientTest, ARefusedOfferIsNotTakenAsTheWorkersMap) {
+  using Kind = HostErrorReport::Kind;
+  testing_support::ScopedHostErrorHistory history;
   SeparatedSceneRoots roots("occupancy-refused");
   const auto fixture = map_fixture(roots.package_root);
   auto real = map_client(fixture);
@@ -3450,15 +3510,24 @@ TEST(ProcessContainedCandidateClientTest, ARefusedOfferIsNotTakenAsTheWorkersMap
   ASSERT_EQ(recorded->offers.size(), 2U);
   EXPECT_EQ(plan(), std::optional<std::uint64_t>(accepted));
   EXPECT_EQ(recorded->offers.size(), 2U);  // Not offered again.
+  // Another refused revision is the same condition in History.
+  ASSERT_EQ(control->publish(finger_goal(fixture) + Eigen::Vector3d(0.0, 0.0, 0.15)),
+            occupancy_map::Error::kNone);
+  EXPECT_EQ(plan(), std::optional<std::uint64_t>(accepted));
+  ASSERT_EQ(recorded->offers.size(), 3U);
+  EXPECT_EQ(history->count(Kind::kRaised, "occupancy_map_planner_bound_exceeded"), 1U);
+  EXPECT_EQ(history->count(Kind::kCleared), 0U);
 
   recorded->refuse = false;
   ASSERT_EQ(control->publish(finger_goal(fixture) + Eigen::Vector3d(0.0, 0.0, 0.2)),
             occupancy_map::Error::kNone);
   const auto newer = control->revision();
   static_cast<void>(plan());
-  ASSERT_EQ(recorded->offers.size(), 3U);
+  ASSERT_EQ(recorded->offers.size(), 4U);
   ASSERT_TRUE(wait_for_map_acknowledgement(real));
   EXPECT_EQ(plan(), std::optional<std::uint64_t>(newer));
+  EXPECT_EQ(history->count(Kind::kRaised), 1U);
+  EXPECT_EQ(history->count(Kind::kCleared), 1U);
 }
 
 } // namespace

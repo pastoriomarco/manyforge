@@ -462,6 +462,12 @@ table CloseRunMembers {
   program_run_id:ulong;
 }
 
+/// release_manual_operations {request_context}: the Program Reset's key and
+/// source, under which each ended manual operation is reset.
+table ReleaseManualOperationsMembers {
+  request_context:RequestContext (required);
+}
+
 /// The runner's operation query (engine node_actions.cpp:3144-3147).
 table OperationQuery {
   schema_version:ProgramOperationQuerySchema;
@@ -763,6 +769,10 @@ table CloseRunResult {}
 /// (execution_host_engine_routing.cpp `accepts_before_queue`, CloseRunAccepted()).
 table CloseRunAccepted {}
 
+/// release_manual_operations' result {}: every ended manual operation is
+/// retired and its claim released (none resident: at once).
+table ReleaseManualOperationsResult {}
+
 /// OD-594: the run's selection fence and indices, in the Kernel's order.
 /// A selection with no resulting run scope has no hold revision.
 table RunStopProgramSelectionAccepted {
@@ -809,7 +819,7 @@ enum P2BlendReasonCode : ubyte {
   value_changed_too_late, speed_changed_before_commit, joined_path_unavailable, controller_rejected,
   scene_changed_before_send, collision_monitoring_changed_before_send, send_window_missed,
   controller_state_unconfirmed, motion_changed_before_send, send_refused, preparation_not_started,
-  goal_moved_before_send
+  goal_moved_before_send, preparation_failed
 }
 table P2BlendReason {
   code:P2BlendReasonCode;
@@ -821,8 +831,8 @@ enum PreparationStatus : ubyte { ready, failed }
 
 /// Private planning evidence; it does not settle a motion node. On failure
 /// the element supplies its typed error and joined_path_ready is false. A
-/// ready preparation whose join is `joined_path_unavailable` carries the
-/// join's typed refusal in `error`.
+/// ready preparation whose join is `joined_path_unavailable` or
+/// `joined_path_in_collision` carries the join's typed refusal in `error`.
 table PrepareResult {
   preparation_id:ulong;
   status:PreparationStatus;
@@ -919,7 +929,8 @@ union L1Result {
   target_prepare:PrepareResult,
   target_discard_preparation:DiscardPreparationResult,
   target_arm:SubmitResult,
-  target_disarm:DisarmResult
+  target_disarm:DisarmResult,
+  run_release_manual_operations:ReleaseManualOperationsResult
 }
 
 // =========================================================================

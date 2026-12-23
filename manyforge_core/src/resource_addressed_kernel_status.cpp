@@ -979,7 +979,6 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
                 participant.binding,
                 {},
                 source.base_frame,
-                source.tcp_frame,
                 source.planner_capability_binding});
         prepared_engine = participant.prepared_motion_engine;
         preparation_id = participant.subordinate_id;
@@ -1036,13 +1035,10 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
           return capture_rejected(MakeError("motion_continuation_identity_mismatch", ErrorReason::motion_continuation_identity_mismatch));
         const auto& motion = std::get<PreparedMotionExecutionDTO>(source->payload);
         continuation->base_frame = motion.plan_request.base_frame;
-        continuation->tcp_frame = motion.plan_request.tcp_frame;
         continuation->planner_capability = motion.plan_request.planner_capability_binding;
-        auto captured = detail::capture_motion_resume_intent(
-            motion.plan_request.motion, motion.trajectory, observed.stopped_trajectory_time_s);
-        if (!captured.ok()) return capture_rejected(captured.error());
         continuation->intent =
-            std::make_shared<const detail::MotionResumeIntent>(std::move(captured.value()));
+            std::make_shared<const detail::MotionResumeIntent>(detail::capture_motion_resume_intent(
+                motion.plan_request.motion, motion.trajectory, observed.stopped_trajectory_time_s));
       }
     }
   } catch (...) {

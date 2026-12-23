@@ -109,8 +109,25 @@ Result<void> ResourceAddressedExecutionKernel::record_late_cancel_uncertain(
   {
     std::lock_guard lock(state_mutex_);
     operation_id = find_event_operation_locked(engine, execution_id);
-    if (!operation_id)
-      return reject<void>(ErrorReason::late_cancel_execution_unmapped, ErrorCode::kInvariantViolation);
+    if (!operation_id) {
+      const auto holds = [&](const ActiveOperation& operation) {
+        const auto* participant = operation.participant_for(engine);
+        return participant != nullptr && participant->subordinate_id == execution_id;
+      };
+      const bool held = std::any_of(
+          active_operations_.begin(), active_operations_.end(), [&](const auto& row) {
+            return holds(*row.second) ||
+                   (!row.second->pending_motion_takeover.empty() &&
+                    holds(*row.second->pending_motion_takeover.mapped())) ||
+                   (!row.second->next_motion_takeover.empty() &&
+                    holds(*row.second->next_motion_takeover.mapped()));
+          });
+      if (engine == nullptr || execution_id == 0U || held)
+        return reject<void>(ErrorReason::late_cancel_execution_unmapped, ErrorCode::kInvariantViolation);
+      // An execution is registered before its goal is sent, and its operation
+      // is closed only with its end recorded: nothing is left to record.
+      return Result<void>::Ok();
+    }
     const auto* operation = find_active_operation_locked(*operation_id);
     if (!operation) {
       operation = find_pending_motion_operation_locked(*operation_id);
@@ -200,8 +217,10 @@ Result<void> ResourceAddressedExecutionKernel::record_late_cancel_uncertain(
   {
     std::lock_guard lock(state_mutex_);
     bool stop_owned = false;
+    bool open = false;
     for (const auto& [id, operation] : active_operations_) {
       const auto* participant = operation->participant_for(engine);
+      open = open || (participant && participant->preparation_id == preparation_id);
       if (!participant || participant->payload_kind != OperationParticipantPayloadKind::kCapabilityCommand ||
           participant->preparation_id != preparation_id || participant->subordinate_id != command_id ||
           participant->subordinate_generation != generation ||
@@ -229,7 +248,9 @@ Result<void> ResourceAddressedExecutionKernel::record_late_cancel_uncertain(
         prior_owner_loss_fact = row->terminal_fact;
       }
     }
-    if (stop_owned) return Result<void>::Ok();
+    // As for a motion: registered before it is sent, closed only with its end
+    // recorded.
+    if (stop_owned || !open) return Result<void>::Ok();
   }
   if (!operation_id)
     return reject<void>(ErrorReason::late_cancel_projection_pending, ErrorCode::kExecutionRejected);
@@ -914,6 +935,7 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
         if (!diagnostic.ok()) {
           return Result<void>::Err(diagnostic.error());
         }
+        diagnostic.value().replan_error = candidate.replan_error;
         motion_diagnostics.push_back(std::move(diagnostic.value()));
       }
       std::sort(motion_diagnostics.begin(), motion_diagnostics.end(),
@@ -1738,7 +1760,8 @@ Result<void> ResourceAddressedExecutionKernel::apply_subordinate_state(
         terminal_error.reset();
       } else if (const auto fact_error = participant_fact_error(current); fact_error.has_value()) {
         terminal_error = fact_error;
-      } else if (!terminal_error) {
+      } else if (!terminal_error &&
+                 (state != OperationStateKind::kStopped || current.last_error != ErrorCode::kSuccess)) {
         terminal_error = status_error(current.last_error);
       }
     }
@@ -2117,6 +2140,27 @@ void ResourceAddressedExecutionKernel::on_engine_event(IResolvedParticipantExecu
     }
     if (owed) state_mutex_.owe_change_signal();
   }
+  // A path that failed its collision check and is planned again (planning
+  // thread): the robot takes another path than the first one. A validation
+  // that ends the preparation has no next attempt; its error is the operation's.
+  if (event.type == KernelEventType::kValidationFailed && event.error &&
+      event.details.contains("next_attempt_index")) {
+    std::lock_guard state_lock(state_mutex_);
+    const auto keep = [&](ActiveOperation& operation) {
+      for (auto& participant : operation.participants)
+        if (participant.engine_subscription_id == subscription_id &&
+            (participant.subordinate_id == event.execution_id ||
+             participant.subordinate_id == 0U) &&
+            !participant.replan_error)
+          participant.replan_error = event.error;
+    };
+    for (auto& [id, operation] : active_operations_) {
+      static_cast<void>(id);
+      keep(*operation);
+      for (auto* slot : {&operation->pending_motion_takeover, &operation->next_motion_takeover})
+        if (!slot->empty()) keep(*slot->mapped());
+    }
+  }
   std::optional<OperationNumber> pending_owner;
   bool accepted_blend{};
   {
@@ -2244,6 +2288,14 @@ void ResourceAddressedExecutionKernel::on_engine_event(IResolvedParticipantExecu
               if (escalation_wakeup.has_value())
                 stop_control_executor_->ArmDeadline(*escalation_wakeup, clock_.now());
             }
+          } else if ((checks_stopped || observation_lost) &&
+                     participant->stop.phase == StopPhase::kStopping &&
+                     !participant->stop_work.terminal && !participant->stop_work.monitoring_lost &&
+                     (!participant->runtime_collision_error ||
+                      participant->runtime_collision_error->reason != collision_error.reason)) {
+            // The Stop goes on unchanged; its completed event says that the
+            // rest of it ran without the runtime collision checks.
+            participant->stop_work.monitoring_lost = std::move(collision_error);
           }
           // During an active Stop a collision fact is escalation input (on
           // contact) or evidence; it never opens a second Stop, and after the

@@ -1051,7 +1051,7 @@ def test_close_asks_the_manager_to_end_the_application_then_waits(monkeypatch: A
     monkeypatch.setattr(dev_workbench, "request_manager_shutdown", shutdown)
     stopped: list[tuple[bool, int | None]] = []
     workbench.session = SimpleNamespace(
-        stopped=lambda *, verified, manager_returncode: stopped.append((verified, manager_returncode)),
+        stopped=lambda *, verified, manager_returncode, **_facts: stopped.append((verified, manager_returncode)),
         close=lambda: None)
 
     workbench.close()
@@ -1136,7 +1136,7 @@ def test_vite_starts_after_composer_answers_and_its_exit_ends_the_session(
                         lambda path, *, timeout_seconds: observed.append("shutdown_runtime"))
     monkeypatch.setattr(dev_workbench, "Session", SimpleNamespace(
         direct=lambda _root, _disk_limits: SimpleNamespace(
-            stopped=lambda *, verified, manager_returncode: observed.append(
+            stopped=lambda *, verified, manager_returncode, **_facts: observed.append(
                 f"stopped {verified} {manager_returncode}"),
             close=lambda: None)))
 
@@ -1263,7 +1263,7 @@ def test_serve_waits_on_the_manager_and_reports_its_exit(tmp_path: Path, monkeyp
     observed: list[str] = []
     monkeypatch.setattr(dev_workbench, "Session", SimpleNamespace(
         direct=lambda _root, _disk_limits: SimpleNamespace(
-            stopped=lambda *, verified, manager_returncode: observed.append(
+            stopped=lambda *, verified, manager_returncode, **_facts: observed.append(
                 f"stopped {verified} {manager_returncode}"),
             close=lambda: None)))
 

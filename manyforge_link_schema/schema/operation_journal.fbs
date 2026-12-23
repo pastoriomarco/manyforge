@@ -50,6 +50,12 @@ enum HistStopEventV1CompletedResult : ubyte { no_effect, stopped, stopped_escala
 /// stop_event_v1_completed.covered[].containing_stage_kind.
 enum HistStopEventV1CompletedCoveredItemContainingStageKind : ubyte { nominal, controlled_fallback, software_hard, safety_system_request }
 
+/// stop_event_v1_completed.covered[].deviation.refused_modes[].mode.
+enum HistStopEventV1CompletedCoveredItemDeviationRefusedModesItemMode : ubyte { spring_back_hold, soft_on_path, hard_deceleration, spring_back_fast }
+
+/// stop_event_v1_completed.covered[].deviation.hard_stop_level.
+enum HistStopEventV1CompletedCoveredItemDeviationHardStopLevel : ubyte { goal_already_terminal, controlled_hard_stop, jtc_cancel_decelerate_on_cancel }
+
 /// active_tcp_change_v3.api_version.
 enum HistActiveTcpChangeV3ApiVersion : ubyte { manyforge_active_tcp_change_v3 (json: "manyforge.active_tcp_change.v3") }
 
@@ -70,6 +76,12 @@ enum HistDataExchangeFinishedV1Outcome : ubyte { completed, not_performed, effec
 
 /// data_exchange_finished_v1.alarm_priority.
 enum HistDataExchangeFinishedV1AlarmPriority : ubyte { low, medium, high, critical }
+
+/// cell_latch_changed_v1.api_version.
+enum HistCellLatchChangedV1ApiVersion : ubyte { manyforge_cell_latch_changed_v1 (json: "manyforge.cell_latch_changed.v1") }
+
+/// cell_latch_changed_v1.causes[].kind.
+enum HistCellLatchChangedV1CausesItemKind : ubyte { fault, offline, activity_unknown, stop }
 
 /// journal_intent_participant.action_span.
 table HistJournalIntentParticipantActionSpan {
@@ -406,6 +418,8 @@ table HistJournalPreparedMotionDiagnostic {
   planner_start_state:HistJournalPreparedMotionDiagnosticPlannerStartState (omittable);
   /// OD-559 (4): zero-based planning attempt ordinal
   planning_attempt_index:long = null (omittable);
+  /// why the first path was rejected and planned again; planning_attempt_index counts the attempts
+  replan_error:LinkError (omittable);
 }
 
 /// journal_state_transition.
@@ -608,6 +622,35 @@ table HistStopEventV1Accepted {
   fence_degraded:HistStopEventV1AcceptedFenceDegraded (nullable);
 }
 
+/// stop_event_v1_completed.covered[].deviation.failed_stages[].
+table HistStopEventV1CompletedCoveredItemDeviationFailedStagesItem {
+  stage_index:long;
+  stage_kind:HistStopEventV1CompletedCoveredItemContainingStageKind;
+  error:LinkError (required);
+}
+
+/// stop_event_v1_completed.covered[].deviation.refused_modes[].
+table HistStopEventV1CompletedCoveredItemDeviationRefusedModesItem {
+  mode:HistStopEventV1CompletedCoveredItemDeviationRefusedModesItemMode;
+  reason:ErrorReason = null (nullable);
+}
+
+/// stop_event_v1_completed.covered[].deviation.
+table HistStopEventV1CompletedCoveredItemDeviation {
+  /// every stage that was not carried out, in stage order; its error whole
+  failed_stages:[HistStopEventV1CompletedCoveredItemDeviationFailedStagesItem] (required);
+  /// modes the containing stage refused, in the order tried: the first is the mode asked for; a failed stage names its own in its error
+  refused_modes:[HistStopEventV1CompletedCoveredItemDeviationRefusedModesItem] (required);
+  /// set exactly when refused_modes is not empty
+  executed_mode:HistStopEventV1CompletedCoveredItemDeviationRefusedModesItemMode = null (nullable);
+  /// what ran instead of the controlled brake; set exactly with hard_stop_fallback_reason
+  hard_stop_level:HistStopEventV1CompletedCoveredItemDeviationHardStopLevel = null (nullable);
+  /// participant_stop_stage_helper.cpp RunHardStage
+  hard_stop_fallback_reason:string (nullable);
+  /// the runtime collision checks were lost while this Stop ran: the rest of it ran unmonitored (first loss whole; absent when that loss started the Stop)
+  monitoring_lost:LinkError (omittable);
+}
+
 /// stop_event_v1_completed.covered[].
 table HistStopEventV1CompletedCoveredItem {
   operation_id:long;
@@ -620,6 +663,8 @@ table HistStopEventV1CompletedCoveredItem {
   escalated:bool;
   stop_path_collision:bool;
   error_code:string (nullable);
+  /// why the participant's Stop ran differently than asked; absent: it ran as asked (rows written before this member existed lack it too)
+  deviation:HistStopEventV1CompletedCoveredItemDeviation (omittable);
 }
 
 /// stop_event_v1_completed.
@@ -714,6 +759,27 @@ table HistDataExchangeFinishedV1 {
   node_attempt_id:ulong = null (nullable);
 }
 
+/// cell_latch_changed_v1.causes[].
+table HistCellLatchChangedV1CausesItem {
+  component_id:string (required);
+  /// component_state.cpp CellLatchCauseKind tokens
+  kind:HistCellLatchChangedV1CausesItemKind;
+  /// the fault or stop code, or the component state's reason (stop_unconfirmed: its last Stop failed)
+  code:string (nullable);
+}
+
+/// cell_latch_changed_v1.
+table HistCellLatchChangedV1 {
+  api_version:HistCellLatchChangedV1ApiVersion;
+  latched:bool;
+  /// latched: what latched the cell; cleared: everything that held it meanwhile. One entry per component and kind
+  causes:[HistCellLatchChangedV1CausesItem] (required);
+  /// int64_text_above_2^53; set exactly when cleared
+  duration_ns:long = null (nullable);
+  /// more causes were present than the 16 listed; approximate count, not the number of distinct causes; absent when all are listed
+  more_causes:ulong = null (omittable);
+}
+
 /// journal_payload.
 union HistJournalPayload {
   operation_accepted:HistOperationJournalRecordV11 (json: "operation_accepted"),
@@ -726,5 +792,6 @@ union HistJournalPayload {
   interrupt_rule_state_changed:HistInterruptRuleStateV1 (json: "interrupt_rule_state_changed"),
   active_tcp_changed:HistActiveTcpChangeV3 (json: "active_tcp_changed"),
   io_anomaly_recorded:HistIoAnomalyRecordedV1 (json: "io_anomaly_recorded"),
-  data_exchange_finished:HistDataExchangeFinishedV1 (json: "data_exchange_finished")
+  data_exchange_finished:HistDataExchangeFinishedV1 (json: "data_exchange_finished"),
+  cell_latch_changed:HistCellLatchChangedV1 (json: "cell_latch_changed")
 }

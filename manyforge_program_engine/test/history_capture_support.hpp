@@ -108,6 +108,9 @@ class HistoryCapture final : public RecordSubmitter {
       resets.push_back(record);
     records.push_back(std::move(record));
   }
+  void CountLost(const std::uint64_t count) noexcept override { losses.push_back(count); }
+  /// The losses counted, one per CountLost.
+  std::vector<std::uint64_t> losses;
   /// While set, every attempt is lost at admission.
   bool full{false};
   std::vector<CanonicalValue> attempts;

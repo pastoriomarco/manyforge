@@ -7,11 +7,14 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace manyforge::core {
@@ -550,39 +553,126 @@ TEST(RuntimeCollisionMonitorTest, MissedPeriodsAreSkippedOnTheGridNotCaughtUp) {
   EXPECT_EQ(monitor.timing_metrics().missed_periods, 2U);
 }
 
-// OD-217: one report per run of late checks; an on-time check ends the run.
-TEST(RuntimeCollisionMonitorTest, LateChecksReportOncePerEpisode) {
+/// A monitor with a 10 ms period whose checks take the given durations, and the
+/// late reports it made.
+struct LateCheckRig {
+  explicit LateCheckRig(std::function<Duration(std::size_t)> duration_of)
+      : duration(std::move(duration_of)) {}
+
+  /// Runs `count` more checks.
+  void Run(const std::size_t count) {
+    const auto until = checks + count;
+    for (std::size_t step = 0; step < count * 100U && checks < until; ++step) {
+      clock.advance(1'000'000);
+      scheduler.advance_to(clock.now());
+    }
+    EXPECT_EQ(checks, until);
+  }
+  [[nodiscard]] std::uint64_t Reported() const {
+    std::uint64_t sum = 0;
+    for (const auto& report : reports) sum += report.late_checks;
+    return sum;
+  }
+
   FakeClock clock;
   ManualScheduler scheduler;
-  std::vector<RuntimeCollisionMonitorLateEpisode> episodes;
-  // Check durations per tick: late, late, on time, late.
-  const std::vector<Duration> durations{12'000'000, 15'000'000, 1'000'000, 10'000'000};
-  std::size_t tick = 0;
+  std::function<Duration(std::size_t)> duration;
+  std::size_t checks = 0;
+  bool stop_in_check = false;
+  std::vector<RuntimeCollisionMonitorLateEpisode> reports;
+  std::vector<TimePoint> reported_at;
   RuntimeCollisionMonitor monitor{
       clock, scheduler, RuntimeCollisionMonitor::Config{10'000'000},
-      [&]() {
-        clock.advance(durations.at(tick++));
+      [this]() {
+        clock.advance(duration(checks++));
+        if (stop_in_check) monitor.stop();
         return Result<void>::Ok();
       },
-      [&]() { return tick < durations.size(); },
-      [&](const RuntimeCollisionMonitorLateEpisode& episode) { episodes.push_back(episode); }};
-  monitor.start();
-  for (int step = 0; step < 200 && tick < durations.size(); ++step) {
-    clock.advance(1'000'000);
-    scheduler.advance_to(clock.now());
+      []() { return true; },
+      [this](const RuntimeCollisionMonitorLateEpisode& report) {
+        reports.push_back(report);
+        reported_at.push_back(clock.now());
+      }};
+};
+
+// The first late check of a monitoring run is reported at once, the others at
+// the run's end with their number and the worst of them.
+TEST(RuntimeCollisionMonitorTest, LateChecksReportTheFirstAndTheRestOfTheirRun) {
+  const std::vector<Duration> durations{12'000'000, 11'000'000, 15'000'000, 1'000'000, 10'000'000};
+  LateCheckRig rig([&](const std::size_t check) { return durations.at(check); });
+  rig.monitor.start();
+  rig.Run(durations.size());
+  ASSERT_EQ(rig.reports.size(), 1U);
+  EXPECT_TRUE(rig.reports[0].run_started);
+  EXPECT_EQ(rig.reports[0].late_checks, 1U);
+  EXPECT_EQ(rig.reports[0].missed_periods, 1U);
+  EXPECT_EQ(rig.reports[0].check_duration_ns, 12'000'000U);
+  EXPECT_EQ(rig.reports[0].late_by_ns, 12'000'000U);
+  rig.monitor.stop();
+  ASSERT_EQ(rig.reports.size(), 2U);
+  EXPECT_FALSE(rig.reports[1].run_started);
+  EXPECT_EQ(rig.reports[1].late_checks, 3U);
+  EXPECT_EQ(rig.reports[1].late_by_ns, 15'000'000U);
+  EXPECT_EQ(rig.reports[1].check_duration_ns, 15'000'000U);
+  EXPECT_EQ(rig.reports[1].totals.late_periods, 4U);
+  EXPECT_EQ(rig.reports[1].totals.late_episodes, 2U);
+  rig.monitor.stop();
+  EXPECT_EQ(rig.reports.size(), 2U);  // once
+}
+
+// The rest of a run is reported at its stop, never by the next run.
+TEST(RuntimeCollisionMonitorTest, AStoppedRunLeavesNoLateChecksToTheNext) {
+  for (const bool next_is_late : {false, true}) {
+    const std::vector<Duration> durations{12'000'000, 14'000'000,
+                                          next_is_late ? 11'000'000 : 1'000'000};
+    LateCheckRig rig([&](const std::size_t check) { return durations.at(check); });
+    rig.monitor.start();
+    rig.Run(2U);
+    ASSERT_EQ(rig.reports.size(), 1U);
+    rig.monitor.stop();
+    ASSERT_EQ(rig.reports.size(), 2U);
+    EXPECT_EQ(rig.reports[1].late_checks, 1U);
+    EXPECT_EQ(rig.reports[1].late_by_ns, 14'000'000U);
+
+    rig.monitor.start();
+    rig.Run(1U);
+    ASSERT_EQ(rig.reports.size(), next_is_late ? 3U : 2U);
+    if (next_is_late) {
+      EXPECT_TRUE(rig.reports[2].run_started);
+      EXPECT_EQ(rig.reports[2].late_checks, 1U);
+      EXPECT_EQ(rig.reports[2].late_by_ns, 11'000'000U);
+    }
+    rig.monitor.stop();
+    EXPECT_EQ(rig.Reported(), rig.monitor.timing_metrics().late_periods);
   }
-  ASSERT_EQ(tick, durations.size());
-  ASSERT_EQ(episodes.size(), 2U);
-  EXPECT_EQ(episodes[0].missed_periods, 1U);
-  EXPECT_EQ(episodes[0].check_duration_ns, 12'000'000U);
-  EXPECT_EQ(episodes[0].late_by_ns, 12'000'000U);
-  EXPECT_EQ(episodes[0].totals.late_episodes, 1U);
-  EXPECT_EQ(episodes[1].totals.late_episodes, 2U);
-  EXPECT_EQ(episodes[1].totals.late_periods, 3U);
-  const auto metrics = monitor.timing_metrics();
-  EXPECT_EQ(metrics.late_episodes, 2U);
-  EXPECT_EQ(metrics.late_periods, 3U);
-  EXPECT_EQ(metrics.callback_duration_max_ns, 15'000'000U);
+}
+
+// A stop during a check: that check ends the run and reports its rest.
+TEST(RuntimeCollisionMonitorTest, ACheckThatStopsItsRunReportsTheRest) {
+  LateCheckRig rig([](std::size_t) { return Duration{12'000'000}; });
+  rig.monitor.start();
+  rig.Run(2U);
+  rig.stop_in_check = true;
+  rig.Run(1U);
+  ASSERT_EQ(rig.reports.size(), 2U);
+  EXPECT_FALSE(rig.reports[1].run_started);
+  EXPECT_EQ(rig.reports[1].late_checks, 2U);
+}
+
+// Every other check late: the reports are bounded by time and miss none.
+TEST(RuntimeCollisionMonitorTest, AlternatingLateChecksReportOncePerInterval) {
+  LateCheckRig rig([](const std::size_t check) {
+    return Duration{check % 2U == 0U ? 12'000'000 : 1'000'000};
+  });
+  rig.monitor.start();
+  while (rig.clock.now() < 25'000'000'000) rig.Run(1U);
+  ASSERT_EQ(rig.reports.size(), 3U);  // at once, after 10 s, after 20 s
+  for (std::size_t index = 1U; index < rig.reported_at.size(); ++index)
+    EXPECT_GE(rig.reported_at[index] - rig.reported_at[index - 1U],
+              RuntimeCollisionMonitor::kLateReportInterval);
+  rig.monitor.stop();
+  EXPECT_EQ(rig.reports.size(), 4U);
+  EXPECT_EQ(rig.Reported(), rig.monitor.timing_metrics().late_periods);
 }
 
 // OD-217: the deadman stamp is the newest verified sample time, never the

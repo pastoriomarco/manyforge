@@ -2,6 +2,7 @@
 // the controller manager, the trajectory controller and the Isaac-side guard
 // (activation, binding epochs, the command-age guard).
 #include <rclcpp/graph_listener.hpp>
+#include "fake_host_error_history.hpp"
 #include "ros2_control_fake_controller.hpp"
 #include "committed_tool_payload_follower.hpp"
 #include "../src/program_reset_position_observation.hpp"
@@ -794,6 +795,50 @@ TEST(RetainedRos2ControlRuntimeHandleTest, TheResetWritersSubscriptionChangeMark
   EXPECT_TRUE(fake::WaitUntil([&] { return !world.handle->mock_reset_writer_inactive(); }));
 }
 
+// The controller process ended during a move and Recover started a new one: the
+// ended process answers no cancel, so the next Enable neither sends another nor
+// spends its time on the answer.
+TEST(RetainedRos2ControlRuntimeHandleTest, EnableAfterAReplacedControllerProcessAwaitsNoCancel) {
+  ArmWorld world("arm_controller", nullptr, ArmBinding(), {}, true);
+  world.handle->StartBackend();
+  ASSERT_TRUE(fake::WaitUntil([&] {
+    return world.handle->mock_reset_writer_inactive() &&
+           RetainedRos2ControlRuntimeHandleTestAccess::EndpointsSettled(*world.handle);
+  }));
+  ASSERT_EQ(world.handle->ActivateArmController({}, Soon()).outcome, Outcome::kSucceeded);
+  ASSERT_TRUE(fake::WaitUntil([&] { return world.handle->arm_activity().controller_active; }));
+  world.handle->InstallLateCancelJournalHook(
+      world.handle.get(), [](std::uint64_t) { return core::Result<void>::Ok(); });
+  core::TrajectoryDTO move;
+  move.joint_names = {"joint_1"};
+  move.waypoints = {{0.0, {0.0}, {0.0}, {0.0}}, {60.0, {0.4}, {0.0}, {0.0}}};
+  const core::ControllerGoalId goal{core::OperationNumber(1U), 1U, 1U};
+  const auto port = world.handle->current_port();
+  ASSERT_TRUE(fake::WaitUntil([&] {
+    return port->Submit(goal, move, std::make_shared<core::ExecutionDispatchToken>(1U))
+               .dispatch == core::ExecutionPortDispatch::kDispatched;
+  }));
+  ASSERT_TRUE(fake::WaitUntil([&] {
+    const auto read = port->ReadGoal(goal);
+    return read && read->accepted_stamp_ns.has_value();
+  }));
+  // As at a process's end: neither the goal's result nor a cancel's answer comes.
+  world.jtc.HoldCancelAnswers(true);
+  world.jtc.HoldResultOnDeactivate(true);
+  world.manager.SetControllerActive(false);
+  ASSERT_TRUE(fake::WaitUntil([&] { return world.jtc.cancel_requests() == 1U; }));
+  ASSERT_FALSE(world.handle->arm_activity().controller_active);
+  world.handle->ReplaceControllerProcessFaultSource(
+      [] { return std::optional<std::string>{}; },
+      [] { return core::Result<std::optional<Ros2ControlProcessExit>>::Ok(std::nullopt); });
+  const auto enabled = world.handle->ActivateArmController({}, Soon());
+  EXPECT_EQ(enabled.outcome, Outcome::kSucceeded) << (enabled.error ? enabled.error->code : "");
+  EXPECT_NE(world.handle->current_port(), port);
+  EXPECT_EQ(world.jtc.cancel_requests(), 1U);
+  EXPECT_FALSE(world.handle->ReadObservation(world.clock.now()).guard_fault.has_value());
+  world.jtc.HoldCancelAnswers(false);
+}
+
 TEST(RetainedRos2ControlRuntimeHandleTest,
      MockResetPublishesOnceAndRotatesBeforeSuccessorActivation) {
   ArmWorld world("arm_controller", nullptr, ArmBinding(), {}, true);
@@ -1487,13 +1532,16 @@ Statistics(const std::vector<std::pair<std::string, double>> &values) {
   return message;
 }
 
-TEST(RetainedControllerStatisticsMonitorTest, ReportsSinceActivationWorstPeriodAndWarnsOncePerWorstValue) {
+TEST(RetainedControllerStatisticsMonitorTest, ReportsSinceActivationWorstPeriodAndItsLatenessOncePerActivation) {
   auto clock = std::make_shared<core::FakeClock>();
   clock->set(1'000'000'000);
-  std::vector<std::string> warnings;
+  std::vector<double> late;
   RetainedControllerStatisticsMonitor monitor(
       {"/cm", "arm_controller", 100.0}, clock,
-      [&](const std::string &text) { warnings.push_back(text); });
+      [&](const double worst_period_s, const double margin_s) {
+        EXPECT_DOUBLE_EQ(margin_s, 0.02);
+        late.push_back(worst_period_s);
+      });
   auto snapshot = monitor.Read();
   EXPECT_FALSE(snapshot.observed);
   EXPECT_DOUBLE_EQ(snapshot.warning_margin_period_s, 0.02);  // two 10 ms periods
@@ -1513,26 +1561,22 @@ TEST(RetainedControllerStatisticsMonitorTest, ReportsSinceActivationWorstPeriodA
   EXPECT_EQ(*snapshot.receipt_age_ns, 5'000'000);
   EXPECT_EQ(snapshot.observed_statistics_updates, 1U);
   EXPECT_EQ(snapshot.observed_updates_beyond_margin, 0U);
-  EXPECT_TRUE(warnings.empty());
+  EXPECT_TRUE(late.empty());
 
   // Beyond the margin (40 Hz: 25 ms > 20 ms). The statistic is the worst
-  // period since activation, so it stays there: one warning for the value,
-  // none for its repetitions, labelled as observed statistics.
+  // period since activation, so it stays there: reported once, not at its
+  // repetitions nor at a worse one of the same activation.
   for (int update = 0; update < 5; ++update) {
     monitor.Observe(Statistics({{"arm_controller.stats/periodicity/min", 40.0}}), clock->now());
     clock->advance(100'000'000);
   }
-  ASSERT_EQ(warnings.size(), 1U);
-  EXPECT_NE(warnings.front().find("observed controller statistics"), std::string::npos);
-  EXPECT_NE(warnings.front().find("not late-cycle counts"), std::string::npos);
+  ASSERT_EQ(late.size(), 1U);
+  EXPECT_DOUBLE_EQ(late.front(), 1.0 / 40.0);
   clock->advance(1'000'000'000);
   monitor.Observe(Statistics({{"arm_controller.stats/periodicity/min", 40.0}}), clock->now());
-  EXPECT_EQ(warnings.size(), 1U);
-  // A worse worst period is new information: warned once.
   monitor.Observe(Statistics({{"arm_controller.stats/periodicity/min", 30.0}}), clock->now());
   monitor.Observe(Statistics({{"arm_controller.stats/periodicity/min", 30.0}}), clock->now());
-  ASSERT_EQ(warnings.size(), 2U);
-  EXPECT_NE(warnings.back().find("0.0333"), std::string::npos);
+  EXPECT_EQ(late.size(), 1U);
   snapshot = monitor.Read();
   EXPECT_EQ(snapshot.observed_statistics_updates, 9U);
   EXPECT_EQ(snapshot.observed_updates_beyond_margin, 8U);
@@ -1540,19 +1584,20 @@ TEST(RetainedControllerStatisticsMonitorTest, ReportsSinceActivationWorstPeriodA
 
   // After a reactivation the controller manager resets the collector: no
   // cycle yet (NaN) clears the worst period instead of keeping an old one,
-  // and a slow cycle of the new activation is warned about again.
+  // and a slow cycle of the new activation is reported again.
   monitor.Observe(Statistics({{"arm_controller.stats/periodicity/min",
                                std::numeric_limits<double>::quiet_NaN()}}),
                   clock->now());
   EXPECT_FALSE(monitor.Read().since_activation_worst_period_s.has_value());
   monitor.Observe(Statistics({{"arm_controller.stats/periodicity/min", 40.0}}), clock->now());
-  EXPECT_EQ(warnings.size(), 3U);
+  EXPECT_EQ(late.size(), 2U);
   EXPECT_THROW(RetainedControllerStatisticsMonitor({"/cm", "arm_controller", 0.0}, clock, {}),
                std::invalid_argument);
 }
 
 TEST(RetainedRos2ControlRuntimeHandleTest,
      ControllerStatisticsAreObservedFromTheControllerManagerWithoutTimingAuthority) {
+  testing_support::ScopedHostErrorHistory history;
   ArmWorld world;
   EXPECT_FALSE(world.handle->controller_statistics().has_value());
   world.handle->StartBackend();
@@ -1574,6 +1619,13 @@ TEST(RetainedRos2ControlRuntimeHandleTest,
   EXPECT_GE(observed->observed_updates_beyond_margin, 3U);
   ASSERT_TRUE(observed->receipt_age_ns.has_value());
   EXPECT_LT(*observed->receipt_age_ns, 2'000'000'000);
+  // The late cycle is one History record of its activation, not one per update.
+  ASSERT_EQ(history->count(HostErrorReport::Kind::kOccurred, "controller_cycle_late"), 1U);
+  const auto reports = history->reports();
+  const auto *late = core::DetailsOf<link::ErrorDetailsHostEventT>(reports.front().error);
+  ASSERT_NE(late, nullptr);
+  EXPECT_FALSE(late->component_id.empty());
+  EXPECT_DOUBLE_EQ(late->worst_period_s.value_or(0.0), 0.025);
   // Monitor only: the port's controller-period facts stay absent.
   const auto timing = world.handle->current_port()->ReadTiming();
   EXPECT_FALSE(timing.period_mean_s.has_value());
@@ -1689,6 +1741,38 @@ TEST(RetainedRos2ControlRuntimeHandle,
   const auto &arm_query = motion.publication.query_context;
   EXPECT_TRUE(fake::WaitUntil(
       [&] { return arm_reader->current_state(arm_query, 1000).ok(); }));
+}
+
+// A measured subscription ROS will not create leaves the component running
+// without its measured state: no refusal, one History record with the cause.
+TEST(RetainedRos2ControlRuntimeHandle, AMeasuredSubscriptionThatCannotBeMadeIsReportedWithItsCause) {
+  testing_support::ScopedHostErrorHistory history;
+  auto clock = std::make_shared<core::FakeClock>();
+  clock->set(1000);
+  GripperWorld world(true, clock);
+  const auto motion = MeasuredSourceDescriptor(world.motion, world.prefix);
+  const auto tool = MeasuredSourceDescriptor(world.tool, world.prefix);
+  world.handle->StartBackend();
+  RetainedRos2ControlRuntimeHandleTestAccess::MachineOwner(*world.handle)->quiesce();
+  const auto staged = world.handle->StageMeasuredStateSources({motion, tool}, clock, world.motion,
+                                                              world.tool);
+  ASSERT_TRUE(staged.ok()) << core::ErrorJson(staged.error());
+  EXPECT_FALSE(staged.value());
+  ASSERT_EQ(history->count(HostErrorReport::Kind::kOccurred,
+                           "configured_robot_measured_state_unavailable"),
+            1U);
+  const auto reports = history->reports();
+  const auto &report = *std::find_if(reports.begin(), reports.end(), [](const auto &one) {
+    return one.error.code == "configured_robot_measured_state_unavailable";
+  });
+  const auto component = world.motion.value().controllable_component_id.value();
+  const auto *details = core::DetailsOf<link::ErrorDetailsComponentReferenceT>(report.error);
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->component_id, component);
+  EXPECT_EQ(details->missing, world.prefix + "/joint_states");
+  EXPECT_TRUE(report.source.has_value());
+  // One key per component: History keeps a repeat in the same episode.
+  EXPECT_EQ(report.key, "measured_source:" + component);
 }
 
 TEST(RetainedRos2ControlRuntimeHandle,
@@ -5030,6 +5114,9 @@ TEST(Ros2ControlDriverRestartAdapterTest, RecoverReplacesTheLaunchAfterBroadcast
   EXPECT_EQ(refused_enable.outcome, core::ActionOutcome::kFailed);
   ASSERT_TRUE(refused_enable.error);
   EXPECT_EQ(refused_enable.error->code, "component_launch_not_settled");
+  ASSERT_TRUE(refused_enable.error->cause);
+  EXPECT_EQ(refused_enable.error->cause->reason,
+            core::ErrorReason::ros2_control_activation_refused);
   EXPECT_EQ(world.manager.switch_history().size(), switches_before_enable.size());
   EXPECT_EQ(adapter.Run(Action::kPrepare, {}).outcome, core::ActionOutcome::kFailed);
   EXPECT_EQ(restarts, 0);
@@ -5174,6 +5261,7 @@ TEST(Ros2ControlComponentAdapterTest, AKeptOccurrencesLoadInFlightAtRetireEndsLo
 // stored typed cause. A process-only handle whose controller manager never
 // appears.
 TEST(Ros2ControlComponentAdapterTest, ALoadNotStartedWithinItsBoundEndsWithItsStoredCause) {
+  testing_support::ScopedHostErrorHistory history;
   const auto clock = std::make_shared<WallClock>();
   SimpleScheduler scheduler;
   const auto handle = RetainedRos2ControlRuntimeHandle::Create();
@@ -5206,7 +5294,13 @@ TEST(Ros2ControlComponentAdapterTest, ALoadNotStartedWithinItsBoundEndsWithItsSt
     EXPECT_EQ(action.outcome, core::ActionOutcome::kFailed);
     ASSERT_TRUE(action.error && action.error->cause);
     EXPECT_EQ(action.error->cause->reason, refused->error->cause->reason);
+    // The cause names History's one record of the failed start.
+    EXPECT_NE(refused->error->cause->reference, nullptr);
   }
+  ASSERT_EQ(history->reports().size(), 1U);
+  EXPECT_EQ(history->reports().front().error.code, "execution_rejected");
+  EXPECT_EQ(history->reports().front().error.reason,
+            core::ErrorReason::ros2_control_controller_load_discovery_timeout);
 }
 
 // A refused load or configure ends the sequence at once; the launch's load

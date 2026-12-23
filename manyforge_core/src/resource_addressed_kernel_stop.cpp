@@ -1570,6 +1570,8 @@ void ResourceAddressedExecutionKernel::complete_participant_stop_locked(
                 stop.containing_stage < (*stop.plan)->stage_commands.size()
             ? (*stop.plan)->stage_commands[stop.containing_stage].resolved_stage.stage_kind
             : StopEscalationStageKind::kNominal;
+    const auto deviation =
+        stop.plan != nullptr ? take_stop_deviation(work, *stop.plan) : std::shared_ptr<StopDeviation>{};
     for (auto& record : stop_events_.records) {
       if (!record.event_id.nonzero() || record.result != StopEventResult::kPending ||
           !lane_bit(record.covered_lanes, lane))
@@ -1585,6 +1587,7 @@ void ResourceAddressedExecutionKernel::complete_participant_stop_locked(
         entry.escalated = stop.escalated;
         entry.stop_path_collision = stop.stop_path_collision;
         entry.error_code = error_code;
+        entry.deviation = deviation;
         record.any_failed = record.any_failed || stop.phase == StopPhase::kFailed;
         record.any_escalated = record.any_escalated || stop.escalated;
         if (record.outstanding > 0U) --record.outstanding;
@@ -1616,6 +1619,7 @@ void ResourceAddressedExecutionKernel::complete_participant_stop_locked(
       handoff.unconfirmed_all_components = true;  // the cell grew after the sizing
   }
   refresh_cell_latch_locked(true);
+  handoff.journal_pending = true;  // the latch's row, when this latched the cell
   // F1: a failed Stop raises a Halt, once per failure; a failure of an
   // attempt started by such a Halt raises none (one-level bound). Admission
   // is not closed (internal_fault_ is not set).
@@ -1823,6 +1827,16 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
       const auto retain_first_error = [&](ErrorDTO failure) {
         if (!item.terminal_error.has_value()) item.terminal_error = std::move(failure);
       };
+      // A stage given up here rather than by its own result: also what this
+      // attempt's Stop events say of it.
+      const auto fail_stage = [&](const std::size_t stage, ErrorDTO failure) {
+        if (item.terminal_error.has_value()) {
+          item.attempts[stage].failure = std::move(failure);
+        } else {
+          item.terminal_error = std::move(failure);
+          item.first_given_up_stage = stage;
+        }
+      };
       const auto advance_to_strongest = [&] {
         // The sealed chain is strength-ordered. Nominal failure/expiry goes
         // straight to its strongest authorized action.
@@ -1916,16 +1930,17 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
         attempt.superseded = true;
         if (attempt.handle.has_value())
           static_cast<void>(stop_stage_attempt_executor_->RequestCancel(*attempt.handle));
+        const auto stage = static_cast<std::size_t>(&attempt - item.attempts.data());
         const bool controlled =
             attempt.stage && attempt.stage->stage_index < plan.stage_commands.size() &&
             plan.stage_commands[attempt.stage->stage_index]
                     .resolved_stage.command_qualification.stop_action_class ==
                 StopActionClass::kControlled;
         if (controlled) {
-          retain_first_error(MakeError(ErrorCode::kExecutionTimeout, ErrorReason::participant_stop_stage_deadline_expired));
+          fail_stage(stage, MakeError(ErrorCode::kExecutionTimeout, ErrorReason::participant_stop_stage_deadline_expired));
         } else {
           // P7 (F4): the software-hard stage's port never reported.
-          retain_first_error(MakeError("stop_stage_watchdog_expired", ErrorReason::stop_stage_watchdog_expired));
+          fail_stage(stage, MakeError("stop_stage_watchdog_expired", ErrorReason::stop_stage_watchdog_expired));
         }
         advance_after_failed_stage();
         return true;
@@ -1995,11 +2010,12 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
               }
             }
           } else if (!attempt.superseded) {
-            retain_first_error(valid.error());
+            fail_stage(static_cast<std::size_t>(&attempt - item.attempts.data()), valid.error());
             advance_after_failed_stage();
           }
         } else if (!attempt.superseded) {
-          retain_first_error(MakeError(ErrorCode::kInternalError, ErrorReason::stop_stage_attempt_infrastructure_failure));
+          fail_stage(static_cast<std::size_t>(&attempt - item.attempts.data()),
+                     MakeError(ErrorCode::kInternalError, ErrorReason::stop_stage_attempt_infrastructure_failure));
           advance_after_failed_stage();
         }
       }
@@ -2037,19 +2053,21 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
               dispatch_now);
         if (budget.remaining_controlled_deadline_ns.has_value() &&
             *budget.remaining_controlled_deadline_ns <= 0) {
-          retain_first_error(MakeError(ErrorCode::kExecutionTimeout, ErrorReason::participant_stop_stage_deadline_expired));
+          fail_stage(item.current_stage_index,
+                     MakeError(ErrorCode::kExecutionTimeout, ErrorReason::participant_stop_stage_deadline_expired));
           advance_after_failed_stage();
           continue;
         }
         if (participant.stop_execution_port == nullptr) {
-          retain_first_error(MakeError(ErrorCode::kInvariantViolation, ErrorReason::participant_stop_execution_port_missing));
+          fail_stage(item.current_stage_index,
+                     MakeError(ErrorCode::kInvariantViolation, ErrorReason::participant_stop_execution_port_missing));
           advance_after_failed_stage();
           continue;
         }
         auto stage = resolve_participant_stop_stage(participant, operation_id, controller_goal_id,
                                                     item.current_stage_index, budget);
         if (!stage.ok()) {
-          retain_first_error(stage.error());
+          fail_stage(item.current_stage_index, stage.error());
           advance_after_failed_stage();
           continue;
         }
@@ -2064,8 +2082,12 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
             !started.handle.has_value()) {
           item.terminal = true;
           item.contained = false;
-          item.terminal_error =
-              MakeError(ErrorCode::kInvariantViolation, ErrorReason::stop_stage_attempt_prequalification_failed);
+          // This failure ends the attempt; an earlier one stays its stage's.
+          if (item.first_given_up_stage)
+            item.attempts[*item.first_given_up_stage].failure = std::move(item.terminal_error);
+          item.terminal_error.reset();
+          fail_stage(item.current_stage_index,
+                     MakeError(ErrorCode::kInvariantViolation, ErrorReason::stop_stage_attempt_prequalification_failed));
           break;
         }
         attempt.started = true;
@@ -2553,12 +2575,15 @@ std::uint64_t ResourceAddressedExecutionKernel::copy_journal_stop_rows(
     bool overwritten = false;
     {
       std::lock_guard state_lock(state_mutex_);
-      const auto& record = stop_events_.records[row->ring_slot];
+      auto& record = stop_events_.records[row->ring_slot];
       overwritten = record.event_id != row->event_id;
       if (!overwritten) {
         static_cast<StopEventRecordBase&>(*copy) = record;
         std::copy_n(record.groups.begin(), record.group_count, copy->groups.begin());
         copy->capture = record.capture;
+        // Only this row needs them: freed on this thread, not by a later Stop.
+        if (row->completed)
+          for (auto& entry : record.covered) entry.deviation.reset();
       }
     }
     if (overwritten) {

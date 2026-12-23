@@ -544,7 +544,6 @@ TEST(ManagerRunRelay, TheRelayIsOneThreadAndRelayingStartsNone) {
   std::thread first([&] { static_cast<void>(link.Call(HeadlessHello(), Request(link::P1Command::cycle_status))); });
   engine.Open(7U);
   first.join();
-  const auto before = ThreadCount();
   std::thread engine_side([&] {
     for (int index = 0; index < 100; ++index) {
       const std::string request = engine.NextRequest();
@@ -557,7 +556,9 @@ TEST(ManagerRunRelay, TheRelayIsOneThreadAndRelayingStartsNone) {
   // Counted once the engine side's own thread ended (it may end before the
   // last reply is read).
   engine_side.join();
-  EXPECT_EQ(ThreadCount(), before);
+  // A joined thread leaves /proc a moment after its join returns.
+  for (int wait = 0; wait < 500 && ThreadCount() != unstarted + 1U; ++wait) std::this_thread::sleep_for(10ms);
+  EXPECT_EQ(ThreadCount(), unstarted + 1U);
   relay.Close();
 }
 

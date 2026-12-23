@@ -21,6 +21,8 @@
 #include <variant>
 #include <vector>
 
+#include "fake_host_error_history.hpp"
+
 #include <manyforge_occupancy_map/occupancy_map.hpp>
 #include <manyforge_roboplan/occupancy_map_control.hpp>
 #include <manyforge_roboplan/occupancy_map_host.hpp>
@@ -605,6 +607,45 @@ TEST(PlannerOccupancyMapFeed, OneCallerEncodesAtATimeWithNoLockHeld) {
   const auto encoded = encoder.get();
   EXPECT_EQ(encoded.revision, first.revision + 1U);
   EXPECT_EQ(feed->Current().map, encoded.map);  // Forward only, encoded once.
+}
+
+// The planner keeping an old map is one condition in History until an encoding
+// succeeds, however many revisions fail meanwhile.
+TEST(PlannerOccupancyMapFeed, AFailedEncodingIsOneConditionUntilOneSucceeds) {
+  using Kind = HostErrorReport::Kind;
+  testing_support::ScopedHostErrorHistory history;
+  auto control = std::make_shared<RecordingControl>();
+  auto feed = feed_of(control);
+  ASSERT_EQ(control->publish({{0.0, 0.0, 0.0}}), occupancy_map::Error::kNone);
+  const auto first = feed->Current();
+  rlimit saved{};
+  ASSERT_EQ(::getrlimit(RLIMIT_NOFILE, &saved), 0);
+  const auto current_without_descriptors = [&] {
+    const int lowest_free = ::dup(0);
+    ::close(lowest_free);
+    rlimit lowered = saved;
+    lowered.rlim_cur = static_cast<rlim_t>(lowest_free);
+    static_cast<void>(::setrlimit(RLIMIT_NOFILE, &lowered));
+    auto current = feed->Current();
+    static_cast<void>(::setrlimit(RLIMIT_NOFILE, &saved));
+    return current;
+  };
+  ASSERT_EQ(control->publish({{0.5, 0.0, 0.0}}), occupancy_map::Error::kNone);
+  EXPECT_EQ(current_without_descriptors().map, first.map);
+  EXPECT_EQ(current_without_descriptors().map, first.map);
+  ASSERT_EQ(control->publish({{0.0, 0.5, 0.0}}), occupancy_map::Error::kNone);
+  EXPECT_EQ(current_without_descriptors().map, first.map);
+  auto reports = history->reports();
+  ASSERT_EQ(reports.size(), 1U);
+  EXPECT_EQ(reports.front().kind, Kind::kRaised);
+  EXPECT_EQ(reports.front().error.code, "occupancy_map_planner_encoding_failed");
+  EXPECT_EQ(reports.front().error.reason,
+            std::optional(core::ErrorReason::occupancy_map_update_kept_previous));
+  EXPECT_NE(reports.front().error.external_text, nullptr);
+  EXPECT_NE(feed->Current().map, first.map);
+  EXPECT_NE(feed->Current().map, first.map);
+  EXPECT_EQ(history->count(Kind::kRaised), 1U);
+  EXPECT_EQ(history->count(Kind::kCleared), 1U);
 }
 
 TEST(PlannerOccupancyMapSlot, ABindSharesTheInitialEncodingWhileAFirstEncodingIsUnderWay) {

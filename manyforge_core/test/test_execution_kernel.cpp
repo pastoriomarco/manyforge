@@ -3,6 +3,7 @@
 #include <condition_variable>
 #include <future>
 #include <stop_token>
+#include <manyforge_core/detail/motion_resume_intent.hpp>
 #include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_core/types/occupancy_map_source.hpp>
 
@@ -774,6 +775,26 @@ TEST_F(ExecutionKernelTest, SpeculativeJoinShrinksAfterValidationAndPreservesExa
   robot.DiscardSpeculativeMotion(85U);
   EXPECT_EQ(joins, 4);
   EXPECT_EQ(validations, 4);
+
+  // A joined path in collision keeps the check's error (which bodies); B's own
+  // path (from position 1) is free.
+  collision_engine->result_for_query =
+      [](const CollisionQuery& query) -> std::optional<CollisionResult> {
+    if (query.surface != CollisionSurface::kPreExecutionValidation ||
+        query.robot_state.positions_rad.empty() || query.robot_state.positions_rad.front() > 0.99)
+      return std::nullopt;
+    return make_authoritative_collision_result();
+  };
+  ASSERT_TRUE(robot.PrepareSpeculativeMotion(
+      86U, different_rules, first.value(), std::nullopt, {}, 0.1).ok());
+  collision_engine->result_for_query = {};
+  const auto collided = robot.JoinedPathStatus(86U);
+  EXPECT_EQ(collided.status, PreparedJoin::kCollision);
+  ASSERT_TRUE(collided.error);
+  EXPECT_EQ(collided.error->code, kErrorValidationCollision);
+  robot.DiscardSpeculativeMotion(86U);
+  joins = 4;
+  validations = 4;
 
   reject_all = true;
   ASSERT_TRUE(robot.PrepareSpeculativeMotion(
@@ -2146,17 +2167,21 @@ TEST_F(ExecutionKernelTest, PreparedObservationReleasesSessionBeforeBackendCurso
   EXPECT_EQ(observed.value().last_dispatched_participant, observed.value().participant);
 }
 
-TEST_F(ExecutionKernelTest, PreparedObservationRejectsCursorBeyondDispatchedTrajectory) {
+TEST_F(ExecutionKernelTest, PreparedObservationTreatsACursorOffTheDispatchedPathAsUnknown) {
   execution.execution_generation = 41U;
   const auto dispatched = execute_sync(make_test_request("invalid_dispatch_cursor"));
   ASSERT_TRUE(dispatched.ok()) << ErrorJson(dispatched.error());
-  execution.read_stopped_cursor = [](std::uint64_t generation) {
-    EXPECT_EQ(generation, 41U);
-    return std::optional<double>{2.0};  // Fixture trajectory ends at 1 s.
-  };
-  const auto observed = kernel.ObservePreparedMotion(dispatched.value());
-  ASSERT_FALSE(observed.ok());
-  EXPECT_TRUE(HasReason(observed.error(), ErrorReason::prepared_motion_cursor_invalid));
+  // Fixture trajectory ends at 1 s.
+  for (const double cursor : {2.0, -0.1, std::numeric_limits<double>::quiet_NaN()}) {
+    execution.read_stopped_cursor = [cursor](std::uint64_t generation) {
+      EXPECT_EQ(generation, 41U);
+      return std::optional<double>{cursor};
+    };
+    const auto observed = kernel.ObservePreparedMotion(dispatched.value());
+    ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
+    EXPECT_TRUE(observed.value().last_dispatched_participant);
+    EXPECT_FALSE(observed.value().stopped_trajectory_time_s);
+  }
 }
 
 TEST_F(ExecutionKernelTest, AutomaticRetryRejectsPlanningCodeAfterDispatch) {
@@ -3199,6 +3224,50 @@ TEST_F(ExecutionKernelTest, Execute_CacheHitCartesianPathWithMatchingFinalWaypoi
   EXPECT_EQ(planner.plan_count, 0);
   EXPECT_EQ(context.fk_count, 1);
   EXPECT_EQ(execution.execute_count, 1);
+}
+
+// A resumed path starts at the pose the attempt's own TCP has now and goes to
+// the remaining targets unchanged, whatever TCP the stopped attempt used.
+TEST_F(ExecutionKernelTest, ResumedPathStartsAtTheCurrentPoseOfTheAttemptsTcp) {
+  auto req = make_test_request("resume_path_new_tcp");
+  CartesianPathDTO path;
+  path.waypoints = {make_pose(0.0, 0.0, 0.1), make_pose(0.1, 0.0, 0.1), make_pose(0.2, 0.0, 0.1),
+                    make_pose(0.2, 0.1, 0.1)};
+  req.motion = path;
+  std::get<ResolvedComponentModelFrameDTO>(req.binding.tcp_frame).compiled_frame_name = "tool1";
+  const auto now = make_pose(0.13, 0.02, 0.05);
+  context.next_fk = now;
+  auto next = prepared_motion_request(req);
+  next.continuation =
+      std::make_shared<const detail::MotionResumeIntent>(detail::MotionResumeIntent{path, 2U});
+
+  const auto resumed = prepare_and_dispatch(kernel, std::move(next));
+  ASSERT_TRUE(resumed.ok()) << ErrorJson(resumed.error());
+  ASSERT_TRUE(kernel.wait_for_completion(2'000'000'000));
+  EXPECT_EQ(planner.plan_count, 1);
+  EXPECT_EQ(std::get<CartesianPathDTO>(planner.last_request.motion).waypoints,
+            (std::vector<Pose3DTO>{now, path.waypoints[2], path.waypoints[3]}));
+  EXPECT_EQ(compiled_frame_name(planner.last_request.tcp_frame), "tool1");
+  EXPECT_EQ(context.last_fk_request.target_frame, "tool1");
+  EXPECT_EQ(context.last_fk_request.base_frame, "world");
+}
+
+// A resumed straight line keeps its target; the planner draws the line from
+// where the attempt's own TCP is.
+TEST_F(ExecutionKernelTest, ResumedLineKeepsItsTargetForTheAttemptsTcp) {
+  auto req = make_test_request("resume_line_new_tcp");
+  const PoseGoalDTO line{make_pose(0.2, 0.1, 0.1), LinearPoseMotionDTO{}};
+  req.motion = line;
+  std::get<ResolvedComponentModelFrameDTO>(req.binding.tcp_frame).compiled_frame_name = "tool1";
+  auto next = prepared_motion_request(req);
+  next.continuation =
+      std::make_shared<const detail::MotionResumeIntent>(detail::MotionResumeIntent{line, 0U});
+
+  const auto resumed = prepare_and_dispatch(kernel, std::move(next));
+  ASSERT_TRUE(resumed.ok()) << ErrorJson(resumed.error());
+  ASSERT_TRUE(kernel.wait_for_completion(2'000'000'000));
+  EXPECT_EQ(planner.last_request.motion, ResolvedMotionSpecDTO{line});
+  EXPECT_EQ(compiled_frame_name(planner.last_request.tcp_frame), "tool1");
 }
 
 TEST_F(ExecutionKernelTest,
@@ -13529,6 +13598,96 @@ TEST_F(PortParticipantKernelTest, AcceptedBlendMeasuresItsReanchorAtTheFirstSamp
   }
 }
 
+// A blended path's delivered goal starts at the hand-over, its own time at the
+// previous move's start. Resume reads the stopped position in the path's time.
+TEST_F(PortParticipantKernelTest, SoftStopOfABlendedPathResumesAtTheFirstPointStillAhead) {
+  using Replace = testing::FakeExecutionPort::ReplaceCall;
+  auto lane = port->ReadLaneFacts();
+  lane.supports_scheduled_replacement = true;
+  lane.state_rate_hz = 100.0;
+  port->SetLaneFacts(lane);
+  const auto product = DirectBackendProduct();
+  Sample(0.0, 0.0, 0.0);
+  const ControllerGoalId old{OperationNumber(1015U), 1U, 1U};
+  const auto handle = participant->Dispatch(product, old);
+  pclock.advance(10'000'000);
+  Executing(old);
+  port->SetGoalPhase(old, ExecutionGoalPhase::kExecuting, pclock.now());
+  Sample(0.5, 0.25, 0.5);
+  ASSERT_FALSE(handle.wait_for_completion(0));
+  const auto source = participant->CaptureReplacementSource(
+      1U, handle.execution_generation, old, product.prepared_contract_digest);
+  ASSERT_TRUE(source.ok());
+  auto successor = DirectSuccessor(product, source.value());
+  auto& motion = std::get<PreparedMotionExecutionDTO>(successor.payload);
+  motion.trajectory = std::get<PreparedMotionExecutionDTO>(product.payload).trajectory;
+  motion.plan_request.moving_replacement.reset();
+  motion.blend_cut_s = 0.535;
+  ASSERT_EQ(participant->PrepareReplacement(successor, 2U, source.value()).state,
+            PrepareParticipantResultStateDTO::kPrepared);
+  const ControllerGoalId next{successor.operation_id, 1U, 1U};
+  const auto token = std::make_shared<ExecutionDispatchToken>(2U);
+  const auto sent = participant->DispatchBlend(source.value(), 2U, successor, next, 0.535, token, {});
+  ASSERT_EQ(sent.command.dispatch, ExecutionPortDispatch::kDispatched);
+  ASSERT_TRUE(sent.handle);
+  ASSERT_EQ(Calls<Replace>().size(), 1U);
+  ASSERT_TRUE(Calls<Replace>().front().start);
+  // The path joins at 0.53 s; its first sample comes 5 ms later.
+  const TimePoint stamp = Calls<Replace>().front().start->controller_start_stamp_ns;
+  port->SetGoalPhase(next, ExecutionGoalPhase::kAccepted, pclock.now());
+  participant->ApplyBlend(2U);
+  pclock.advance(stamp + 5'000'000 - pclock.now());
+  port->FinishGoal(old, ExecutionGoalResult::kPreemptedBy, next, pclock.now());
+  Executing(next);
+  Sample(0.005, 0.5 * 0.535, 0.5);
+  ASSERT_FALSE(sent.handle->wait_for_completion(0));
+
+  {
+    std::lock_guard lock(hook_mutex);
+    tick = [&] {
+      pclock.advance(1'000'000);
+      const auto replaces = Calls<Replace>();
+      if (replaces.size() < 2U) return;
+      const auto stop_key = replaces.back().next_key;
+      const auto goal = port->ReadGoal(stop_key);
+      if (goal && goal->phase == ExecutionGoalPhase::kPending) {
+        Executing(stop_key);
+        port->FinishGoal(next, ExecutionGoalResult::kPreemptedBy, stop_key, pclock.now());
+        return;
+      }
+      if (goal && goal->phase != ExecutionGoalPhase::kTerminal) {
+        pclock.advance(10'000'000);
+        port->FinishGoal(stop_key, ExecutionGoalResult::kSucceeded, std::nullopt, pclock.now());
+        pclock.advance(1);
+      }
+      Sample(0.0, BrakeEnd(), 0.0);
+    };
+  }
+  const auto stage = StageForProduct(successor, next, 0U);
+  const auto result = participant->TranslateStopStage(stage, BudgetFor(stage), {});
+  {
+    std::lock_guard lock(hook_mutex);
+    tick = nullptr;
+  }
+  ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded)
+      << (result.error ? ErrorJson(*result.error) : "");
+  ASSERT_EQ(Calls<Replace>().size(), 2U);
+  // Both joints are at 0.5 rad per path second between the ends.
+  const double stopped_s = BrakeEnd() / 0.5;
+  ASSERT_GT(stopped_s, 0.535);
+  ASSERT_LT(stopped_s, 3.75);
+  const auto cursor = participant->stopped_trajectory_time_s(sent.handle->execution_generation);
+  ASSERT_TRUE(cursor);
+  EXPECT_NEAR(*cursor, stopped_s, 1e-6);
+
+  // Resume goes to the first point after the stopped position.
+  CartesianPathDTO path;
+  path.waypoints = {make_pose(0, 0, 0), make_pose(1, 0, 0), make_pose(2, 0, 0), make_pose(3, 0, 0)};
+  auto curve = motion.trajectory;
+  curve.cartesian_waypoint_times_s = {0.0, stopped_s - 0.01, stopped_s + 0.01, 4.0};
+  EXPECT_EQ(detail::capture_motion_resume_intent(path, curve, cursor).next_cartesian_waypoint, 2U);
+}
+
 TEST_F(PortParticipantKernelTest, ScheduledTakeoverBuildsItsGoalBeforeTheJoinDeadlineCheck) {
   // S4.4 M2 for the moving replacement: the joined goal depends on the send's
   // sample, so it is built at dispatch, outside the lock, before the existing
@@ -14236,8 +14395,9 @@ TEST_F(PortParticipantKernelTest, ReleaseHoldNeverCrossesADeadlineAndRechecksRea
 
 TEST_F(PortParticipantKernelTest, ReleaseHoldWaitsWithoutTheParticipantLockAndRerunsTheDecision) {
   // The moving takeover waits for its release WITHOUT the participant
-  // mutex, then reruns the existing dispatch decision. The waiter is paced 1:1
-  // with real time (1 ms fake per 1 ms sleep) so lock delays are measurable.
+  // mutex, then reruns the existing dispatch decision. The waiter advances
+  // 1 ms fake per 1 ms sleep, except that kStop keeps the clock still until
+  // its Stop returned.
   enum class Race { kStop, kRetired, kDuplicate, kOtherSuccessor, kOversleep };
   for (const auto race : {Race::kStop, Race::kRetired, Race::kDuplicate, Race::kOtherSuccessor,
                           Race::kOversleep}) {
@@ -14267,10 +14427,18 @@ TEST_F(PortParticipantKernelTest, ReleaseHoldWaitsWithoutTheParticipantLockAndRe
     const auto join_started = pclock.now();
     const auto deadline = pclock.now() + 1'000'000'000;
     std::atomic<int> waits{0};
+    // kStop: the hold cannot run out before the Stop returned. A Stop that
+    // waits for the hold gets it after 10 s real time and fails below.
+    std::atomic<bool> stop_returned{race != Race::kStop};
+    const auto still_until = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     {
       std::lock_guard lock(hook_mutex);
       tick = [&] {
         ++waits;
+        if (!stop_returned && std::chrono::steady_clock::now() < still_until) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          return;
+        }
         // Oversleep: past the timer's 20 ms allowance plus one 10 ms period.
         pclock.advance(race == Race::kOversleep && waits == 1 ? 35'000'000 : 1'000'000);
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -14290,7 +14458,12 @@ TEST_F(PortParticipantKernelTest, ReleaseHoldWaitsWithoutTheParticipantLockAndRe
       std::stop_source cancel;
       cancel.request_stop();
       const auto stage = StageForProduct(product, old, 0U);
-      (void)participant->TranslateStopStage(stage, BudgetFor(stage), cancel.get_token());
+      auto budget = BudgetFor(stage);
+      // Longer than the still clock: this Stop's own deadline cannot hide a wait.
+      budget.remaining_controlled_deadline_ns = 30'000'000'000;
+      (void)participant->TranslateStopStage(stage, budget, cancel.get_token());
+      EXPECT_EQ(pclock.now(), join_started);  // returned before any of the 18.5 ms hold passed
+      stop_returned = true;
     } else if (race == Race::kRetired) {
       // A send in flight: its sender still uses the replacement. The Kernel
       // retires it only after its worker, which sends, has ended.
@@ -14316,7 +14489,6 @@ TEST_F(PortParticipantKernelTest, ReleaseHoldWaitsWithoutTheParticipantLockAndRe
       case Race::kStop:
         std::printf("manyforge_release_hold_stop_entry_ms=%.3f hold_ms=18.5\n", entry_ms);
         RecordProperty("stop_entry_ms", std::to_string(entry_ms));
-        EXPECT_LT(entry_ms, 10.0);  // not delayed by the 18.5 ms hold
         EXPECT_EQ(sent.command.dispatch, ExecutionPortDispatch::kNotDispatched);
         EXPECT_EQ(reason(sent), "motion_replacement_stop_fenced");
         EXPECT_TRUE(replacements.empty());
@@ -16007,6 +16179,123 @@ TEST_P(JoinedExecutionTest, ControllerAcceptanceCommitsJoinedPathWithoutTakeover
     const auto released = robot.RetireCancelledPreparedMotion(second.value());
     EXPECT_TRUE(released.ok() && released.value());
   }
+}
+
+// The path joined from the previous move keeps the successor's point times, so
+// a Stop on it resumes at the first point still ahead.
+TEST_F(ExecutionKernelTest, BlendedCartesianPathKeepsItsPointTimesForResume) {
+  class ScheduledExecution final : public KernelReplacementCommitExecution {
+   public:
+    bool SupportsScheduledReplacement() const noexcept override { return true; }
+  };
+  auto backend = std::make_shared<ScheduledExecution>();
+  backend->watchdog_clock = &clock;
+  backend->enable_execution_progress_publication();
+  const auto storage = std::make_unique<ExecutionKernel>(
+      planner_owner, test_execution_kernel_ports(context_owner), backend, clock_owner,
+      scheduler, cache_owner);
+  auto& robot = *storage;
+  configure_runtime_collision_monitoring(robot, collision_world_publisher_owner,
+                                         collision_engine, collision_runtime_engine);
+  const auto at_rest = [](TrajectoryDTO path) {
+    for (auto& point : path.waypoints)
+      point.velocities_rad_s = point.accelerations_rad_s2 = {0.0, 0.0};
+    return path;
+  };
+  planner.next_result.trajectory = at_rest(make_test_trajectory_from({0.0, 0.0}, {1.0, 1.0}));
+  auto original = make_test_request("blend_source");
+  original.action_span = make_test_action_span();
+  const auto first = prepare_and_dispatch(robot, original);
+  ASSERT_TRUE(first.ok()) << ErrorJson(first.error());
+  {
+    std::unique_lock lock(backend->observations_mutex);
+    ASSERT_TRUE(backend->observations_changed.wait_for(
+        lock, std::chrono::seconds(5), [&] { return backend->polls > 0; }));
+  }
+  const auto source = robot.CaptureMotionReplacementSource(first.value());
+  ASSERT_TRUE(source.ok()) << ErrorJson(source.error());
+
+  CartesianPathDTO path;
+  path.waypoints = {make_pose(0.1, 0.0, 0.1), make_pose(0.2, 0.0, 0.1), make_pose(0.3, 0.0, 0.1),
+                    make_pose(0.4, 0.0, 0.1)};
+  path.max_translation_step_m = 0.01;
+  path.max_rotation_step_rad = 0.01;
+  context.next_fk = path.waypoints.back();
+  auto successor = make_test_request("blend_successor");
+  successor.action_span = make_test_action_span();
+  successor.motion = path;
+  auto next = prepared_motion_request(successor);
+  const auto& binding = next.execution_request.binding;
+  next.execution_request.binding.controller_goal_id =
+      ControllerGoalId{OperationNumber(956U), 1U, 1U};
+  context.addressed_publication_value = testing::make_test_observed_state_publication(
+      binding, testing::make_test_controlled_state(binding, {0.0, 0.0}), clock.now());
+  planner.on_plan = [&](int) {
+    planner.next_result = {};
+    const auto& blend = planner.last_request.blend;
+    if (!blend) {
+      auto own = make_test_trajectory_from({1.0, 1.0}, {1.25, 1.25});
+      own.waypoints.push_back({2.0, {1.5, 1.5}, {}, {}});
+      own.waypoints.push_back({3.0, {2.0, 2.0}, {}, {}});
+      own.cartesian_waypoint_times_s = {0.0, 1.0, 2.0, 3.0};
+      planner.next_result.trajectory = at_rest(std::move(own));
+      return;
+    }
+    // As the real planner: its joined path names no waypoint times.
+    auto own = blend->successor;
+    own.cartesian_waypoint_times_s.clear();
+    auto joined = build_quintic_trajectory_splice(blend->active, own, 0.0, 0.5, 0.25, 0.5);
+    ASSERT_TRUE(joined.ok()) << ErrorJson(joined.error());
+    planner.next_result.trajectory = std::move(joined.value());
+    planner.next_result.blend_split = CornerSplit(*planner.next_result.trajectory, 0.5);
+  };
+  context.on_validate = [&] {
+    context.next_validation = ValidationResultDTO{true, {}};
+    if (!context.last_validation_options.retained_prefix) return;
+    const auto end = planner.next_result.trajectory->waypoints.back().time_from_start_s;
+    const auto metrics = [](double duration) {
+      return TrajectoryValidationMetricsDTO{duration, {0.0, 0.0}, {0.0, 0.0}, 0.0};
+    };
+    context.next_validation.trajectory_metrics = metrics(end);
+    context.next_validation.moving_replacement =
+        MovingReplacementValidationEvidenceDTO{metrics(0.5), metrics(end - 0.5)};
+  };
+  const auto speculated = robot.PrepareSpeculativeMotion(
+      87U, next.execution_request, first.value(), std::nullopt, {}, 0.1);
+  ASSERT_TRUE(speculated.ok()) << ErrorJson(speculated.error());
+  ASSERT_EQ(robot.JoinedPathStatus(87U).status, PreparedJoin::kReady);
+  next.prepared_request_id = 87U;
+  const auto token = std::make_shared<ExecutionDispatchToken>();
+  next.replacement = ResolvedPreparedMotionReplacementContextDTO{source.value(), 0, {}, {}, token};
+  const auto candidate = robot.PrepareMotion(std::move(next));
+  ASSERT_TRUE(candidate.ok()) << ErrorJson(candidate.error());
+  std::shared_ptr<const PreparedOperationParticipantDTO> product;
+  for (int attempt = 0; attempt < 5000 && !product; ++attempt) {
+    const auto observed = robot.ObservePreparedMotion(candidate.value());
+    ASSERT_TRUE(observed.ok()) << ErrorJson(observed.error());
+    ASSERT_FALSE(observed.value().error) << ErrorJson(*observed.value().error);
+    if (observed.value().state == ResolvedPreparedMotionExecutionStateDTO::kPrepared)
+      product = observed.value().participant;
+    else
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  ASSERT_TRUE(product);
+  const auto& motion = std::get<PreparedMotionExecutionDTO>(product->payload);
+  // The successor's 0.25 s is the joined path's 1.0 s.
+  EXPECT_EQ(motion.trajectory.cartesian_waypoint_times_s,
+            (std::vector<double>{0.0, 1.75, 2.75, 3.75}));
+  EXPECT_EQ(detail::capture_motion_resume_intent(motion.plan_request.motion, motion.trajectory, 2.0)
+                .next_cartesian_waypoint,
+            2U);
+
+  ASSERT_TRUE(robot.CancelPreparedMotion(candidate.value()).ok());
+  const auto released = robot.RetireCancelledPreparedMotion(candidate.value());
+  EXPECT_TRUE(released.ok() && released.value());
+  planner.on_plan = {};
+  context.on_validate = {};
+  context.next_validation = ValidationResultDTO{true, {}};
+  backend->complete();
+  ASSERT_TRUE(robot.wait_for_completion(2'000'000'000));
 }
 
 // OD-175 design test 16: "apply" has no refusal (void) and is not noexcept,

@@ -130,6 +130,7 @@ public:
         },
         [this](const std::shared_ptr<ServerGoal>) {
           ++cancel_requests_;
+          while (hold_cancel_answers_ && running_) std::this_thread::yield();
           return rclcpp_action::CancelResponse::ACCEPT;
         },
         [this](const std::shared_ptr<ServerGoal> goal) { Accept(goal); });
@@ -184,6 +185,9 @@ public:
     held->abort(result);
     return true;
   }
+
+  /// A cancel request gets no answer while held, as from a process that ended.
+  void HoldCancelAnswers(bool hold) { hold_cancel_answers_ = hold; }
 
   [[nodiscard]] std::size_t goals_received() const { return goals_received_.load(); }
   [[nodiscard]] std::size_t cancel_requests() const { return cancel_requests_.load(); }
@@ -335,6 +339,7 @@ private:
   std::vector<trajectory_msgs::msg::JointTrajectory> trajectories_;
   std::atomic<std::size_t> goals_received_{0U};
   std::atomic<std::size_t> cancel_requests_{0U};
+  std::atomic<bool> hold_cancel_answers_{false};
   std::atomic<std::uint64_t> samples_{0U};
   std::atomic<bool> running_{true};
   rclcpp::Publisher<control_msgs::msg::JointTrajectoryControllerState>::SharedPtr state_;

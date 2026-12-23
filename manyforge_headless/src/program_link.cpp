@@ -537,7 +537,8 @@ struct ProgramRecordsPublisher::State {
   std::string socket_name;
   /// The engine's Hello, sent to each subscriber after the Manager's.
   std::string hello;
-  /// Written once at Close: ends the acceptor's poll and a waiting Send.
+  /// Written at EndWaits and Close, never read back: ends the acceptor's poll
+  /// and every wait of a Send for room.
   Fd stop;
   std::unique_ptr<ProgramSocket> socket;
   std::jthread acceptor;
@@ -592,6 +593,8 @@ void ProgramRecordsPublisher::Close() {
   }
   state_->socket.reset();
 }
+
+void ProgramRecordsPublisher::EndWaits() noexcept { Signal(state_->stop.get()); }
 
 bool ProgramRecordsPublisher::Send(const std::string_view message) {
   if (message.empty() || message.size() > kMaximumProgramRecordMessageBytes)

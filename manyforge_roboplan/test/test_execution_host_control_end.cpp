@@ -41,6 +41,10 @@ struct ExecutionHostControlEndTestAccess {
   static auto RetireRun(ExecutionCommandSurface &surface, std::uint64_t run, std::stop_token stop) {
     return surface.engine_host_.RetireRunOperations(run, stop);
   }
+  static auto ReleaseManual(ExecutionCommandSurface &surface, const core::PublicRequestContextDTO &context,
+                            std::stop_token stop) {
+    return surface.engine_host_.ReleaseManualOperations(context, stop);
+  }
   static engine_facts::Source FactSource(ExecutionCommandSurface &surface) {
     return surface.EngineFactSource();
   }
@@ -376,6 +380,70 @@ TEST(ExecutionHostControlEnd, ProgramResetWaitsForTheKernelToRetireACompletedOpe
   ASSERT_TRUE(retired.value().last_control.has_value());
   EXPECT_EQ(retired.value().last_control->control, core::OperationControlKind::kAcknowledgeCompleted);
   EXPECT_EQ(participant.certified_reset_calls.load(), 0);  // no Reset was sent
+}
+
+// Program Reset's release of an ended manual operation answers only once the
+// operation is retired and its manual claim released (the Kernel admits the
+// Program Reset claim from then on); with none resident it answers at once.
+TEST(ExecutionHostControlEnd, ProgramResetReleasesTheEndedManualOperationAndItsClaim) {
+  using namespace std::chrono_literals;
+  core::FakeClock clock;
+  core::ManualScheduler scheduler;
+  FakeParticipantEngine participant;
+  FakeOperationJournal journal;
+  auto direct = registration(
+      make_binding("arm", "execution.trajectory.execute", core::CoordinateKind::kAngular), participant);
+  direct.intrinsic_direct_control = true;
+  core::ResourceAddressedExecutionKernelConfig config{core::kTestApplicationStartId, core::CellId("cell.test"), 8U};
+  config.manager_liveness_required_set = EmptyManagerLivenessSet();
+  auto kernel = make_unclaimed_kernel({direct}, clock, scheduler, journal, config);
+  ASSERT_TRUE(ready_cell_admission(*kernel).ok());
+
+  RunDirectory run;
+  ExecutionCompositionAccess access;
+  access.addressed_kernel.store(kernel.get());
+  component_manager::detail::ManagerLivenessCommandAdmission admission;
+  RequestKeyMinter keys;
+  ExecutionCommandSurface surface(run.path, access, admission, core::kTestApplicationStartId, {}, keys);
+  EXPECT_FALSE(ExecutionHostControlEndTestAccess::ReleaseManual(
+                   surface, {TestRequestKey("request.host-manual-release.none"), "operator_ui"}, {})
+                   .has_value());
+
+  const auto operation = kernel->execute(manual_motion_operation("request.host-manual-release.motion"));
+  ASSERT_TRUE(operation.ok()) << core::ErrorJson(operation.error());
+  const auto state = [&] {
+    return kernel->get_operation_projection(operation.value().operation_id).value().operation.state;
+  };
+  // The engine reports a state only of a motion it was sent.
+  ASSERT_TRUE(wait_until([&] { return participant.dispatch_prepared_motion_calls == 1; }));
+  ASSERT_TRUE(wait_until([&] {
+    participant.emit_transition(core::ExecutionState::kPlanning, core::ExecutionState::kExecuting);
+    return state() == core::OperationStateKind::kExecuting;
+  }));
+  participant.emit_transition(core::ExecutionState::kExecuting, core::ExecutionState::kFailed,
+                              core::MakeError("execution_aborted"));
+  // Failed while it moved: the operator must act, and Program Reset is one way.
+  ASSERT_TRUE(wait_until([&] { return state() == core::OperationStateKind::kInterventionRequired; }));
+  HeldSettlementCall reset_effect;
+  participant.reset_effect_hook = reset_effect.Blocker();
+  std::stop_source stop;
+  auto releasing = std::async(std::launch::async, [&] {
+    return ExecutionHostControlEndTestAccess::ReleaseManual(
+        surface, {TestRequestKey("request.host-manual-release.reset"), "operator_ui"}, stop.get_token());
+  });
+  EXPECT_TRUE(reset_effect.Entered());
+  EXPECT_EQ(releasing.wait_for(100ms), std::future_status::timeout);  // the effect is in flight
+  reset_effect.Release();
+  EXPECT_TRUE(wait_until([&] { return kernel->get_resident_operations(std::nullopt).empty(); }));
+  EXPECT_EQ(releasing.wait_for(100ms), std::future_status::timeout);  // the claim is still held
+  EXPECT_TRUE(kernel->reconcile_manual_operation_admission().ok());
+  if (releasing.wait_for(10s) != std::future_status::ready) {
+    stop.request_stop();
+    ADD_FAILURE() << "the release did not end after the manual claim's";
+  }
+  const auto refused = releasing.get();
+  EXPECT_FALSE(refused.has_value()) << core::ErrorJson(*refused);
+  EXPECT_TRUE(kernel->GetAuthoringAdmission().authoring_allowed);
 }
 
 // OD-456, design test 12: the Reset-position capability's read compares an

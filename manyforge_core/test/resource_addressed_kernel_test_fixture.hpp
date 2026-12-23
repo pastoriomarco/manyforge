@@ -47,6 +47,7 @@
 #include <manyforge_core/time/manual_scheduler.hpp>
 #include <manyforge_core/types/capability_definition.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_core/types/link_error_encode.hpp>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1403,6 +1404,7 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
         item.error = first_error;
       }
     }
+    if (edit_stop_stage_result) edit_stop_stage_result(result);
     return result;
   }
   ResetResultDTO reset_after_certified_containment(std::uint64_t execution_id,
@@ -1782,6 +1784,16 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
     }
   }
 
+  /// The preparation rejected its path for `error` and plans another one.
+  void emit_replanned(ErrorDTO error) {
+    const KernelEvent event{KernelEventType::kValidationFailed, next_execution_id, 0, {}, {},
+                            std::move(error), {{"next_attempt_index", "1"}}};
+    for (const auto& [id, callback] : CallbackSnapshot()) {
+      (void)id;
+      callback(event);
+    }
+  }
+
   void notify_prepared_motion() {
     const KernelEvent event{
         KernelEventType::kParticipantPrepared, next_execution_id, 0, {}, {}, std::nullopt, {}};
@@ -1865,6 +1877,8 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
   StopResultDTO next_stop_result{true, std::nullopt};
   // Immutable per-call script for concurrent stage tests.
   std::function<StopResultDTO(int)> stop_result_for_call;
+  /// Last change to a Stop stage's result before the Kernel gets it.
+  std::function<void(ParticipantStopStageResultDTO&)> edit_stop_stage_result;
   std::optional<JsonValueDTO> next_stop_evidence;
   ResetResultDTO next_reset_result{true, std::nullopt};
   AcknowledgeCompletedResultDTO next_acknowledge_result{true, std::nullopt};
@@ -2352,6 +2366,7 @@ inline std::optional<ParticipantExecutionFact> Unreferenced(
 class FakeOperationJournal final : public IOperationJournal {
  public:
   Result<std::uint64_t> BeginStart(ApplicationStartId, std::int64_t, std::size_t) override {
+    std::lock_guard lock(mutex);
     if (begin_start_error) return Result<std::uint64_t>::Err(*begin_start_error);
     calls = {"begin"};
     states.clear();
@@ -2414,6 +2429,11 @@ class FakeOperationJournal final : public IOperationJournal {
         kinds.emplace_back("io_anomaly_recorded");
         std::lock_guard lock(mutex);
         io_anomaly_rows.push_back(*anomaly);
+        written = Result<std::uint64_t>::Ok(next_sequence++);
+      } else if (const auto* latch = std::get_if<JournalCellLatchChanged>(&record.payload)) {
+        kinds.emplace_back("cell_latch_changed");
+        std::lock_guard lock(mutex);
+        cell_latch_rows.push_back(*latch);
         written = Result<std::uint64_t>::Ok(next_sequence++);
       }
       if (!written.ok()) result.failures.push_back({index, written.error()});
@@ -2496,6 +2516,7 @@ class FakeOperationJournal final : public IOperationJournal {
     std::lock_guard lock(mutex);
     calls.push_back("stop_event_completed");
     last_stop_event_completed = record;
+    completed_stop_events[record.requested] = record;
     projected_stop_terminals.push_back(record.event_id);
     ++stop_terminal_calls;
     if (fail_next_kind == "stop_event_completed") {
@@ -2533,8 +2554,26 @@ class FakeOperationJournal final : public IOperationJournal {
 
   Result<std::uint64_t> RecordOperationState(
       const OperationStateDTO& state, const RuntimeScaleStatusDTO*,
-      const char* transition_reason, std::span<const PreparedMotionDiagnosticsDTO>) {
+      const char* transition_reason, std::span<const PreparedMotionDiagnosticsDTO> diagnostics) {
+    if (!diagnostics.empty()) {
+      std::lock_guard lock(mutex);
+      prepared_diagnostics.assign(diagnostics.begin(), diagnostics.end());
+    }
+    for (const auto& participant : state.participants)
+      if (participant.terminal_error) ExpectFitsTheLink(*participant.terminal_error);
     return Record(std::string("state:") + transition_reason, state);
+  }
+
+  /// The execution host sends every operation's end error to the Program
+  /// engine: its reason and its kind of details must be those its code allows.
+  static void ExpectFitsTheLink(const ErrorDTO& error) {
+    manyforge::link::Encoder encoder(std::size_t{1U} << 20U, 4096U, false);
+    encoder.Begin();
+    static_cast<void>(LinkErrorOffset(encoder, error));
+    EXPECT_EQ(static_cast<int>(encoder.error()), 0)
+        << "encode error of " << error.code << " / "
+        << (error.reason ? manyforge::link::EnumNameErrorReason(*error.reason) : "no reason") << " / details "
+        << manyforge::link::EnumNameErrorDetails(error.details.type);
   }
 
   Result<std::uint64_t> RecordCellAdmissionClaimAcquired(const CellAdmissionClaimDTO&) {
@@ -2630,10 +2669,25 @@ class FakeOperationJournal final : public IOperationJournal {
   std::vector<IoRuleStateChangeDTO> interrupt_rule_state_changes;
   std::vector<ActiveTcpChangeDTO> active_tcp_changes;
   std::vector<JournalIoAnomalyRecorded> io_anomaly_rows;
+  std::vector<JournalCellLatchChanged> cell_latch_rows;
+  /// The newest prepared row's diagnostics.
+  std::vector<PreparedMotionDiagnosticsDTO> prepared_diagnostics;
   std::vector<StopEventId> projected_stop_acceptances;
   std::vector<StopEventId> projected_stop_terminals;
   std::optional<StopEventRecord> last_stop_event_accepted;
   std::optional<StopEventRecord> last_stop_event_completed;
+  /// The newest completed Stop event of each requested kind.
+  std::map<StopKind, StopEventRecord> completed_stop_events;
+
+  /// The first covered participant's deviation in the newest completed Stop
+  /// of `kind`; null when it ran as asked (or no such event was written).
+  std::shared_ptr<StopDeviation> DeviationOf(const StopKind kind) {
+    std::lock_guard lock(mutex);
+    const auto found = completed_stop_events.find(kind);
+    return found == completed_stop_events.end() || found->second.covered_count == 0U
+               ? nullptr
+               : found->second.covered.front().deviation;
+  }
   std::uint64_t next_sequence{1U};
   std::vector<std::string>* timeline{};
   std::mutex* timeline_mutex{};

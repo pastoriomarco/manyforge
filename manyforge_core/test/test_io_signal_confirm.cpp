@@ -36,6 +36,20 @@ void operator delete(void* memory) noexcept { CountedDeallocate(memory); }
 void operator delete[](void* memory) noexcept { CountedDeallocate(memory); }
 void operator delete(void* memory, std::size_t) noexcept { CountedDeallocate(memory); }
 void operator delete[](void* memory, std::size_t) noexcept { CountedDeallocate(memory); }
+// The nothrow forms too: the library takes its temporary buffers with them, and a
+// block must be freed by the allocator that gave it.
+[[gnu::noinline]] void* operator new(const std::size_t size, const std::nothrow_t&) noexcept {
+  try {
+    return operator new(size);
+  } catch (const std::bad_alloc&) {
+    return nullptr;
+  }
+}
+[[gnu::noinline]] void* operator new[](const std::size_t size, const std::nothrow_t& tag) noexcept {
+  return operator new(size, tag);
+}
+[[gnu::noinline]] void operator delete(void* block, const std::nothrow_t&) noexcept { operator delete(block); }
+[[gnu::noinline]] void operator delete[](void* block, const std::nothrow_t&) noexcept { operator delete(block); }
 
 namespace manyforge::core {
 namespace {

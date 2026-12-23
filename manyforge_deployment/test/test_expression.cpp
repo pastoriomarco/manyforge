@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <time.h>
 #include <variant>
 #include <vector>
 
@@ -692,6 +693,15 @@ TEST(ExpressionPathological, StringsAndBytes) {
 
 // ------------------------------------------------------------------- fuzz
 
+// CPU time of this thread: time preempted on a loaded machine is not the
+// expression's cost.
+std::chrono::nanoseconds thread_cpu_time() {
+  timespec now{};
+  EXPECT_EQ(clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now), 0);
+  return std::chrono::seconds(now.tv_sec) +
+         std::chrono::nanoseconds(now.tv_nsec);
+}
+
 class Fuzzer final {
 public:
   Fuzzer()
@@ -699,7 +709,7 @@ public:
         values_(sample_values(environment_)) {}
 
   void run(const std::string &text) {
-    const auto started = std::chrono::steady_clock::now();
+    const auto started = thread_cpu_time();
     const auto parsed = parse(text);
     if (const auto *diagnostic = std::get_if<Diagnostic>(&parsed)) {
       structured(text, *diagnostic);
@@ -710,14 +720,14 @@ public:
         evaluate_as(text, std::get<ParsedExpression>(parsed), destination);
       }
     }
-    slowest_ = std::max(slowest_, std::chrono::steady_clock::now() - started);
+    slowest_ = std::max(slowest_, thread_cpu_time() - started);
     ++runs_;
   }
 
   std::size_t parsed() const { return parsed_; }
   std::size_t evaluated() const { return evaluated_; }
   std::size_t runs() const { return runs_; }
-  std::chrono::steady_clock::duration slowest() const { return slowest_; }
+  std::chrono::nanoseconds slowest() const { return slowest_; }
 
 private:
   void evaluate_as(const std::string &text, const ParsedExpression &parsed,
@@ -786,7 +796,7 @@ private:
   std::size_t parsed_ = 0;
   std::size_t evaluated_ = 0;
   std::size_t runs_ = 0;
-  std::chrono::steady_clock::duration slowest_{};
+  std::chrono::nanoseconds slowest_{};
 };
 
 const std::vector<std::string> kFragments{"param.",

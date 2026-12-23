@@ -29,6 +29,7 @@ import {
   missingComponentStateText,
   streamLabel,
   stopText,
+  typedErrorText,
 } from './componentPresentation';
 import { errorCatalogRow } from './commandRefusal';
 
@@ -310,6 +311,11 @@ describe('component model v2 presentation', () => {
     expect(blockedReasonText({ code: 'cell_latched', cause: { ...cause, reason: null } }))
       .toBe(`${compact('cell_latched')} — cause: ${compact('component_fault')} · "Abnormal current"`);
     expect(codedErrorText({ code: 'a_code_without_a_row' })).toBe('a_code_without_a_row');
+    // A stopped motion names the component and its fault; unnamed, the text isn't repeated.
+    expect(typedErrorText({ code: 'component_fault', reason: 'component_fault',
+      details: { component_id: 'lite6', fault_code: 'fault_communication' } })).toBe('lite6: Connection lost');
+    expect(typedErrorText({ code: 'component_fault', reason: 'component_fault', details: {} }))
+      .toBe(compact('component_fault'));
     expect(codedErrorText({ code: 'component_action_outcome_unknown', reason: 'owner_unavailable' }))
       .toBe(`${compact('component_action_outcome_unknown')}: ${compact('owner_unavailable')}`);
     expect(actionResultText({ action: 'enable', outcome: 'failed', started_at_ns: 1, finished_at_ns: 2,

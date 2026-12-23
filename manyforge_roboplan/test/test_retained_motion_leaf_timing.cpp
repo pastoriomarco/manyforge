@@ -1,6 +1,7 @@
 // Actual retained handle, participant, addressed Kernel and SQLite journal;
 // the ROS controller and prepared planning engine are existing test peers.
 #include "test_ros2_control_kernel_stop_integration.cpp"
+#include "fake_host_error_history.hpp"
 #include "retired_composition_release.hpp"
 #include <manyforge_ros2_control_execution/detail/leaf_timing.hpp>
 #include <manyforge_content_identity/content_identity.hpp>
@@ -225,7 +226,7 @@ void RunRetainedMotionLeafShutdown(ShutdownCase scenario) {
   };
   bool retained_same_slot_twice = false;
   std::size_t leaf_sample_start = 0;
-  std::string retirement_logs;
+  testing_support::ScopedHostErrorHistory history;
   if (entered && (scenario == ShutdownCase::kSnapshotRetry ||
                   scenario == ShutdownCase::kDuplicateSnapshot)) {
     // Planning-product fields are unused by the cleanup helper; this fixture
@@ -235,7 +236,6 @@ void RunRetainedMotionLeafShutdown(ShutdownCase scenario) {
         {core::ProductId("fixture-product"), core::RetainedProductKind::kPlanningCollisionModel,
          core::ProductContractId("fixture-contract"), core::ProductContractRevision("fixture-revision"), {}},
         std::nullopt, host_detail::CanonicalValue(nullptr), host_detail::CanonicalValue(nullptr), handle, nullptr};
-    ::testing::internal::CaptureStderr();
     if (scenario == ShutdownCase::kDuplicateSnapshot) {
       std::vector<host_detail::PendingDiscard> local;
       local.push_back(host_detail::PendingDiscard{nullptr, {snapshot}, "retired-arm", false});
@@ -256,7 +256,6 @@ void RunRetainedMotionLeafShutdown(ShutdownCase scenario) {
       retained_same_slot_twice = first_failed && same_pin_first && second_failed &&
           snapshot_pending.size() == 1U && snapshot_pending.front().snapshots.front().ros2_control_runtime_handle == handle;
     }
-    retirement_logs = ::testing::internal::GetCapturedStderr();
   } else if (entered && scenario == ShutdownCase::kRetiredRetry) {
     retired = std::make_unique<host_detail::Composition>(
         core::ControllableComponentId("retired-arm"), nullptr, nullptr, nullptr, nullptr, nullptr,
@@ -265,12 +264,10 @@ void RunRetainedMotionLeafShutdown(ShutdownCase scenario) {
         core::ActiveBundlePublicationGeneration(1U), std::nullopt, std::nullopt);
     retired->ros2_control_runtime_handle = handle;
     const auto *original = retired.get();
-    ::testing::internal::CaptureStderr();
     release_retired();
     const bool first_retained = retired.get() == original && logged == original;
     release_retired();
     retained_same_slot_twice = first_retained && retired.get() == original && logged == original;
-    retirement_logs = ::testing::internal::GetCapturedStderr();
   } else if (entered && scenario == ShutdownCase::kTimelyRelease) {
     auto closing = std::async(std::launch::async, [&] {
       return handle->QuiesceForHostShutdown(std::chrono::steady_clock::now() + 3s);
@@ -297,17 +294,23 @@ void RunRetainedMotionLeafShutdown(ShutdownCase scenario) {
     EXPECT_TRUE(owner_retained);
     EXPECT_TRUE(handoff_succeeded.load());
     EXPECT_FALSE(owner_joined_during_handoff.load());
-    const auto first = retirement_logs.find("\"component\":\"retired-arm\"");
-    EXPECT_NE(first, std::string::npos);
-    if (first != std::string::npos) {
-      EXPECT_EQ(retirement_logs.find("\"component\":\"retired-arm\"", first + 1),
-                std::string::npos);
+    // One condition per retiring slot, however often its release is tried.
+    unsigned reported = 0U;
+    for (const auto &report : history->reports()) {
+      if (report.error.code != "retired_composition_not_released") continue;
+      const auto *details = core::DetailsOf<link::ErrorDetailsHostEventT>(report.error);
+      ASSERT_NE(details, nullptr);
+      if (details->component_id != "retired-arm") continue;
+      ++reported;
+      EXPECT_EQ(report.kind, HostErrorReport::Kind::kRaised);
+      EXPECT_EQ(details->stage, "leaf");
+      if (scenario == ShutdownCase::kRetiredRetry) {
+        EXPECT_EQ(details->publication_generation.value_or(0U), 1U);
+      }
+      ASSERT_TRUE(report.source.has_value());
+      EXPECT_EQ(report.source->code, "component_quiesce_not_drained");
     }
-    EXPECT_NE(retirement_logs.find("\"code\":\"component_quiesce_not_drained\""), std::string::npos);
-    if (scenario == ShutdownCase::kRetiredRetry) {
-      EXPECT_NE(retirement_logs.find("\"generation\":1"), std::string::npos);
-    }
-    EXPECT_NE(retirement_logs.find("\"stage\":\"leaf\""), std::string::npos);
+    EXPECT_EQ(reported, 1U);
     EXPECT_TRUE(execution_returned);
     if (scenario == ShutdownCase::kRetiredRetry) {
       release_retired();
@@ -318,6 +321,9 @@ void RunRetainedMotionLeafShutdown(ShutdownCase scenario) {
       EXPECT_TRUE(retry_snapshots());
       EXPECT_TRUE(snapshot_pending.empty());
     }
+    // Released: the condition ends.
+    EXPECT_EQ(history->count(HostErrorReport::Kind::kCleared),
+              scenario == ShutdownCase::kDuplicateSnapshot ? 2U : 1U);
   }
   if (scenario == ShutdownCase::kHandoffFailure) {
     EXPECT_EQ(stopped.outcome, RetainedRos2ControlRuntimeHandle::HostQuiesceOutcome::kUnresolved);

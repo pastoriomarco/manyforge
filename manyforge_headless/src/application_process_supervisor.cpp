@@ -381,6 +381,7 @@ bool ApplicationProcessSupervisor::StopAll(
     static_cast<void>(::kill(child.pid, SIGKILL));
     std::cerr << "{\"code\":\"application_process_killed\",\"role\":\""
               << role_of(child) << "\",\"pid\":" << child.pid << "}\n";
+    killed_.emplace_back(specs_[child.spec_index].role, child.pid);
   };
   pollfd force{forced_fd, POLLIN, 0};
   bool killed = forced_fd >= 0 && ::poll(&force, 1, 0) == 1 && (force.revents & POLLIN) != 0;

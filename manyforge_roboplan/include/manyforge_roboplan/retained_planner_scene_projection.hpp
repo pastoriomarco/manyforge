@@ -8,6 +8,7 @@
 #include <manyforge_core/collision/i_collision_world_snapshot_publisher.hpp>
 #include <manyforge_core/ports/iplanner_scene_projection.hpp>
 #include <manyforge_core/types/retained_product.hpp>
+#include <manyforge_roboplan/host_error_report.hpp>
 #include <manyforge_roboplan/retained_collision_world_publisher.hpp>
 #include <manyforge_roboplan/retained_scene_frame_resolver.hpp>
 #include <map>
@@ -16,6 +17,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace manyforge::roboplan_backend {
@@ -284,18 +286,36 @@ private:
   /// The projection's lock. A health change noted under it
   /// (NoteHealthLocked) is published when it is released: the host's
   /// projection health revision goes up by one and the change signal is
-  /// raised (OD-470 (bh)), never under this lock.
+  /// raised, never under this lock. A projection that lost its
+  /// world is one condition in History (reported there too) until it is
+  /// healthy again or gone.
   class HealthPublishingMutex final {
    public:
+    explicit HealthPublishingMutex(const std::string &condition) : condition_(condition) {}
+    HealthPublishingMutex(const HealthPublishingMutex &) = delete;
+    HealthPublishingMutex &operator=(const HealthPublishingMutex &) = delete;
     void lock() { mutex_.lock(); }
     [[nodiscard]] bool try_lock() { return mutex_.try_lock(); }
     void unlock() noexcept;
     /// Under the lock.
     void NoteHealthChanged() noexcept { health_changed_ = true; }
+    void NoteWorldLost(core::ErrorDTO error) noexcept {
+      lost_ = std::move(error);
+      healthy_ = false;
+    }
+    void NoteHealthy() noexcept {
+      lost_.reset();
+      healthy_ = lost_reported_;
+    }
 
    private:
+    HostCondition condition_;
     std::mutex mutex_;
+    // Under `mutex_`, taken by unlock().
     bool health_changed_{false};
+    std::optional<core::ErrorDTO> lost_;
+    bool healthy_{false};
+    bool lost_reported_{false};
   };
   /// Under mutex_: notes a change of `health_`'s state, the identity it is
   /// healthy for or its error, against `before`.

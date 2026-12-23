@@ -57,7 +57,7 @@ afterEach(() => {
   deploymentProjection.value = null;
 });
 
-it('shows the resolved ROS discovery scope as a read-only badge', () => {
+it('keeps the ROS network out of the header', () => {
   healthProjection.value = {
     status: 'ready', mode: 'headless_client', components: {},
     runtimeAvailability: null, headless: null, timestamp: 0,
@@ -68,9 +68,7 @@ it('shows the resolved ROS discovery scope as a read-only badge', () => {
     },
   };
   const markup = renderToStaticMarkup(<App />);
-  expect(markup).toContain('class="ros-discovery-badge"');
-  expect(markup).toContain('Zenoh · domain 7 · isaac-laptop on eth0');
-  expect(markup).toContain('(192.168.10.7, 2001:db8::7)');
+  expect(markup.slice(0, markup.indexOf('</header>'))).not.toContain('Zenoh');
 });
 
 it('shows only the Applied Deployment lane in the header', () => {

@@ -55,6 +55,20 @@ TEST(Ros2ControlComponentState, OnlyAConfirmedProcessExitRequiresRestartAfterAHe
   EXPECT_TRUE(ros2_control_component_state(observation, 7).launch_restart_required);
 }
 
+TEST(Ros2ControlComponentState, AnExitedLaunchsFaultSaysHowItEnded) {
+  auto observation = Prepared();
+  observation.process_fault = Ros2ControlFault{};
+  observation.process_fault->process_exit =
+      Ros2ControlProcessExit{4242, true, "description.sha", "controllers.sha", std::nullopt, 11};
+  const auto state = ros2_control_component_state(observation, 7);
+  ASSERT_NE(state.fault, nullptr);
+  const auto *details = state.fault->details.Ascomponent_fault();
+  ASSERT_NE(details, nullptr);
+  EXPECT_EQ(details->pid, 4242);
+  EXPECT_EQ(details->signal, 11);
+  EXPECT_FALSE(details->exit_status.has_value());
+}
+
 TEST(Ros2ControlComponentState, AnExitedLaunchIsAFaultWithRecover) {
   auto observation = Prepared();
   observation.process_fault = Ros2ControlFault{};

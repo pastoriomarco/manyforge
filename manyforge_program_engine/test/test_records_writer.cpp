@@ -561,7 +561,7 @@ TEST(RecordsWriter, WithoutAChannelRecordsAreLostAndTheEpisodeIsNoticedAtMostOnc
     writer.SubmitAttempt(AttemptFacts(1U));
     writer.SubmitAttempt(AttemptFacts(2U));
   }
-  // At shutdown what is queued is lost too; the losses are counted either way.
+  // At shutdown what is queued is lost the same way, counted.
   const std::lock_guard lock(lines.mutex);
   std::size_t notices = 0U;
   for (const auto &line : lines.written)

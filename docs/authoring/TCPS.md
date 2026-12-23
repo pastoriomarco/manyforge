@@ -261,6 +261,12 @@ group skips it. A new Run from Ready and API Resume do not ask. The hold and
 TCP status streams are independent, so a delayed TCP status can cause a
 dialog for a change that occurred before Hold.
 
+After Resume, a stopped move that uses **Current** continues with the new TCP
+to the same remaining targets, planned again from where the robot is: the new
+TCP goes to the poses the old one was going to. A joint move keeps its joint
+target. A move with a fixed TCP continues with that TCP. If the targets cannot
+be reached with the new TCP, planning fails with its own error.
+
 ## Attach to the Active TCP
 
 An **Attach object** node names the holder (for example the gripper) and the

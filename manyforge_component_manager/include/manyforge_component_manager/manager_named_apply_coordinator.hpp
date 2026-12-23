@@ -22,6 +22,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace manyforge::component_manager {
@@ -145,9 +146,13 @@ public:
   /// The Manager's writer of the errors it sends (OD-547 (1)): records a
   /// terminal Apply failure's error whole once, when the failure is decided,
   /// and returns it naming that record (its `reference`), as the journal
-  /// retains it and the Apply status carries it. Empty: no History.
-  using FailureRecorder =
-      std::function<manyforge::core::ErrorDTO(const manyforge::core::ErrorDTO &)>;
+  /// retains it and the Apply status carries it (`apply_terminal_failure`).
+  /// It also records, under its own event type, what an ended Apply could
+  /// not release: `apply_settlement_deferred` (its admission claim or fence;
+  /// once per distinct error) and `scene_adoption_not_ended`. Empty: no
+  /// History.
+  using FailureRecorder = std::function<manyforge::core::ErrorDTO(
+      const manyforge::core::ErrorDTO &, std::string_view event_type)>;
 
   ManagerNamedApplyCoordinator(
       SqliteManagerApplyJournal &apply_journal,
@@ -305,7 +310,11 @@ private:
   /// on its effect is unknown.
   [[nodiscard]] ManagerNamedApplyResult EndApplyByManager(
       const PersistedManagerApplyIntent &durable, manyforge::core::ErrorDTO error);
-  /// Log a failed settlement retry once per distinct error.
+  /// Records what an ended Apply could not release; without History one log
+  /// line.
+  void RecordNotReleased(const manyforge::core::ErrorDTO &error, std::string_view event_type,
+                         const manyforge::core::ApplyId &apply_id) const;
+  /// Record a failed settlement retry once per distinct error.
   std::optional<std::string> last_settlement_retry_error_;
   /// For a command that would wait for operation_mutex_: refused at once,
   /// `apply_busy` with `effect: none`, while an Apply step holds it (OD-145).

@@ -1086,6 +1086,8 @@ private:
     [[nodiscard]] bool RunFactsOpen(std::uint64_t program_run_id);
     std::optional<core::ErrorDTO> RetireRunOperations(std::uint64_t program_run_id,
                                                       std::stop_token stop) noexcept override;
+    std::optional<core::ErrorDTO> ReleaseManualOperations(const core::PublicRequestContextDTO &context,
+                                                          std::stop_token stop) noexcept override;
     std::variant<std::uint64_t, core::ErrorDTO> RegisterRuleWatch(std::uint64_t program_run_id,
                                                                  std::string_view rule_id,
                                                                  core::IoGlobalRuleState expected, bool not_equal,

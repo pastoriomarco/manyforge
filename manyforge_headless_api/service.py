@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextvars import copy_context
 from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
@@ -11,7 +12,7 @@ import logging
 import math
 from threading import Condition, Event, Lock, Thread
 import time
-from typing import Any, Callable, Final, Iterator, Mapping, Sequence
+from typing import Any, Callable, Final, Iterable, Iterator, Mapping, Sequence
 
 import rfc8785
 from starlette.responses import JSONResponse
@@ -28,15 +29,19 @@ from .assistant_instruments import (
     AssistantInstruments,
 )
 from .activity_history import (
+    INTERRUPTED_CODE,
     CommandHistory,
+    ComponentActionCallers,
     caller,
     component_action_record,
     io_output_record,
     record_activity,
     record_history_export,
+    recorded_by_runner,
     runner_reply_outcome,
     scene_change_record,
     typed_members,
+    value_text,
     with_caller,
 )
 from .client import MAX_HTTP_RESPONSE_BYTES
@@ -52,6 +57,8 @@ from .models import (
     CallerAttributionRequest,
     ProgramNodeAttemptBatchRequest,
     ProgramResetOutcomeRequest,
+    CommandOutcomeRequest,
+    RequestRejectionsRequest,
     FramePoseReadRequest,
     IoSignalReadRequest,
     ManagerApplyRequest,
@@ -475,6 +482,7 @@ _BLEND_REASON_CODES = frozenset(
         "send_refused",
         "preparation_not_started",
         "goal_moved_before_send",
+        "preparation_failed",
     }
 )
 
@@ -765,6 +773,23 @@ _SCENE_COMMIT_RULE_REFUSALS: Final = frozenset({"invalid_request", "authoring_no
 _EMPTY_APPLY_SUPERSEDED: Final = {"state": "superseded", "remaining": None, "reason": None}
 
 
+# The normal answers of every applied-selection read while nothing is applied
+# or an Apply runs.
+_NO_APPLIED_PROGRAM: Final = frozenset({
+    "program_applied_selection_not_found", "program_applied_selection_not_active",
+})
+
+
+# The runner's refusals of a scene preparation that precede any effect.
+_SCENE_REFUSED_BEFORE_EFFECT: Final = frozenset({
+    "authoring_not_ready", "execution_control_ingress_busy", "program_run_applied_selection_stale",
+})
+
+
+class _GroupStopped(Exception):
+    """A Stop ended the group action while one of its steps ran."""
+
+
 def _manager_refused_unread(response: Mapping[str, Any]) -> bool:
     """The Manager's refusal of a scene command it could not read (its
     request-validation refusal of the command itself): it decided no outcome
@@ -800,6 +825,7 @@ class HeadlessService:
         self.core = core
         # One History row per operator command at its answer.
         self.command_history = CommandHistory(core)
+        self.component_action_callers = ComponentActionCallers()
         # The code of the last persistent-value reconciliation failure logged.
         self._reconcile_failure_code: str | None = None
         # The last Program scene preparation failure logged, whole.
@@ -880,6 +906,8 @@ class HeadlessService:
         """Stop following forwarded Applies; owners are untouched."""
 
         self._apply_scene_stop.set()
+        # The counts of open runs of refusals, while History still takes them.
+        self.command_history.close()
         self.execution_status_changed(disconnected=True)
         # Ends scene commits waiting for their publication (OD-293).
         self.manager_status_changed()
@@ -1038,7 +1066,25 @@ class HeadlessService:
 
     def execution_set_mock_io_input(self, request: MockIoInputRequest) -> dict[str, Any]:
         """Set one installed Mock input; the host refuses every other source."""
-        return self._execution().set_mock_io_input(request)
+        named = caller()
+        facts = {
+            "component_id": request.signal.component_id,
+            "signal_id": request.signal.signal_name,
+            "value": value_text(request.value),
+        }
+        try:
+            response = self._execution().set_mock_io_input(request)
+        except HeadlessApiError as error:
+            self.command_history.finished(
+                "mock_input_set", "unknown", typed_members(error), facts, named, error
+            )
+            raise
+        ok = response.get("ok") is True
+        self.command_history.finished(
+            "mock_input_set", "succeeded" if ok else "refused",
+            None if ok else response.get("error"), facts, named,
+        )
+        return response
 
     def open_execution_observation_session(self) -> Any:
         return self._execution().open_observation_session()
@@ -1225,9 +1271,11 @@ class HeadlessService:
         """Hand one action to the coordinator; its result is `last_action`."""
 
         try:
-            response = self._execution().component_action(component_id, action)
-            if response.get("ok") is not True:
-                raise self._action_refusal(response)
+            with self.component_action_callers.asking(component_id, action) as asked:
+                response = self._execution().component_action(component_id, action)
+                if response.get("ok") is not True:
+                    raise self._action_refusal(response)
+                asked.started_at_ns = (response.get("accepted") or {}).get("started_at_ns")
         except HeadlessApiError as refusal:
             # Never dispatched, so the host publishes no `last_action` for it.
             record_activity(self.core, with_caller(component_action_record(
@@ -1248,30 +1296,59 @@ class HeadlessService:
         return {"action": "enable"}
 
     def _dispatch_recover_enable(self, component_id: str, confirmation: dict[str, Any]) -> int:
-        try:
-            response = self._execution().component_recover_enable(component_id, confirmation)
-        except HeadlessApiError as error:
+        def not_accepted(outcome: str, error: HeadlessApiError) -> HeadlessApiError:
             record_activity(self.core, with_caller(component_action_record(
-                component_id, "enable", "unknown", typed_members(error),
+                component_id, "enable", outcome, typed_members(error),
             )), error)
-            raise
-        if response.get("ok") is not True:
-            refusal = self._action_refusal(response)
-            record_activity(self.core, with_caller(component_action_record(
-                component_id, "enable", "refused", typed_members(refusal),
-            )), refusal)
-            raise refusal
-        accepted = response.get("accepted")
-        if (not isinstance(accepted, dict) or accepted.get("component_id") != component_id
-                or accepted.get("action") != "enable"
-                or type(accepted.get("started_at_ns")) is not int
-                or accepted["started_at_ns"] < 0):
-            error = HeadlessApiError("execution_command_response_invalid", "recovery acceptance is malformed")
-            record_activity(self.core, with_caller(component_action_record(
-                component_id, "enable", "unknown", typed_members(error),
-            )), error)
-            raise error
+            return error
+
+        with self.component_action_callers.asking(component_id, "enable") as asked:
+            try:
+                response = self._execution().component_recover_enable(component_id, confirmation)
+            except HeadlessApiError as error:
+                raise not_accepted("unknown", error)
+            if response.get("ok") is not True:
+                raise not_accepted("refused", self._action_refusal(response))
+            accepted = response.get("accepted")
+            if (not isinstance(accepted, dict) or accepted.get("component_id") != component_id
+                    or accepted.get("action") != "enable"
+                    or type(accepted.get("started_at_ns")) is not int
+                    or accepted["started_at_ns"] < 0):
+                raise not_accepted("unknown", HeadlessApiError(
+                    "execution_command_response_invalid", "recovery acceptance is malformed"))
+            asked.started_at_ns = accepted["started_at_ns"]
         return accepted["started_at_ns"]
+
+    def _group_refused(self, command: str, action: str, component_ids: Sequence[str],
+                       error: HeadlessApiError) -> HeadlessApiError:
+        """A group action refused before its first step: one refused command."""
+
+        self.command_history.finished(
+            command, "refused", typed_members(error),
+            {"action": action, "members": len(component_ids)}, caller(), error,
+        )
+        return error
+
+    def _group_members_not_done(
+        self, action: str, component_ids: Iterable[str], *,
+        stopped: bool = False, ended_by: str | None = None, cause: Any = None,
+    ) -> None:
+        """The components a group action ended before: one record each, with
+        why (a Stop, or the component whose step ended the group)."""
+
+        for component_id in component_ids:
+            error: dict[str, Any] = {"code": INTERRUPTED_CODE} if stopped else {
+                "code": "component_group_action_ended",
+                "details": {"component_id": ended_by, "action": action},
+            }
+            if not stopped and isinstance(cause, Mapping) and cause.get("code"):
+                error["cause"] = {"producer": "headless_api", **{
+                    name: cause[name] for name in ("code", "reason", "producer")
+                    if cause.get(name)
+                }}
+            record_activity(self.core, with_caller(component_action_record(
+                component_id, action, "failed" if stopped else "refused", error,
+            )))
 
     def component_recover_enable_group(self, targets: list[dict[str, Any]]) -> dict[str, Any]:
         """Use the native composite for each confirmed member; stop on uncertainty."""
@@ -1281,101 +1358,150 @@ class HeadlessService:
         missing = set(by_id) - set(order)
         if missing:
             component_id = sorted(missing)[0]
-            raise HeadlessApiError("component_not_found", f"component {component_id} is not in the cell")
+            raise self._group_refused("component_recover_enable", "enable", list(by_id), HeadlessApiError(
+                "component_not_found", f"component {component_id} is not in the cell",
+                details={"component_id": component_id}))
         selected = [component_id for component_id in order if component_id in by_id]
         owner_of = {s["component_id"]: s.get("owner_id") for s in states}
         last_stop_event_id = self._last_stop_event_id()
         logger = logging.getLogger(__name__)
 
         def run() -> None:
+            recovered_owners: set[str] = set()
+            index = 0
             try:
-                recovered_owners: set[str] = set()
-                for component_id in selected:
+                for index, component_id in enumerate(selected):
+                    later = selected[index + 1:]
                     if self._apply_scene_stop.is_set():
                         return
                     if self._last_stop_event_id() != last_stop_event_id:
+                        self._group_members_not_done("enable", selected[index:], stopped=True)
                         return
-                    target = by_id[component_id]
-                    confirmed = target["recovery_preflight"]
-                    current = self.component_recovery_preflight(component_id)
-                    actual = [{"component_id": row["component_id"],
-                               "cause_code": (row["cause"] or {}).get("code"),
-                               "vendor_code": (row["cause"] or {}).get("vendor_code"),
-                               "stop_code": (row.get("stop") or {}).get("code"),
-                               "stop_vendor_code": (row.get("stop") or {}).get("vendor_code"),
-                               "eligibility": row["eligibility"]} for row in current["components"]]
-                    original = confirmed["confirmed"]
-                    owner_id = owner_of.get(component_id)
-                    owner_recovered = owner_id in recovered_owners if owner_id else False
-                    fact_keys = ("cause_code", "vendor_code", "stop_code", "stop_vendor_code")
-                    cleared_owner = (
-                        len(original) == 2 and len(actual) == 2 and owner_recovered
-                        and original[0]["component_id"] == owner_id
-                        and actual[0] == {"component_id": owner_id, "cause_code": None,
-                                          "vendor_code": None, "stop_code": None,
-                                          "stop_vendor_code": None, "eligibility": "ready"}
-                        and original[1]["component_id"] == actual[1]["component_id"]
-                        and actual[1]["eligibility"] in ("ready", "recover")
-                        and (all(actual[1][key] == original[1][key] for key in fact_keys)
-                             or all(actual[1][key] is None for key in fact_keys))
-                    )
-                    if (owner_recovered and not cleared_owner) or (not owner_recovered and actual != original):
-                        record_activity(self.core, component_action_record(
-                            component_id, "enable", "refused", {
-                                "code": "component_recovery_confirmation_changed",
-                                "details": {"component_id": component_id, "action": "enable"},
-                            },
-                        ))
+                    try:
+                        cause = recover_one(component_id, recovered_owners)
+                    except _GroupStopped:
+                        self._group_members_not_done("enable", later, stopped=True)
                         return
-                    dispatched = {"snapshot_id": current["snapshot_id"], "confirmed": actual}
-                    before = next((s for s in self.component_model().component_states
-                                   if s["component_id"] == component_id), None)
-                    if before is None:
+                    if cause is not None:
+                        self._group_members_not_done(
+                            "enable", later, ended_by=component_id, cause=cause
+                        )
                         return
-                    previous = before.get("last_action")
-                    started = self._dispatch_recover_enable(component_id, dispatched)
-                    if previous is not None and previous.get("started_at_ns") == started:
-                        logger.warning("component_recovery_outcome_unknown", extra={"component_id": component_id})
-                        return
-                    # No limit of its own: the adapters bound the composite;
-                    # it ends at its `last_action`, a Stop, the component
-                    # leaving, the owner-stall fault or a failed read.
-                    for _ in self._execution_updates():
-                        state = next((s for s in self.component_model().component_states
-                                      if s["component_id"] == component_id), None)
-                        if state is None or self._last_stop_event_id() != last_stop_event_id:
-                            return
-                        result = state.get("last_action")
-                        if result and result.get("started_at_ns") == started and "action" not in state:
-                            if result.get("action") != "enable" or result.get("outcome") != "succeeded":
-                                return
-                            expected_phases = [
-                                (row["component_id"], "recover") for row in actual
-                                if row["eligibility"] == "recover"
-                            ] + [(component_id, "enable")]
-                            phases = result.get("phases")
-                            if (not isinstance(phases, list) or
-                                    [(p.get("component_id"), p.get("action")) for p in phases if isinstance(p, dict)] != expected_phases or
-                                    any(not isinstance(p, dict) or p.get("outcome") != "succeeded" for p in phases)):
-                                logger.warning("component_recovery_phases_invalid", extra={"component_id": component_id})
-                                return
-                            if (owner_id and actual[0]["component_id"] == owner_id
-                                    and actual[0]["eligibility"] == "recover"):
-                                recovered_owners.add(owner_id)
-                            break
-                        stalled = owner_stall(state)
-                        if stalled is not None:
-                            logger.warning("component_recovery_outcome_unknown", extra={
-                                "component_id": component_id, "error_code": stalled["code"]})
-                            return
             except HeadlessApiError as error:
-                logger.warning("component_recovery_group_refused", extra={"error_code": error.code})
+                # The execution host can't be read.
+                if not self._apply_scene_stop.is_set():
+                    self._group_members_not_done(
+                        "enable", selected[index:], ended_by=selected[index],
+                        cause=typed_members(error),
+                    )
             finally:
                 self._group_action_lock.release()
 
+        def not_done(component_id: str, outcome: str, error: dict[str, Any]) -> dict[str, Any]:
+            record_activity(self.core, with_caller(component_action_record(
+                component_id, "enable", outcome, error,
+            )))
+            return error
+
+        def recover_one(
+            component_id: str, recovered_owners: set[str]
+        ) -> dict[str, Any] | None:
+            """Recover and enable one member to its end: None when it
+            succeeded, else the error it ended with, recorded here or by the
+            host's finished action."""
+
+            confirmed = by_id[component_id]["recovery_preflight"]
+            try:
+                current = self.component_recovery_preflight(component_id)
+            except HeadlessApiError as error:
+                return not_done(component_id, "refused", typed_members(error))
+            actual = [{"component_id": row["component_id"],
+                       "cause_code": (row["cause"] or {}).get("code"),
+                       "vendor_code": (row["cause"] or {}).get("vendor_code"),
+                       "stop_code": (row.get("stop") or {}).get("code"),
+                       "stop_vendor_code": (row.get("stop") or {}).get("vendor_code"),
+                       "eligibility": row["eligibility"]} for row in current["components"]]
+            original = confirmed["confirmed"]
+            owner_id = owner_of.get(component_id)
+            owner_recovered = owner_id in recovered_owners if owner_id else False
+            fact_keys = ("cause_code", "vendor_code", "stop_code", "stop_vendor_code")
+            cleared_owner = (
+                len(original) == 2 and len(actual) == 2 and owner_recovered
+                and original[0]["component_id"] == owner_id
+                and actual[0] == {"component_id": owner_id, "cause_code": None,
+                                  "vendor_code": None, "stop_code": None,
+                                  "stop_vendor_code": None, "eligibility": "ready"}
+                and original[1]["component_id"] == actual[1]["component_id"]
+                and actual[1]["eligibility"] in ("ready", "recover")
+                and (all(actual[1][key] == original[1][key] for key in fact_keys)
+                     or all(actual[1][key] is None for key in fact_keys))
+            )
+            if (owner_recovered and not cleared_owner) or (not owner_recovered and actual != original):
+                return not_done(component_id, "refused", {
+                    "code": "component_recovery_confirmation_changed",
+                    "details": {"component_id": component_id, "action": "enable"},
+                })
+            dispatched = {"snapshot_id": current["snapshot_id"], "confirmed": actual}
+            gone = {"code": "component_not_found", "details": {"component_id": component_id}}
+            before = next((s for s in self.component_model().component_states
+                           if s["component_id"] == component_id), None)
+            if before is None:
+                return not_done(component_id, "refused", gone)
+            previous = before.get("last_action")
+            try:
+                started = self._dispatch_recover_enable(component_id, dispatched)
+            except HeadlessApiError as error:  # recorded at the dispatch
+                return typed_members(error)
+            if previous is not None and previous.get("started_at_ns") == started:
+                return not_done(component_id, "unknown", {"code": "component_action_outcome_unknown"})
+            # No limit of its own: the adapters bound the composite;
+            # it ends at its `last_action`, a Stop, the component
+            # leaving, the owner-stall fault or a failed read.
+            updates = self._execution_updates()
+            while True:
+                try:
+                    next(updates)
+                    state = next((s for s in self.component_model().component_states
+                                  if s["component_id"] == component_id), None)
+                    stopped = self._last_stop_event_id() != last_stop_event_id
+                except HeadlessApiError as error:
+                    if self._apply_scene_stop.is_set():
+                        raise
+                    return not_done(component_id, "unknown", typed_members(error))
+                if stopped:
+                    # Its own end is the host's: interrupted by the Stop.
+                    raise _GroupStopped
+                if state is None:
+                    return not_done(component_id, "unknown", gone)
+                result = state.get("last_action")
+                if result and result.get("started_at_ns") == started and "action" not in state:
+                    if result.get("action") != "enable" or result.get("outcome") != "succeeded":
+                        return result.get("error") or {"code": "component_action_outcome_unknown"}
+                    expected_phases = [
+                        (row["component_id"], "recover") for row in actual
+                        if row["eligibility"] == "recover"
+                    ] + [(component_id, "enable")]
+                    phases = result.get("phases")
+                    if (not isinstance(phases, list) or
+                            [(p.get("component_id"), p.get("action")) for p in phases if isinstance(p, dict)] != expected_phases or
+                            any(not isinstance(p, dict) or p.get("outcome") != "succeeded" for p in phases)):
+                        logger.warning("component_recovery_phases_invalid", extra={"component_id": component_id})
+                        return {"code": "component_action_outcome_unknown"}
+                    if (owner_id and actual[0]["component_id"] == owner_id
+                            and actual[0]["eligibility"] == "recover"):
+                        recovered_owners.add(owner_id)
+                    return None
+                stalled = owner_stall(state)
+                if stalled is not None:  # its alarm says so
+                    return dict(stalled)
+
         if not self._group_action_lock.acquire(blocking=False):
-            raise HeadlessApiError("component_action_in_progress", "A group action is still running; wait for it to finish")
-        Thread(target=run, name="component-recover-enable-group", daemon=True).start()
+            raise self._group_refused("component_recover_enable", "enable", selected, HeadlessApiError(
+                "component_action_in_progress",
+                "A group action is still running; wait for it to finish"))
+        # The thread records for the request that asked (its caller).
+        Thread(target=copy_context().run, args=(run,),
+               name="component-recover-enable-group", daemon=True).start()
         return {"action": "enable"}
 
     def _last_stop_event_id(self) -> Any:
@@ -1402,8 +1528,9 @@ class HeadlessService:
         that code (`wait_for_action`). A
         refusal or failure of one doesn't stop the rest (each result is that
         component's `last_action`), except: a Stop ends the group, and the
-        members of an owner whose `prepare` failed are skipped
-        (`owner_not_prepared`, logged).
+        members of an owner whose `prepare` failed are skipped. History keeps
+        one record per component the group didn't get to, with why
+        (`owner_not_prepared`, `component_action_interrupted_by_stop`).
         A group request while another group runs is refused
         (`component_action_in_progress`).
         """
@@ -1412,11 +1539,11 @@ class HeadlessService:
         order = group_action_order(states, action)
         unknown = sorted(set(component_ids) - set(order))
         if unknown:
-            raise HeadlessApiError(
+            raise self._group_refused("component_group_action", action, component_ids, HeadlessApiError(
                 "component_not_found",
                 f"component {unknown[0]} is not in the cell",
                 details={"component_id": unknown[0]},
-            )
+            ))
         selected = [component_id for component_id in order if component_id in component_ids]
         owner_of = {
             state["component_id"]: state["owner_id"] for state in states if "owner_id" in state
@@ -1452,7 +1579,6 @@ class HeadlessService:
                     and member not in selected
                 )
         last_stop_event_id = self._last_stop_event_id()
-        logger = logging.getLogger(__name__)
 
         def read_states() -> list[ComponentState]:
             return self.component_model().component_states
@@ -1465,47 +1591,51 @@ class HeadlessService:
 
         def run_group() -> None:
             failed_owners: set[str] = set()
-            for component_id, step_action in steps:
+
+            def stopped_before(index: int) -> None:
+                self._group_members_not_done(action, dict.fromkeys(
+                    component_id for component_id, step_action in steps[index:]
+                    if step_action == action and component_id in selected
+                ), stopped=True)
+
+            for index, (component_id, step_action) in enumerate(steps):
                 if self._apply_scene_stop.is_set():
                     return
                 if self._last_stop_event_id() != last_stop_event_id:
-                    logger.warning(
-                        "component_group_action_stopped",
-                        extra={"component_id": component_id, "action": step_action,
-                               "error_code": "component_action_interrupted_by_stop"},
-                    )
+                    stopped_before(index)
                     return
                 # A target whose own prepare failed isn't enabled either.
                 if component_id in failed_owners and step_action == action:
                     continue
                 if owner_of.get(component_id) in failed_owners:
-                    record_activity(self.core, component_action_record(
+                    record_activity(self.core, with_caller(component_action_record(
                         component_id, step_action, "refused",
                         {"code": "owner_not_prepared",
                          "details": {"component_id": component_id,
                                      "owner_id": owner_of[component_id],
                                      "action": step_action}},
-                    ))
+                    )))
                     continue
+                result = None
                 try:
                     self.component_action(component_id, step_action)
-                    result = wait_for_action(
-                        read_states,
-                        component_id,
-                        step_action,  # type: ignore[arg-type]
-                        previous[component_id],
-                        updates=self._execution_updates(),
-                    )
-                except HeadlessApiError as error:
-                    logger.warning(
-                        "component_group_action_step_refused",
-                        extra={
-                            "component_id": component_id,
-                            "action": step_action,
-                            "error_code": error.code,
-                        },
-                    )
-                    result = None
+                except HeadlessApiError:
+                    pass  # recorded there
+                else:
+                    try:
+                        result = wait_for_action(
+                            read_states,
+                            component_id,
+                            step_action,  # type: ignore[arg-type]
+                            previous[component_id],
+                            updates=self._execution_updates(),
+                        )
+                    except HeadlessApiError as error:
+                        if self._apply_scene_stop.is_set():
+                            return
+                        record_activity(self.core, with_caller(component_action_record(
+                            component_id, step_action, "unknown", typed_members(error),
+                        )))
                 if result is not None:
                     previous[component_id] = result
                 if result is not None and result.get("outcome") == "succeeded":
@@ -1513,15 +1643,18 @@ class HeadlessService:
                 if step_action in ("prepare", "recover"):
                     failed_owners.add(component_id)
                 error_code = (result or {}).get("error", {}).get("code")
-                if error_code == "component_action_interrupted_by_stop":
+                if error_code == INTERRUPTED_CODE:
+                    stopped_before(index + 1)
                     return
 
         if not self._group_action_lock.acquire(blocking=False):
-            raise HeadlessApiError(
+            raise self._group_refused("component_group_action", action, selected, HeadlessApiError(
                 "component_action_in_progress",
                 "A group action is still running; wait for it to finish",
-            )
-        Thread(target=run, name="component-group-action", daemon=True).start()
+            ))
+        # The thread records for the request that asked (its caller).
+        Thread(target=copy_context().run, args=(run,),
+               name="component-group-action", daemon=True).start()
         return {"action": action}
 
     def set_io_output(self, signal_id: str, value: bool | float) -> dict[str, Any]:
@@ -1647,7 +1780,13 @@ class HeadlessService:
         else:
             projections["program_cycle"] = program_cycle
         capture("applied_program", self.program_applied)
-        capture("applied_program_status", self.program_applied_status)
+        no_program = errors.get("applied_program")
+        if no_program is not None and no_program["code"] in _NO_APPLIED_PROGRAM:
+            # The same selection answers both: not asked twice per refresh.
+            projections["applied_program_status"] = None
+            errors["applied_program_status"] = dict(no_program)
+        else:
+            capture("applied_program_status", self.program_applied_status)
         capture("source_model", self.source_model)
         capture("execution_identity", self.execution_identity)
         capture("execution_targets", self.execution_targets)
@@ -2229,9 +2368,10 @@ class HeadlessService:
             if identity is not None:
                 self._record_initial_scene_failure(identity, error, dispatched=dispatched)
             # Each status read of a committed Apply wakes this again: one
-            # line per run of the same failure.
+            # line per run of the same failure. History has it where the
+            # Apply is known.
             failure = link_error_json(error)
-            if failure != self._scene_preparation_failure:
+            if identity is None and failure != self._scene_preparation_failure:
                 logging.getLogger(__name__).warning(
                     "Program scene preparation after committed Apply failed: %s: %s",
                     error.code,
@@ -2261,14 +2401,50 @@ class HeadlessService:
                 unknown = dispatched
                 # Last confirmed arrival wins. Rare reordered RPC
                 # replies can temporarily report an older outcome for this Apply.
-                self._initial_scene_failure = {
+                previous = self._initial_scene_failure
+                condition = self._initial_scene_failure = {
                     "identity": identity, "state": "unknown" if unknown else "failed",
                     # The typed error as carriers pass it: its cause one level deep.
                     "reason": error_members(typed_error(error)),
                 }
+            if previous != condition:
+                self._record_scene_preparation(condition["state"], condition["reason"], identity)
             self._notify_initial_scene()
         except (HeadlessApiError, ProgramRunnerClientError):
             return
+
+    def _record_scene_preparation(
+        self, outcome: str, error: Mapping[str, Any], apply: tuple[Any, ...] | None,
+        *, named: dict[str, str] | None = None, carrier: Any = None,
+    ) -> None:
+        """An Applied Program's scene that was not placed, or a Scene that was
+        not cleared: the Apply itself succeeded."""
+
+        self.command_history.finished("scene_preparation", outcome, error, {} if apply is None else {
+            "apply_id": apply[0], "apply_generation": apply[1],
+        }, named, carrier)
+
+    def _record_scene_clear(
+        self, result: Mapping[str, Any], apply: tuple[Any, ...] | None,
+        named: dict[str, str] | None = None,
+    ) -> None:
+        """A Scene clear's end, when objects may be left (`_scene_clear`'s
+        shape): its code, with the reason behind it as the cause."""
+
+        if result["state"] not in {"failed", "unknown", "partial"}:
+            return
+        reason = result["reason"]
+        details = reason["details"]
+        cause = details.get("cause") or {
+            "code": details.get("reason") or "scene_owner_unavailable", "producer": "headless_api",
+        }
+        self._record_scene_preparation(
+            "unknown" if result["state"] == "unknown" else "failed",
+            {"code": reason["code"], "cause": {
+                name: cause[name] for name in ("code", "reason", "producer", "external_text", "reference")
+                if cause.get(name) is not None
+            }}, apply, named=named,
+        )
 
     def _clear_initial_scene_failure(self, identity: tuple[int, int, str]) -> None:
         try:
@@ -2282,11 +2458,14 @@ class HeadlessService:
     def initial_scene_status(self) -> dict[str, Any]:
         # Independent of Runner availability. A new confirmed Apply supersedes the old condition.
         with self._apply_scene_completion_lock:
+            if self._initial_scene_failure is None:
+                # Nothing held: no read (this runs on every status refresh).
+                return {"initial_scene_failure": None}
             try:
                 identity = self._current_apply_identity()
             except (HeadlessApiError, ProgramRunnerClientError):
                 identity = None
-            if identity is not None and self._initial_scene_failure is not None and self._initial_scene_failure["identity"] != identity:
+            if identity is not None and self._initial_scene_failure["identity"] != identity:
                 self._initial_scene_failure = None
             condition = deepcopy(self._initial_scene_failure)
         if condition is not None:
@@ -2333,37 +2512,38 @@ class HeadlessService:
         with self._apply_scene_completion_lock:
             if not any(ends(key) for key in self._empty_scene_applies):
                 return  # Nothing to end: never waits for a clear in progress.
+        result = _EMPTY_APPLY_SUPERSEDED if error is None else self._empty_apply_failed(error)
         with self._empty_scene_execution_lock, self._apply_scene_completion_lock:
-            for key in sorted(self._empty_scene_applies):
-                if ends(key):
-                    self._end_empty_apply(
-                        key,
-                        _EMPTY_APPLY_SUPERSEDED if error is None
-                        else self._empty_apply_failed(error),
-                    )
+            ended = [key for key in sorted(self._empty_scene_applies) if ends(key)]
+            for key in ended:
+                self._end_empty_apply(key, result)
+        for key in ended:
+            self._record_scene_clear(result, key)
 
     def _clear_empty_applied(self, identity: tuple[int, int, str]) -> None:
         with self._empty_scene_execution_lock:
-            self._clear_empty_applied_once(identity)
+            result = self._clear_empty_applied_once(identity)
+        if result is not None:
+            self._record_scene_clear(result, identity)
 
-    def _clear_empty_applied_once(self, identity: tuple[int, int, str]) -> None:
+    def _clear_empty_applied_once(self, identity: tuple[int, int, str]) -> dict[str, Any] | None:
+        """The clear's end; None when this Apply has none to run."""
+
         with self._apply_scene_completion_lock:
             if identity[:2] not in self._empty_scene_applies or self._apply_scene_attempted == identity:
-                return
+                return None
             try:
                 current = self.committed_scenario_activation()
                 current_identity = (current["apply_id"], current["apply_generation"],
                                     current["record_digest"])
             except Exception as error:
-                logging.getLogger(__name__).warning(
-                    "Cannot confirm committed Apply for Scene clear: %s", error
-                )
-                self._end_empty_apply(identity[:2], self._empty_apply_failed(error))
-                return
+                result = self._empty_apply_failed(error)
+                self._end_empty_apply(identity[:2], result)
+                return result
             self._empty_scene_applies.discard(identity[:2])
             if current_identity != identity:
                 self._end_empty_apply(identity[:2], _EMPTY_APPLY_SUPERSEDED)
-                return
+                return None
             self._apply_scene_attempted = identity
             self._scene_clear = {"apply_id": identity[0], "apply_generation": identity[1],
                                  "state": "pending", "remaining": None, "reason": None}
@@ -2389,10 +2569,8 @@ class HeadlessService:
                 self._await_runner_scene_publication(disconnects)
                 result = self._scene_clear_result(response, identity[2])
         except Exception as error:
-            refused_before_effect = isinstance(error, ProgramRunnerClientError) and error.code in {
-                "authoring_not_ready", "program_run_applied_selection_stale",
-                "execution_control_ingress_busy",
-            }
+            refused_before_effect = (isinstance(error, ProgramRunnerClientError)
+                                     and error.code in _SCENE_REFUSED_BEFORE_EFFECT)
             unknown = sent and not refused_before_effect
             result = {"state": "unknown" if unknown else "failed", "remaining": None,
                       "reason": {"code": "scene_clear_unknown" if unknown else "scene_clear_failed",
@@ -2403,6 +2581,7 @@ class HeadlessService:
                 and (self._scene_clear["apply_id"], self._scene_clear["apply_generation"]) == identity[:2]
                 and self._scene_clear["state"] == "pending"):
                 self._scene_clear.update(result)
+        return result
 
     @staticmethod
     def _scene_clear_result(response: dict[str, Any], expected_digest: str | None) -> dict[str, Any]:
@@ -2477,10 +2656,8 @@ class HeadlessService:
                 self._await_runner_scene_publication(disconnects)
                 result = self._scene_clear_result(response, None)
             except Exception as error:
-                refused_before_effect = isinstance(error, ProgramRunnerClientError) and error.code in {
-                    "authoring_not_ready", "program_run_applied_selection_stale",
-                    "execution_control_ingress_busy",
-                }
+                refused_before_effect = (isinstance(error, ProgramRunnerClientError)
+                                         and error.code in _SCENE_REFUSED_BEFORE_EFFECT)
                 unknown = sent and not refused_before_effect
                 result = {"state": "unknown" if unknown else "failed", "remaining": None,
                           "reason": {"code": "scene_clear_unknown" if unknown else "scene_clear_failed",
@@ -2488,7 +2665,11 @@ class HeadlessService:
                                      "details": {"reason": getattr(error, "code", "scene_owner_unavailable")}}}
             with self._apply_scene_completion_lock:
                 self._scene_clear.update(result)
-                return {"scene_clear": deepcopy(self._scene_clear)}
+                answer = {"scene_clear": deepcopy(self._scene_clear)}
+        self._record_scene_clear(result, None, caller(
+            request_key=request.request_key, source_label=request.source_label,
+        ))
+        return answer
 
     def follow_committed_apply(self, apply_id: int, apply_generation: int) -> None:
         """Wake the Program runner for an Apply observed committed through a
@@ -2811,6 +2992,23 @@ class HeadlessService:
     ) -> dict[str, Any]:
         if request.clear_empty_scene and request.expected_applied_record_digest is None:
             return self._clear_current_empty_scene(request)
+        if on_dispatch is not None:
+            return self._prepare_applied_scene(request, on_dispatch)
+        try:
+            return self._prepare_applied_scene(request, None)
+        except HeadlessApiError as error:
+            # Asked for by a caller; the placement after an Apply is recorded
+            # where it ends (`_record_initial_scene_failure`).
+            self._record_scene_preparation(
+                "refused" if error.code in _SCENE_REFUSED_BEFORE_EFFECT else "failed",
+                typed_members(error), None, carrier=error,
+                named=caller(request_key=request.request_key, source_label=request.source_label),
+            )
+            raise
+
+    def _prepare_applied_scene(
+        self, request: ProgramScenePreparationRequest, on_dispatch: Callable[[], None] | None
+    ) -> dict[str, Any]:
         applied = self.program_applied()
         source = applied.get("source")
         if (
@@ -3222,6 +3420,7 @@ class HeadlessService:
         facts = {
             "action": action,
             "key": getattr(request, "key", None),
+            "value": value_text(request.value) if action == "set" else None,
             "program_run_id": getattr(request, "program_run_id", None),
         }
         try:
@@ -3235,6 +3434,8 @@ class HeadlessService:
                 "persistent_value_write", "refused", typed_members(error), facts, named, error
             )
             raise
+        if recorded_by_runner(reply.get("command")):
+            return reply
         outcome, error = runner_reply_outcome(reply)
         self.command_history.finished("persistent_value_write", outcome, error, facts, named)
         return reply
@@ -3717,6 +3918,25 @@ class HeadlessService:
 
         return self.core.record_client_incident(**kwargs)
 
+    def record_command_outcome(self, request: CommandOutcomeRequest) -> dict[str, Any]:
+        return {"recorded": self.command_history.finished(
+            request.command, request.outcome,
+            None if request.error is None else request.error.model_dump(
+                mode="json", exclude_none=True),
+            request.facts.model_dump(mode="json", exclude_none=True),
+            caller(),
+        )}
+
+    def record_request_rejections(self, request: RequestRejectionsRequest) -> dict[str, Any]:
+        return self.core.record_request_rejections(
+            source=request.source,
+            window_start_ns=int(request.window_start_ns),
+            window_end_ns=int(request.window_end_ns),
+            count=request.count,
+            first_rejection={"producer": "composer", **request.first_rejection.model_dump(
+                mode="json", exclude_none=True)},
+        )
+
     def record_program_reset_outcome(
         self, request: ProgramResetOutcomeRequest
     ) -> dict[str, Any]:
@@ -3948,10 +4168,10 @@ class HeadlessService:
                     try:
                         self._program_runner()
                     except HeadlessApiError as error:
+                        result = self._empty_apply_failed(error)
                         with self._empty_scene_execution_lock, self._apply_scene_completion_lock:
-                            self._end_empty_apply(
-                                (apply_id, apply_generation), self._empty_apply_failed(error)
-                            )
+                            self._end_empty_apply((apply_id, apply_generation), result)
+                        self._record_scene_clear(result, (apply_id, apply_generation))
             else:
                 if empty:
                     with self._apply_scene_completion_lock:
@@ -3970,14 +4190,48 @@ class HeadlessService:
         apply_generation: int,
         request_context: ManagerApplyAcknowledgementContext,
     ) -> dict[str, Any]:
-        return self.manager.acknowledge_apply(
-            apply_id, apply_generation, request_context
+        return self._recorded_manager_command(
+            "apply_acknowledge",
+            lambda: self.manager.acknowledge_apply(apply_id, apply_generation, request_context),
+            request_context, apply_id, apply_generation,
         )
 
     def manager_apply_release_for_new(
         self, request_context: ManagerApplyAcknowledgementContext
     ) -> dict[str, Any]:
-        return self.manager.release_failed_apply_for_new(request_context)
+        return self._recorded_manager_command(
+            "apply_release_for_new",
+            lambda: self.manager.release_failed_apply_for_new(request_context),
+            request_context,
+        )
+
+    def _recorded_manager_command(
+        self, command: str, call: Callable[[], dict[str, Any]],
+        request_context: ManagerApplyAcknowledgementContext,
+        apply_id: int | None = None, apply_generation: int | None = None,
+    ) -> dict[str, Any]:
+        """One operator decision about a failed Apply, with its answer. A New
+        that found no Apply to release decided nothing."""
+
+        named = caller(request_key=request_context.request_key,
+                       source_label=request_context.source_label)
+        facts = {"apply_id": apply_id, "apply_generation": apply_generation}
+        try:
+            response = call()
+        except HeadlessApiError as error:
+            self.command_history.finished(
+                command, "refused", typed_members(error), facts, named, error)
+            raise
+        if response.get("ok") is not True:
+            self.command_history.finished(command, "refused", response.get("error"), facts, named)
+        elif command != "apply_release_for_new":
+            self.command_history.finished(command, "succeeded", None, facts, named)
+        elif isinstance(released := response.get("released"), dict):
+            self.command_history.finished(command, "succeeded", None, {
+                "apply_id": released.get("apply_id"),
+                "apply_generation": released.get("apply_generation"),
+            }, named)
+        return response
 
     def scene_commit(
         self,

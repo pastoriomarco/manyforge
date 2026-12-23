@@ -10,6 +10,7 @@ their status. A lost connection answers ``{"code": "handeye_unavailable"}``.
 from __future__ import annotations
 
 from collections.abc import Callable
+import json
 from typing import Annotated
 
 import httpx
@@ -19,6 +20,7 @@ from pydantic import BaseModel, ConfigDict
 
 from manyforge_handeye.models import ProgramRequest, RunLinkRequest, SessionRequest, SolveRequest
 from manyforge_headless_api.client import HeadlessClientError, HeadlessHttpClient
+from .command_records import CommandRecords
 from .authoring_admission import headless_client_http_exception
 from manyforge_headless_api.internal_http import INTERNAL_HTTP_CLIENT_LIMITS
 
@@ -52,8 +54,25 @@ def handeye_endpoint(owner: HeadlessHttpClient | None) -> str | None:
                  if entry["role_id"] == "handeye"), None)
 
 
-def create_handeye_router(endpoint: Callable[[], str | None], client: httpx.Client) -> APIRouter:
+def create_handeye_router(
+    endpoint: Callable[[], str | None], client: httpx.Client,
+    records: CommandRecords | None = None,
+) -> APIRouter:
+    """``records``: a refused start of a calibration or of its solve goes to
+    History; the solve's end is the container's own record."""
+
     router = APIRouter(prefix="/api/handeye")
+
+    def recorded(command: str, response: Response, **facts: str) -> Response:
+        if records is not None and response.status_code >= 400:
+            try:
+                error = json.loads(bytes(response.body))
+            except ValueError:
+                error = None
+            records.command(command, "refused", {
+                "producer": "handeye", **(error if isinstance(error, dict) else {}),
+            }, **facts)
+        return response
 
     def forward(method: str, path: str, body: BaseModel | None = None) -> Response:
         base = endpoint()
@@ -75,7 +94,7 @@ def create_handeye_router(endpoint: Callable[[], str | None], client: httpx.Clie
 
     @router.post("/sessions")
     def create(body: SessionRequest) -> Response:
-        return forward("POST", "/sessions", body)
+        return recorded("handeye_start", forward("POST", "/sessions", body))
 
     @router.get("/sessions/{session_id}")
     def status(session_id: SessionId) -> Response:
@@ -107,7 +126,10 @@ def create_handeye_router(endpoint: Callable[[], str | None], client: httpx.Clie
 
     @router.post("/sessions/{session_id}/solve")
     def solve(session_id: SessionId, body: SolveRequest) -> Response:
-        return forward("POST", f"/sessions/{session_id}/solve", body)
+        return recorded(
+            "handeye_solve", forward("POST", f"/sessions/{session_id}/solve", body),
+            session_id=session_id, method=body.method,
+        )
 
     @router.get("/sessions/{session_id}/result")
     def result(session_id: SessionId) -> Response:

@@ -722,7 +722,7 @@ const BLEND_REASON_CODES = new Set<ProgramBlendReasonCode>([
   'scene_changed_before_send', 'collision_monitoring_changed_before_send',
   'send_window_missed', 'controller_state_unconfirmed',
   'motion_changed_before_send', 'send_refused', 'preparation_not_started',
-  'goal_moved_before_send',
+  'goal_moved_before_send', 'preparation_failed',
 ]);
 
 const NODE_TIMINGS = new Set<ProgramNodeTiming>([

@@ -115,9 +115,12 @@ def prepare_session(root: Path, session_id: str, *, lock_fd: int,
     is checked (run_session.DiskBelowFloor), before anything is written.
     ``disk_limits`` come from the site settings file (default: the defaults).
     """
-    run_session.prepare_disk(_safe_path(root), lock_fd, disk_limits or run_session.DiskLimits())
+    removed = run_session.RemovedFiles()
+    run_session.prepare_disk(_safe_path(root), lock_fd, disk_limits or run_session.DiskLimits(),
+                             removed=removed)
     return run_session.prepare_session(root, session_id, lock_fd=lock_fd, stable_entries=STABLE_ENTRIES,
-                            process_boundary=process_boundary, locked_identity=locked_identity)
+                            process_boundary=process_boundary, locked_identity=locked_identity,
+                            removed=removed)
 
 
 def _docker_boundary_stopped(root: Path, marker: dict, *, docker_state: dict) -> None:
@@ -288,9 +291,10 @@ class Session:
             os.close(descriptor)
             raise
 
-    def stopped(self, *, verified: bool, manager_returncode: int | None = None) -> None:
+    def stopped(self, *, verified: bool, manager_returncode: int | None = None,
+                failure: dict | None = None, removed: run_session.RemovedFiles | None = None) -> None:
         record_stopped(self.root, self.fd, self.marker, verified=verified,
-                       manager_returncode=manager_returncode)
+                       manager_returncode=manager_returncode, failure=failure, removed=removed)
 
     def close(self) -> None:
         os.close(self.fd)

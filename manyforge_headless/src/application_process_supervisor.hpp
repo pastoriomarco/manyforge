@@ -136,6 +136,10 @@ public:
   [[nodiscard]] bool StopAll(int forced_fd, const std::function<void()> &forced,
                              std::optional<manyforge::core::ApplicationRole> keep =
                                  std::nullopt) noexcept;
+  /// The processes StopAll killed since the last call.
+  [[nodiscard]] std::vector<std::pair<manyforge::core::ApplicationRole, pid_t>> TakeKilled() {
+    return std::exchange(killed_, {});
+  }
   /// A child of `role` was launched and is not reaped yet.
   [[nodiscard]] bool IsRunning(manyforge::core::ApplicationRole role) const noexcept;
   /// The list names a child of `role` (whether or not it runs).
@@ -165,6 +169,7 @@ private:
   /// Exits of `keep` children reaped during a StopAll, handed out by
   /// PollExit first (their pidfd would otherwise keep the set readable).
   std::vector<ApplicationProcessExit> reaped_exits_;
+  std::vector<std::pair<manyforge::core::ApplicationRole, pid_t>> killed_;
   /// The epoll set of the running children's pidfds.
   int exits_{-1};
   bool after_baseline_started_{};

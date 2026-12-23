@@ -25,6 +25,7 @@
 #include <manyforge_core/collision/collision_policy_evaluator.hpp>
 #include <manyforge_core/detail/qualification_timing.hpp>
 #include <manyforge_core/types/typed_error.hpp>
+#include <manyforge_roboplan/host_error_report.hpp>
 #include <manyforge_roboplan/process_contained_candidate_client.hpp>
 #include "child_spawn_thread.hpp"
 #include <map>
@@ -672,6 +673,8 @@ struct WorkerProcess final {
   UniqueFd socket;
   std::shared_ptr<ProcessSignalHandle> signal;
   bool reaped{false};
+  /// Its wait status, once reaped by this client.
+  std::optional<int> status{};
 };
 
 [[nodiscard]] UniqueFd open_pidfd(pid_t pid) {
@@ -1453,6 +1456,8 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
     }
     if (result == worker->pid || (result < 0 && errno == ECHILD)) {
       worker->reaped = true;
+      if (result == worker->pid) worker->status = status;
+      report_worker_exit("idle");
       worker.reset();
       return false;
     }
@@ -1461,6 +1466,26 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
       return false;
     }
     return true;
+  }
+
+  /// History's record of a worker that ended without being asked to: how it
+  /// ended (signal 9 is this client's kill of one that failed its request, or
+  /// the kernel's), at which `stage` of its life, and the refusal it gave.
+  void report_worker_exit(const std::string_view stage,
+                          std::optional<core::ErrorDTO> refusal = std::nullopt) noexcept {
+    link::ErrorDetailsHostEventT details;
+    details.component_id = binding.controllable_component_id.value();
+    details.stage = std::string(stage);
+    details.pid = worker->pid;
+    if (worker->status && WIFEXITED(*worker->status))
+      details.exit_status = WEXITSTATUS(*worker->status);
+    if (worker->status && WIFSIGNALED(*worker->status)) {
+      details.signal = WTERMSIG(*worker->status);
+      details.core_dumped = WCOREDUMP(*worker->status) != 0;
+    }
+    RecordHostCondition("planner_worker:" + binding.controllable_component_id.value(),
+                    core::MakeError("planner_worker_exited", std::move(details)),
+                    core::LogSeverity::kError, std::move(refusal));
   }
 
   void start_worker(const std::shared_ptr<ActiveRequest> &request,
@@ -1657,7 +1682,7 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
       channel->deliver(latest_map);
     } catch (...) {
       if (worker.has_value()) {
-        terminate_worker();
+        terminate_worker("start");
       } else {
         static_cast<void>(::kill(child, SIGKILL));
         while (::waitpid(child, nullptr, 0) < 0 && errno == EINTR) {
@@ -1672,9 +1697,11 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
       return;
     }
     for (;;) {
-      const auto result = ::waitpid(worker->pid, nullptr, WNOHANG);
+      int status = 0;
+      const auto result = ::waitpid(worker->pid, &status, WNOHANG);
       if (result == worker->pid || (result < 0 && errno == ECHILD)) {
         worker->reaped = true;
+        if (result == worker->pid) worker->status = status;
         return;
       }
       if (result < 0 && errno != EINTR) {
@@ -1687,13 +1714,15 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
     }
   }
 
-  void terminate_worker() noexcept {
+  void terminate_worker(const std::string_view stage,
+                        std::optional<core::ErrorDTO> refusal = std::nullopt) noexcept {
     map_channel.store(nullptr);
     if (!worker.has_value()) {
       return;
     }
     worker->signal->kill();
     reap_until(Clock::now() + config.shutdown_timeout);
+    report_worker_exit(stage, std::move(refusal));
     worker.reset();
   }
 
@@ -1710,8 +1739,10 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
     } catch (...) {
     }
     if (worker.has_value() && !worker->reaped) {
-      terminate_worker();
+      terminate_worker("shutdown");
     } else {
+      if (worker.has_value() && worker->status && *worker->status != 0)
+        report_worker_exit("shutdown");
       worker.reset();
     }
   }
@@ -1960,7 +1991,7 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
         timing.outcome = timing.outcome == 2 ? 3 : timing.outcome == 1 ? 4 : 5;
 #endif
       if (!worker_idle) {
-        terminate_worker();
+        terminate_worker("request", diagnosed);
       }
       return core::Result<Value>::Err(std::move(diagnosed));
     } catch (...) {
@@ -1968,7 +1999,7 @@ struct ProcessContainedRoboPlanCandidateClient::Impl final {
       timing.outcome = worker_idle ? 7 : 6;
 #endif
       if (!worker_idle) {
-        terminate_worker();
+        terminate_worker("request");
       }
       return core::Result<Value>::Err(core::MakeError(
           ik ? core::ErrorCode::kIkFailed : core::ErrorCode::kPlanningFailed,

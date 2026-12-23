@@ -1,4 +1,3 @@
-#include <cstdio>
 #include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_core/io_rule_stop_response.hpp>
 #include "resource_addressed_execution_kernel_internal.hpp"
@@ -664,10 +663,9 @@ Result<void> ResourceAddressedExecutionKernel::update_io_anomalies(
     (void)notify_io_rule_evidence_processing(*service);
   }
   if (!result.ok()) {
-    // Outside every lock: the typed error names the component; the contained
-    // fault carries its code (one per runtime, repeats only count).
-    (void)std::fprintf(stderr, "manyforge_io_anomaly_feed_failure %s\n", ErrorJson(result.error()).c_str());
-    ContainInternalFault(result.error().code);
+    // Outside every lock: the contained fault keeps the typed error, which
+    // names the component (one per runtime, repeats only count).
+    ContainInternalFault(result.error());
   }
   return result;
 }

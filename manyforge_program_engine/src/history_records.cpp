@@ -25,6 +25,8 @@ constexpr std::size_t kMaximumIdentityBytes = 256U;
 /// A Program key: the longest system key active_tcp/<id>/<id> (p4.fbs
 /// P4RunTextValueSize.key).
 constexpr std::size_t kProgramKeyBytes = 268U;
+/// A command record's list of keys (p4.fbs P4CommandFinished.keys).
+constexpr std::size_t kKeyListBytes = 1024U;
 
 [[nodiscard]] bool Identity(const std::string_view text) {
   return !text.empty() && text.size() <= kMaximumIdentityBytes && content_identity::is_utf8_nfc(text);
@@ -320,6 +322,29 @@ std::optional<std::string> ResetOutcomeRefusal(const ResetOutcomeFacts &facts) {
     return std::string("the Reset outcome's error code is empty or oversized");
   if (facts.program_run_id.has_value() && !RunNumber(*facts.program_run_id))
     return std::string("the Reset outcome's run number is out of range");
+  return std::nullopt;
+}
+
+void AppendKey(std::string &text, const std::string_view key) {
+  const std::size_t separator = text.empty() ? 0U : 2U;
+  if (text.size() + separator + key.size() > kKeyListBytes)
+    return;
+  if (separator != 0U)
+    text += ", ";
+  text += key;
+}
+
+std::optional<std::string> CommandFinishedRefusal(const CommandFinishedFacts &facts) {
+  if (!Identity(facts.command))
+    return std::string("the command's name is empty, oversized or not NFC");
+  if (facts.error.has_value() != (facts.outcome != lk::P4ResetOutcome::succeeded))
+    return std::string("a command carries its error exactly when it did not succeed");
+  if (facts.error.has_value() && !ErrorCode(*facts.error))
+    return std::string("the command's error code is empty or oversized");
+  if (facts.program_run_id.has_value() && !RunNumber(*facts.program_run_id))
+    return std::string("the command's run number is out of range");
+  if (facts.repeat_count == 0U || !SafeCount(facts.repeat_count))
+    return std::string("the command's repeat count is out of range");
   return std::nullopt;
 }
 
@@ -700,6 +725,8 @@ std::span<const std::uint8_t> HistoryEncoder::Batch(const std::string_view appli
         facts->rule_id = finished->rule_id;
         facts->component_id = finished->component_id;
         facts->node_instance_id = finished->node_instance_id;
+        facts->late_ticks = finished->late_ticks;
+        facts->longest_tick_ms = finished->longest_tick_ms;
         row.facts = {lk::P4RunEventFacts::program_run_finished, facts};
       } else if (const auto *miss = std::get_if<BlendMissFacts>(&event.facts)) {
         auto *facts = b.arena.Make<lk::P4BlendNotPossibleIn>(1U);
@@ -844,7 +871,37 @@ std::span<const std::uint8_t> HistoryEncoder::ResetOutcome(const ResetOutcomeFac
     record->reset = reset;
     if (facts.error.has_value())
       record->error = Storage::Error(b, encoder_, *facts.error);
+    record->request_key = facts.request_key;
+    record->source_label = facts.source_label;
     return Finish(lk::P4Record::reset_outcome, record);
+  } catch (const std::exception &) {
+    return {};
+  }
+}
+
+std::span<const std::uint8_t> HistoryEncoder::CommandFinished(const CommandFinishedFacts &facts) {
+  Storage &s = *storage_;
+  encoder_.Begin();
+  s.Reset();
+  Build b(s.arena);
+  try {
+    auto *record = b.arena.Make<lk::P4CommandFinishedIn>(1U);
+    record->command = facts.command;
+    record->outcome = facts.outcome;
+    if (facts.error.has_value())
+      record->error = Storage::Error(b, encoder_, *facts.error);
+    record->request_key = facts.request_key;
+    record->source_label = facts.source_label;
+    record->program_run_id = facts.program_run_id;
+    record->node_instance_id = facts.node_instance_id;
+    record->key = facts.key;
+    record->keys = facts.keys;
+    record->key_count = facts.key_count;
+    record->reason = facts.reason;
+    record->failed_writes = facts.failed_writes;
+    record->repeat_count = facts.repeat_count;
+    record->duration_ms = facts.duration_ms;
+    return Finish(lk::P4Record::command_finished, record);
   } catch (const std::exception &) {
     return {};
   }
@@ -1076,6 +1133,31 @@ void HistoryRecorder::FlushDueCounts() {
   for (auto &[run, records] : runs_)
     if (records.deadline.has_value() && *records.deadline <= now)
       WriteCounts(TakeCounts(run, records, "period", now, utc_()));
+  std::erase_if(episodes_, [&](CommandEpisode &episode) {
+    if (episode.last_ns + kHistoryEpisodeQuiet > now)
+      return false;
+    EndEpisode(episode);
+    return true;
+  });
+  if (next_loss_report_.has_value() && *next_loss_report_ <= now) {
+    next_loss_report_.reset();
+    if (refused_unreported_ != 0U) {
+      records_.CountLost(std::exchange(refused_unreported_, 0U));
+      next_loss_report_ = now + kHistoryEpisodeQuiet;
+    }
+  }
+}
+
+void HistoryRecorder::Finish() {
+  for (auto &[run, records] : runs_)
+    if (!records.ran.empty())
+      WriteCounts(TakeCounts(run, records, "period", clock_.Now(), utc_()));
+  for (CommandEpisode &episode : episodes_)
+    EndEpisode(episode);
+  episodes_.clear();
+  next_loss_report_.reset();
+  if (refused_unreported_ != 0U)
+    records_.CountLost(std::exchange(refused_unreported_, 0U));
 }
 
 std::optional<Nanoseconds> HistoryRecorder::Deadline() const {
@@ -1085,6 +1167,14 @@ std::optional<Nanoseconds> HistoryRecorder::Deadline() const {
     if (records.deadline.has_value() && (!earliest.has_value() || *records.deadline < *earliest))
       earliest = records.deadline;
   }
+  const auto due = [&earliest](const Nanoseconds at) {
+    if (!earliest.has_value() || at < *earliest)
+      earliest = at;
+  };
+  for (const auto &episode : episodes_)
+    due(episode.last_ns + kHistoryEpisodeQuiet);
+  if (next_loss_report_.has_value())
+    due(*next_loss_report_);
   return earliest;
 }
 
@@ -1183,8 +1273,9 @@ void HistoryRecorder::BlendNotPossible(const NodeAttempt &attempt, const link::P
                                        std::optional<link::ErrorDetailsPlanningFailureJoinFailure> join_failure,
                                        std::optional<std::string> reason_node,
                                        std::optional<link::ErrorReason> error_reason,
-                                       const BlendCheckFacts &check) {
+                                       const BlendCheckFacts &check, std::optional<TypedError> error) {
   RunEventFacts entry;
+  entry.error = std::move(error);
   entry.program_run_id = attempt.program_run_id;
   entry.outcome = link::P4RunEventOutcome::recorded;
   // The motion itself is the record's node; a reason naming it is no second node.
@@ -1215,6 +1306,56 @@ void HistoryRecorder::ResetOutcome(const ResetOutcomeFacts &facts) {
   records_.SubmitRecord(frame);
 }
 
+void HistoryRecorder::CommandFinished(const CommandFinishedFacts &facts) {
+  if (auto why = CommandFinishedRefusal(facts)) {
+    Refused("command end", *why);
+    return;
+  }
+  const auto frame = encoder_.CommandFinished(facts);
+  if (frame.empty()) {
+    Refused("command end", "the command's end cannot be encoded");
+    return;
+  }
+  records_.SubmitRecord(frame);
+}
+
+void HistoryRecorder::CommandFailed(CommandFinishedFacts facts) {
+  const Nanoseconds now = clock_.Now();
+  const auto same = [&facts](const CommandEpisode &episode) {
+    const CommandFinishedFacts &kept = episode.facts;
+    return kept.command == facts.command && kept.outcome == facts.outcome && kept.source_label == facts.source_label &&
+           kept.error.has_value() == facts.error.has_value() &&
+           (!facts.error.has_value() ||
+            (kept.error->code() == facts.error->code() && kept.error->reason() == facts.error->reason()));
+  };
+  const auto found = std::find_if(episodes_.begin(), episodes_.end(), same);
+  if (found != episodes_.end() && found->last_ns + kHistoryEpisodeQuiet > now) {
+    facts.repeat_count = found->facts.repeat_count + 1U;
+    found->facts = std::move(facts);
+    found->last_ns = now;
+    return;
+  }
+  if (found != episodes_.end()) {
+    EndEpisode(*found);
+    episodes_.erase(found);
+  } else if (episodes_.size() >= kMaximumCommandEpisodes) {
+    const auto oldest = std::min_element(episodes_.begin(), episodes_.end(),
+                                         [](const auto &a, const auto &b) { return a.last_ns < b.last_ns; });
+    EndEpisode(*oldest);
+    episodes_.erase(oldest);
+  }
+  CommandFinished(facts);
+  facts.repeat_count = 0U;
+  episodes_.push_back(CommandEpisode{std::move(facts), now, now});
+}
+
+void HistoryRecorder::EndEpisode(CommandEpisode &episode) {
+  if (episode.facts.repeat_count == 0U)
+    return;
+  episode.facts.duration_ms = static_cast<double>(episode.last_ns - episode.first_ns) / 1e6;
+  CommandFinished(episode.facts);
+}
+
 void HistoryRecorder::ForgetRun(const RunId run) {
   FlushCounts(run, "run_end");
   runs_.erase(run);
@@ -1229,6 +1370,12 @@ void HistoryRecorder::Refused(const std::string_view what, const std::string &wh
   ++refused_;
   log_.Warning({}, "Program History " + std::string(what) + " dropped (refused_count=" + std::to_string(refused_) +
                        "): " + why);
+  // The first at once, later ones together (FlushDueCounts).
+  ++refused_unreported_;
+  if (next_loss_report_.has_value())
+    return;
+  records_.CountLost(std::exchange(refused_unreported_, 0U));
+  next_loss_report_ = clock_.Now() + kHistoryEpisodeQuiet;
 }
 
 }  // namespace manyforge::program_engine

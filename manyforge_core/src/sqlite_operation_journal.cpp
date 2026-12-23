@@ -46,7 +46,8 @@ namespace manyforge::core {
   "'stop_event_completed',"                                                 \
   "'runtime_scale_accepted','operation_prepared',"                          \
   "'state_observed','interrupt_rule_state_changed',"                        \
-  "'active_tcp_changed','io_anomaly_recorded','data_exchange_finished')"
+  "'active_tcp_changed','io_anomaly_recorded','data_exchange_finished',"     \
+  "'cell_latch_changed')"
 
 namespace {
 
@@ -1297,6 +1298,7 @@ void AddExecutionScope(CanonicalValue::Object& row,
       row.emplace_back("planning_attempt_index",
                        Number(*diagnostic.planning_attempt_index));
     }
+    if (diagnostic.replan_error) row.emplace_back("replan_error", ErrorValue(diagnostic.replan_error));
     rows.emplace_back(std::move(row));
   }
   return CanonicalValue(std::move(rows));
@@ -1978,6 +1980,7 @@ class SqliteOperationJournal::Impl final {
   std::uint64_t WriteActiveTcpChanged(const ActiveTcpChangeDTO& change);
   std::uint64_t WriteIoAnomalyRecorded(const JournalIoAnomalyRecorded& record);
   std::uint64_t WriteDataExchangeCompleted(const JournalDataExchangeCompleted& completed);
+  std::uint64_t WriteCellLatchChanged(const JournalCellLatchChanged& change);
   std::uint64_t WriteCellClaimAcquired(const CellAdmissionClaimDTO& claim);
   std::uint64_t WriteCellClaimReleased(const JournalCellClaimReleased& released);
 
@@ -2202,7 +2205,7 @@ void SqliteOperationJournal::Impl::CompactDelivered(const std::int64_t through) 
   // across a change to the rows it visits.
   for (const std::string_view kind :
        {"interrupt_rule_state_changed", "active_tcp_changed", "io_anomaly_recorded",
-        "data_exchange_finished"}) {
+        "data_exchange_finished", "cell_latch_changed"}) {
     Statement compact(database_,
         "DELETE FROM journal_records WHERE record_kind=?1 AND sequence<=?2 "
         "AND EXISTS (SELECT 1 FROM journal_records WHERE sequence>?4 AND sequence<=?2 AND record_kind=?1) "
@@ -2452,6 +2455,8 @@ void SqliteOperationJournal::Impl::WriteRecord(const JournalRecord& record) {
           WriteIoAnomalyRecorded(payload);
         } else if constexpr (std::is_same_v<Payload, JournalDataExchangeCompleted>) {
           WriteDataExchangeCompleted(payload);
+        } else if constexpr (std::is_same_v<Payload, JournalCellLatchChanged>) {
+          WriteCellLatchChanged(payload);
         } else {
           static_assert(std::is_same_v<Payload, JournalCellClaimReleased>);
           WriteCellClaimReleased(payload);
@@ -2676,6 +2681,33 @@ std::uint64_t SqliteOperationJournal::Impl::WriteIoAnomalyRecorded(
       {"error", ErrorValue(record.error)}}));
   Require(payload.size() <= kMaximumRecordJsonBytes, "operation_journal_record_too_large");
   return AppendEvent("io_anomaly_recorded", record.occurred_at_ns, payload);
+}
+
+std::uint64_t SqliteOperationJournal::Impl::WriteCellLatchChanged(
+    const JournalCellLatchChanged& change) {
+  Require(!change.causes.empty() && change.occurred_at_ns >= 0 &&
+              change.latched == !change.duration_ns.has_value() &&
+              change.duration_ns.value_or(0) >= 0,
+          "operation_journal_record_invalid");
+  CanonicalValue::Array causes;
+  causes.reserve(change.causes.size());
+  for (const auto& cause : change.causes)
+    causes.emplace_back(CanonicalValue::Object{
+        {"component_id", CanonicalValue(cause.component_id)},
+        {"kind", CanonicalValue(std::string(to_string(cause.kind)))},
+        {"code", OptionalText(cause.code)}});
+  CanonicalValue::Object row{
+      {"api_version", CanonicalValue("manyforge.cell_latch_changed.v1")},
+      {"latched", CanonicalValue(change.latched)},
+      {"causes", CanonicalValue(std::move(causes))},
+      {"duration_ns", change.duration_ns
+                          ? content_identity::nonnegative_int64_value(*change.duration_ns)
+                          : CanonicalValue(nullptr)}};
+  if (change.more_causes != 0U)
+    row.emplace_back("more_causes", content_identity::nonnegative_int64_value(change.more_causes));
+  const auto payload = content_identity::canonical_json(CanonicalValue(std::move(row)));
+  Require(payload.size() <= kMaximumRecordJsonBytes, "operation_journal_record_too_large");
+  return AppendEvent("cell_latch_changed", change.occurred_at_ns, payload);
 }
 
 std::uint64_t SqliteOperationJournal::Impl::WriteDataExchangeCompleted(

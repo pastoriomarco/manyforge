@@ -19,7 +19,7 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.convertors import PathConvertor
 from starlette.requests import Request
@@ -27,13 +27,15 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
 from manyforge_headless_api.client import REQUEST_ID_HEADER
+from manyforge_headless_api.edge_rejections import invalid_request_rejection
 from manyforge_headless_api.control_protocol import is_stop_command
 from manyforge_headless_api.versions import software_version
 
-from .app import _LOGGED_ERROR_CODE, IN_PROCESS_MCP_CALLER, McpCaller
+from .app import _LOGGED_ERROR_CODE, IN_PROCESS_MCP_CALLER, McpCaller, count_edge_rejection
 from .observability_index import index_routes
 from .read_schemas import COMPOSER_READS
 from manyforge_headless_api.read_schemas import response_schema, schema_id
+from manyforge_headless_api.request_validation import request_validation_detail
 from .security import SecurityConfig
 
 logger = logging.getLogger(__name__)
@@ -224,6 +226,10 @@ def tool_route(
     if name in read_routes:
         return read_routes[name] if action is None else None
     return TOOL_ROUTES.get(name, {}).get(action) if action is not None else None
+
+
+class _ToolCallRefused(ValueError):
+    """A tool call this adapter refuses itself; its text is the adapter's."""
 
 
 class ToolArguments(BaseModel):
@@ -603,6 +609,7 @@ class ComposerMcpAdapter:
             try:
                 body = _checked_envelope(await Request(scope, receive).body())
             except (ValueError, UnicodeError, RecursionError):
+                self._refused(scope["client"][0] if scope.get("client") else None, "Invalid or ambiguous MCP JSON request")
                 await JSONResponse(
                     {
                         "jsonrpc": "2.0",
@@ -639,6 +646,14 @@ class ComposerMcpAdapter:
         async with manager.run():
             await manager.handle_request(scope, receive, send)
 
+    def _refused(self, client_address: str | None, message: str) -> None:
+        """Count one call this adapter refused itself, by its client."""
+
+        count_edge_rejection(
+            {"app": self._app, "client": None if client_address is None else (client_address, 0)},
+            invalid_request_rejection("invalid_request", "composer", message),
+        )
+
     async def _logged_invoke(
         self, name: str, arguments: dict[str, Any]
     ) -> httpx.Response:
@@ -663,6 +678,13 @@ class ComposerMcpAdapter:
             response = await self.invoke(name, arguments)
         except Exception as error:
             fields["error_type"] = type(error).__name__
+            # Refused here, before any route that would record it: why, never
+            # what the call carried.
+            if isinstance(error, _ToolCallRefused):
+                self._refused(_OUTER_CLIENT_ADDRESS.get(), str(error))
+            elif isinstance(error, ValidationError):
+                self._refused(_OUTER_CLIENT_ADDRESS.get(), request_validation_detail(
+                    error.errors(), producer="composer", request_id=None)["message"])
             raise
         else:
             fields["status_code"] = response.status_code
@@ -684,11 +706,11 @@ class ComposerMcpAdapter:
         args = ToolArguments.model_validate(arguments)
         route = tool_route(name, args.action, self._read_routes)
         if route is None:
-            raise ValueError("unknown ManyForge tool or action")
+            raise _ToolCallRefused("unknown ManyForge tool or action")
         method, path = route
         expected = set(re.findall(r"\{([^{}]+)\}", path))
         if set(args.path) != expected:
-            raise ValueError("path fields do not match this action")
+            raise _ToolCallRefused("path fields do not match this action")
         multi_segment = self._multi_segment.get(path, set())
         for key, value in args.path.items():
             segments = value.split("/") if key in multi_segment else [value]
@@ -697,10 +719,10 @@ class ComposerMcpAdapter:
                 or re.fullmatch(r"[A-Za-z0-9_.:-]+", segment) is None
                 for segment in segments
             ):
-                raise ValueError("invalid path component")
+                raise _ToolCallRefused("invalid path component")
             path = path.replace("{" + key + "}", value)
         if method == "GET" and args.body is not None:
-            raise ValueError("read actions do not accept a body")
+            raise _ToolCallRefused("read actions do not accept a body")
         # No network round trip or alternate route policy. The existing app
         # preserves sync-route offloading and execution/Stop lane selection.
         async with httpx.AsyncClient(

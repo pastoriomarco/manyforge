@@ -601,17 +601,23 @@ struct Engine {
     return *std::get<Run *>(opened);
   }
 
-  /// Turns until no run is ready; the number of ticks made.
+  /// Turns until no run is ready and the stood-in host has answered
+  /// (`host_answers`); the number of ticks made.
   std::size_t Settle(const std::size_t maximum = 1'000'000U) {
     std::size_t turns = 0U;
-    while (loop.Turn()) {
-      if (++turns > maximum) {
-        ADD_FAILURE() << "the loop did not settle";
-        break;
+    do {
+      while (loop.Turn()) {
+        if (++turns > maximum) {
+          ADD_FAILURE() << "the loop did not settle";
+          return turns;
+        }
       }
-    }
+    } while (host_answers && host_answers());
     return turns;
   }
+  /// The requests a rig's host answers by itself: called with the loop idle,
+  /// true when it answered one.
+  std::function<bool()> host_answers;
 
   /// Advances the fake clock `steps` times by `step`, settling after each.
   void AdvanceAndSettle(const Nanoseconds step, const int steps = 1) {

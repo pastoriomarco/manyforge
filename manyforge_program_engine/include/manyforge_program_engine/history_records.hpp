@@ -191,6 +191,10 @@ struct RunFinishedFacts {
   std::optional<std::string> rule_id;
   std::optional<std::string> component_id;
   std::optional<std::string> node_instance_id;
+  /// The ticks that took longer than their budget and the longest one; both
+  /// absent when none did.
+  std::optional<std::uint64_t> late_ticks{};
+  std::optional<double> longest_tick_ms{};
 };
 
 /// One runtime-control audit event (RunOwner::Audit, runtime_controls.py
@@ -325,9 +329,42 @@ struct ResetOutcomeFacts {
   std::optional<std::uint64_t> scene_revision_id;
   std::optional<std::string> scene_content_hash;
   std::optional<std::string> cause_code;
+  /// Who asked.
+  std::optional<std::string> request_key{};
+  std::optional<std::string> source_label{};
 };
 /// Why a Reset outcome does not fit the format.
 [[nodiscard]] std::optional<std::string> ResetOutcomeRefusal(const ResetOutcomeFacts &facts);
+
+/// One `manyforge.program_command_finished.v1` record (p4.fbs
+/// P4CommandFinished): a command accepted and later ended with an error, or
+/// what happened to the stored values.
+struct CommandFinishedFacts {
+  /// The command's P1 name, or kStoredValuesDropped, kStoredValuesSave.
+  std::string command;
+  link::P4ResetOutcome outcome{link::P4ResetOutcome::succeeded};
+  /// Exactly when it did not succeed.
+  std::optional<TypedError> error{};
+  std::optional<std::string> request_key{};
+  std::optional<std::string> source_label{};
+  std::optional<RunId> program_run_id{};
+  std::optional<std::string> node_instance_id{};
+  std::optional<std::string> key{};
+  /// Several keys, joined by AppendKey; `key_count` counts all.
+  std::optional<std::string> keys{};
+  std::optional<std::uint64_t> key_count{};
+  std::optional<std::string> reason{};
+  std::optional<std::uint64_t> failed_writes{};
+  std::uint64_t repeat_count{1U};
+  std::optional<double> duration_ms{};
+};
+inline constexpr std::string_view kStoredValuesDropped = "stored_values_dropped";
+inline constexpr std::string_view kStoredValuesSave = "stored_values_save";
+/// `text` with `key` appended after ", ", never beyond 1 KiB (a key that does
+/// not fit is left out: the record's `key_count` counts all).
+void AppendKey(std::string &text, std::string_view key);
+/// Why the record does not fit the format.
+[[nodiscard]] std::optional<std::string> CommandFinishedRefusal(const CommandFinishedFacts &facts);
 
 /// OD-455: the records of instant nodes and of the flight recorder.
 inline constexpr std::string_view kProgramNodeCountsSchema = "manyforge.program_node_counts.v1";
@@ -337,6 +374,11 @@ inline constexpr std::string_view kProgramFlightRecorderSchema =
 /// The count period: counts are written this long after the first counted
 /// attempt of a window (a deadline of the records path, never of a run).
 inline constexpr Nanoseconds kNodeCountsPeriod = 5'000'000'000;
+/// Repeats of the same failed command end when none came for this long; what
+/// History could not take is reported at most once per this long.
+inline constexpr Nanoseconds kHistoryEpisodeQuiet = 60'000'000'000;
+/// The repeated failures counted at once; one more ends the oldest.
+inline constexpr std::size_t kMaximumCommandEpisodes = 16U;
 /// The attempts a flight recorder keeps per run.
 inline constexpr std::size_t kFlightRecorderAttempts = 200U;
 /// The nodes one count record lists; a window with more is split in parts.
@@ -469,6 +511,9 @@ class RecordSubmitter {
   /// A standalone record (its own `schema_version`): one encoded
   /// `P4Frame{record}` message (HistoryEncoder).
   virtual void SubmitRecord(std::span<const std::uint8_t> frame) noexcept = 0;
+  /// `count` records never made (refused by their format): reported with the
+  /// other lost records.
+  virtual void CountLost(std::uint64_t count) noexcept = 0;
 };
 
 /// The P4 frames of History's records (p4.fbs): the generated input structs
@@ -504,6 +549,7 @@ class HistoryEncoder {
   [[nodiscard]] std::span<const std::uint8_t> FlightRecorder(const FlightRecorderFacts &facts);
   [[nodiscard]] std::span<const std::uint8_t> RunTextSizes(const RunTextSizesFacts &facts);
   [[nodiscard]] std::span<const std::uint8_t> ResetOutcome(const ResetOutcomeFacts &facts);
+  [[nodiscard]] std::span<const std::uint8_t> CommandFinished(const CommandFinishedFacts &facts);
 
  private:
   struct Storage;
@@ -549,9 +595,12 @@ class HistoryRecorder {
   /// Writes the run's counts since its last write (`reason` run_end or
   /// period); nothing when no counted node ran since.
   void FlushCounts(RunId run, std::string_view reason);
-  /// Writes the counts of each run whose count period ended.
+  /// Writes what is due: the counts of each run whose count period ended, the
+  /// ends of repeated failed commands, the records lost here.
   void FlushDueCounts();
-  /// The earliest end of a count period, over the runs with counts to write.
+  /// The engine's end: the same for everything still open, due or not.
+  void Finish();
+  /// When FlushDueCounts next has something to write.
   [[nodiscard]] std::optional<Nanoseconds> Deadline() const;
   /// Saves the run's flight recorder with the counts of this instant.
   void SaveFlightRecorder(RunId run, FlightRecorderTrigger trigger);
@@ -569,14 +618,23 @@ class HistoryRecorder {
   /// A trigger write answered after its motion's attempt was recorded (D35).
   void TriggerAnswered(const TriggerAnswerFacts &facts);
   /// One blend miss (OD-652): `reason_node`: the node the reason names when
-  /// not `attempt`'s; `error_reason`: the original typed refusal behind it.
+  /// not `attempt`'s; `error_reason`: the original typed refusal behind it;
+  /// `error`: the joined path's refusal, or why the next motion could not be
+  /// planned, whole.
   void BlendNotPossible(const NodeAttempt &attempt, link::P2BlendReasonCode reason,
                         std::optional<std::uint64_t> operation_id, std::optional<std::uint64_t> stop_event_id,
                         std::optional<link::ErrorDetailsPlanningFailureJoinFailure> join_failure = std::nullopt,
                         std::optional<std::string> reason_node = std::nullopt,
                         std::optional<link::ErrorReason> error_reason = std::nullopt,
-                        const BlendCheckFacts &check = {});
+                        const BlendCheckFacts &check = {}, std::optional<TypedError> error = std::nullopt);
   void ResetOutcome(const ResetOutcomeFacts &facts);
+  /// An accepted command that ended with an error. The first is recorded
+  /// whole; the same one again (command, outcome, error code and reason,
+  /// source) is counted, and one record gives their count and duration once
+  /// none came for kHistoryEpisodeQuiet.
+  void CommandFailed(CommandFinishedFacts facts);
+  /// One record, never counted (stored values dropped).
+  void CommandFinished(const CommandFinishedFacts &facts);
   /// The engine's wall clock (UTC ns), for the status's times.
   [[nodiscard]] std::int64_t UtcNow() const { return utc_(); }
   /// Entries refused by their format (each also logged).
@@ -616,6 +674,15 @@ class HistoryRecorder {
     std::size_t next{0U};
     std::uint64_t attempts{0U};
   };
+  /// One failed command and its repeats since its first record.
+  struct CommandEpisode {
+    /// The last one; its `repeat_count` counts the repeats (0: none yet).
+    CommandFinishedFacts facts;
+    Nanoseconds first_ns{};
+    Nanoseconds last_ns{};
+  };
+  /// Records the episode's repeats, if any.
+  void EndEpisode(CommandEpisode &episode);
   /// The window's counts (and a new window from now).
   [[nodiscard]] NodeCountsFacts TakeCounts(RunId run, RunRecords &records, std::string_view reason,
                                            Nanoseconds now, std::int64_t utc);
@@ -646,6 +713,11 @@ class HistoryRecorder {
   std::size_t open_count_{0U};
   std::map<RunId, RunRecords> runs_;
   std::uint64_t refused_{0U};
+  /// Refused since the last CountLost, and when the next one may be made.
+  std::uint64_t refused_unreported_{0U};
+  std::optional<Nanoseconds> next_loss_report_;
+  /// At most kMaximumCommandEpisodes.
+  std::vector<CommandEpisode> episodes_;
   /// The standalone records' frames (cold: count periods, saves, Resets).
   HistoryEncoder encoder_;
 };

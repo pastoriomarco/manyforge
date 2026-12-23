@@ -765,6 +765,10 @@ class FakeKernel final : public EngineHost {
   std::optional<core::ErrorDTO> RetireRunOperations(std::uint64_t, std::stop_token) noexcept override {
     return std::nullopt;
   }
+  std::optional<core::ErrorDTO> ReleaseManualOperations(const core::PublicRequestContextDTO &,
+                                                        std::stop_token) noexcept override {
+    return std::nullopt;
+  }
   std::variant<std::uint64_t, core::ErrorDTO> RegisterRuleWatch(std::uint64_t, std::string_view,
                                                                 core::IoGlobalRuleState, bool,
                                                                 bool) noexcept override {
@@ -1782,6 +1786,22 @@ TEST(ElementTable, RunScope) {
 // CHANGED-BY C7 (l1.fbs:10), OD-422 (1) servo gripper "Any" / "watch_gripper_status" (§5.2 row 5): covered by ElementCatalog.UnservedRowsAreNotInTheSchema (gripper watch_gripper_status)
 // CHANGED-BY C7 (l1.fbs:10), contract §2 values "Any" / "watch_value on a Program key": covered by ElementCatalog.UnservedRowsAreNotInTheSchema (values watch_value)
 // CHANGED-BY C7 (l1.fbs:10), contract §2 (L2) "Any" / "scene_commit sent to the host": covered by ElementCatalog.UnservedRowsAreNotInTheSchema (no L1 scene_commit row)
+// A reason its code does not allow is a producer's defect: the error is
+// logged and sent by its code; it never ends the host.
+TEST(ElementTable, AnErrorOutsideItsSchemaIsSentByItsCode) {
+  auto error = core::MakeError("planning_failed", core::ErrorReason::io_rule_generation_stale);
+  error.producer = "kernel";
+  flatbuffers::FlatBufferBuilder fbb;
+  ::testing::internal::CaptureStderr();
+  fbb.Finish(typed_values::WriteLinkError(fbb, error));
+  const std::string output = ::testing::internal::GetCapturedStderr();
+  const auto *sent = flatbuffers::GetRoot<link::LinkError>(fbb.GetBufferPointer());
+  EXPECT_EQ(sent->code()->string_view(), "planning_failed");
+  EXPECT_FALSE(sent->reason().has_value());
+  EXPECT_EQ(output,
+            "manyforge_typed_error_schema_mismatch code=planning_failed reason=io_rule_generation_stale\n");
+}
+
 TEST(ElementCatalog, UnservedRowsAreNotInTheSchema) {
   using catalog::L1Element;
   const auto has_row = [](const L1Element element, const std::string_view command) {

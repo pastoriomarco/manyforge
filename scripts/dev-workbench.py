@@ -916,6 +916,9 @@ class Workbench:
         # the Manager, where a second stop request forces its stop (OD-187).
         self.stop_requests = 0
         self.session: Session | None = None
+        # For the next start's report of this session.
+        self.launch_failure: dict[str, Any] | None = None
+        self.removed_files = run_session.RemovedFiles()
         for variable, member in REMOVED_DISK_VARIABLES.items():
             if variable in os.environ:
                 raise WorkbenchError(
@@ -1468,7 +1471,8 @@ class Workbench:
             try:
                 self.session.stopped(
                     verified=verified,
-                    manager_returncode=None if self.manager is None else self.manager.returncode)
+                    manager_returncode=None if self.manager is None else self.manager.returncode,
+                    failure=self.launch_failure, removed=self.removed_files)
             finally:
                 self.session.close()
                 self.session = None
@@ -1484,8 +1488,12 @@ class Workbench:
             STATE_ROOT.mkdir(parents=True, exist_ok=True)
             selected = os.environ.get("MANYFORGE_DEV_COLD_SESSION_ID")
             self.session = Session(STATE_ROOT, selected) if selected else Session.direct(STATE_ROOT, self.disk_limits)
-            self._start_ros_discovery()
-            self.start()
+            try:
+                self._start_ros_discovery()
+                self.start()
+            except Exception as error:
+                self.launch_failure = run_session.launch_failure("native_start_failed", str(error))
+                raise
             next_prune = time.monotonic() + run_session.DISK_PRUNE_PERIOD_SECONDS
             # Wait on the Manager for its whole life. It ends the application
             # when any application process exits and has printed which one.
@@ -1494,17 +1502,22 @@ class Workbench:
                     status = self.manager.wait(timeout=0.5)
                 except subprocess.TimeoutExpired:
                     if self.zenoh_router is not None and ros_discovery.router_exited(self.zenoh_router):
+                        self.launch_failure = run_session.launch_failure(
+                            "application_exited", "Zenoh router exited")
                         raise WorkbenchError("Zenoh router exited")
                     # A Vite exit ends the session as before: close() stops
                     # the Manager, which ends the application.
                     if self.vite is not None and self.vite.poll() is not None:
-                        raise WorkbenchError(f"Vite HMR exited with status {self.vite.returncode}")
+                        ended = f"Vite HMR exited with status {self.vite.returncode}"
+                        self.launch_failure = run_session.launch_failure("application_exited", ended)
+                        raise WorkbenchError(ended)
                     self._start_vite_when_composer_ready()
                     self._report_ready()
                     # ManyForge's own obsolete files, only above their limits.
                     if time.monotonic() >= next_prune:
                         next_prune = time.monotonic() + run_session.DISK_PRUNE_PERIOD_SECONDS
-                        run_session.prune_while_running(self.session.root, self.session.fd, self.disk_limits)
+                        run_session.prune_while_running(self.session.root, self.session.fd, self.disk_limits,
+                                                        removed=self.removed_files)
                     continue
                 if status != MANAGER_STOPPED:
                     raise WorkbenchError(f"Manager ended the application with status {status}")

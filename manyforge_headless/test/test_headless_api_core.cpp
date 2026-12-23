@@ -3499,6 +3499,19 @@ TEST(HeadlessApiCore, NodeAttemptsAndSceneChangesAreRecordedWithTheirFacts) {
     EXPECT_TRUE(std::get<bool>(
         Member(core.RecordActivity(std::move(valid)), "recorded").storage()));
   }
+  // Every operation a scene transaction can hold.
+  for (const char *operation :
+       {"add_object", "upsert_object", "remove_object", "update_object_pose",
+        "attach_carried_object", "detach_carried_object",
+        "detach_carried_object_at_current_pose", "set_collision_policy",
+        "replace_observed_set"}) {
+    SCOPED_TRACE(operation);
+    EXPECT_TRUE(std::get<bool>(
+        Member(core.RecordActivity(change(operation, "succeeded", CanonicalValue(nullptr),
+                                          change_facts(CanonicalValue(6.0)))),
+               "recorded")
+            .storage()));
+  }
   // Exact facts, a parseable start, a non-negative duration, the error only
   // on a failed or interrupted attempt, and only known scene operations.
   auto missing = attempt("succeeded", CanonicalValue(nullptr),
@@ -3517,6 +3530,8 @@ TEST(HeadlessApiCore, NodeAttemptsAndSceneChangesAreRecordedWithTheirFacts) {
         attempt("stopped", error, attempt_facts(wall, CanonicalValue(1.0))),
         attempt("refused", error, attempt_facts(wall, CanonicalValue(1.0))),
         change("rename_object", "succeeded", CanonicalValue(nullptr),
+               change_facts(CanonicalValue(4.0))),
+        change("NONE", "succeeded", CanonicalValue(nullptr),
                change_facts(CanonicalValue(4.0))),
         change("add_object", "succeeded", CanonicalValue(nullptr),
                change_facts(CanonicalValue(0.0))),
@@ -3547,10 +3562,10 @@ TEST(HeadlessApiCore, NodeAttemptsAndSceneChangesAreRecordedWithTheirFacts) {
   CanonicalValue page;
   do {
     page = core.HistoryPage(query);
-    if (Array(page, "events").size() == 5U) break;
+    if (Array(page, "events").size() == 14U) break;
     std::this_thread::yield();
   } while (std::chrono::steady_clock::now() < deadline);
-  ASSERT_EQ(Array(page, "events").size(), 5U);
+  ASSERT_EQ(Array(page, "events").size(), 14U);
   std::map<std::string, std::string> severities;
   for (const auto &stored : Array(page, "events")) {
     const auto &event = Member(stored, "event");
@@ -4279,6 +4294,49 @@ TEST(HeadlessApiCore, StopEventRowsBecomeHistoryWithSeverityAndDuration) {
     EXPECT_EQ(Unsigned(Member(latency, "value"), "value"), 150U);
   }
   EXPECT_TRUE(Array(core.AlarmSnapshot(), "alarms").empty());
+}
+
+// The stage that was not carried out reaches History whole; a deviation whose
+// error is no typed error is refused.
+TEST(HeadlessApiCore, StopEventDeviationIsKeptInHistory) {
+  TemporaryDirectory directory;
+  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  const auto with_error = [](CanonicalValue error) {
+    auto payload = StopEventCompletedPayload();
+    auto entry = payload.find_object_member("covered")->as_array().front().as_object();
+    entry.emplace(
+        entry.begin() + 2, "deviation",  // in member name order
+        CanonicalValue(CanonicalValue::Object{
+            {"executed_mode", CanonicalValue(nullptr)},
+            {"failed_stages",
+             CanonicalValue(CanonicalValue::Array{CanonicalValue(CanonicalValue::Object{
+                 {"error", std::move(error)},
+                 {"stage_index", CanonicalValue(0.0)},
+                 {"stage_kind", CanonicalValue("nominal")}})})},
+            {"hard_stop_fallback_reason", CanonicalValue(nullptr)},
+            {"hard_stop_level", CanonicalValue(nullptr)},
+            {"refused_modes", CanonicalValue(CanonicalValue::Array{})}}));
+    return WithField(payload, "covered",
+                     CanonicalValue(CanonicalValue::Array{CanonicalValue(std::move(entry))}));
+  };
+  EXPECT_THROW(IngestJournalEvent(core, with_error(CanonicalValue("refused")), 1U),
+               OperatorAlarmError);
+  const auto payload = with_error(core::ErrorCanonicalValue(
+      core::MakeError("motion_interrupt_backend_stop_failed",
+                      core::ErrorReason::controlled_stop_planner_failed)));
+  IngestJournalEvent(core, payload, 1U);
+  HistorianQuery query;
+  query.event_types.insert("stop_event_completed");
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (Array(core.HistoryPage(query), "events").empty() &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::yield();
+  }
+  const auto page = core.HistoryPage(query);
+  ASSERT_EQ(Array(page, "events").size(), 1U);
+  EXPECT_EQ(Member(Member(Member(Array(page, "events").front(), "event"), "payload"),
+                   "journal_payload"),
+            payload);
 }
 
 TEST(HeadlessApiCore, StopEventRowWithRequestKeyOrOperationIsRefused) {
@@ -6455,6 +6513,245 @@ TEST(HeadlessApiCore, AnIoAnomalyRowIsValidatedAndARefusedAlarmUpdateDoesNotFail
   EXPECT_EQ(IoAnomalyAlarms(core, "manyforge.io.output_overwritten").size(), 1U);
 }
 
+/// One published component state as the event pump passes it.
+CanonicalValue ComponentStates(const char *component, const char *lifecycle,
+                               CanonicalValue reason = CanonicalValue(nullptr),
+                               std::optional<CanonicalValue> stop = std::nullopt) {
+  CanonicalValue::Object state{{"component_id", CanonicalValue(component)},
+                               {"lifecycle", CanonicalValue(lifecycle)},
+                               {"reason", std::move(reason)}};
+  if (stop) state.emplace_back("stop", std::move(*stop));
+  return CanonicalValue(CanonicalValue::Array{CanonicalValue(std::move(state))});
+}
+
+// An e-stop is raised with the controller's code and text, once, and returned
+// when the state no longer carries it.
+TEST(HeadlessApiCore, AnEstopRaisesAndReturnsTheComponentsAlarm) {
+  constexpr auto kAlarm = "manyforge.runtime.component_estop";
+  TemporaryDirectory directory;
+  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  const auto observe = [&](CanonicalValue states) {
+    return Changed(core.ObserveComponentFaults(ComponentFaults(), std::move(states)));
+  };
+  const CanonicalValue stop(CanonicalValue::Object{
+      {"code", CanonicalValue("estop")},
+      {"external_text", CanonicalValue(CanonicalValue::Object{
+                            {"cut", CanonicalValue(false)},
+                            {"text", CanonicalValue("Emergency stop button")}})},
+      {"vendor_code", CanonicalValue("C1")}});
+  EXPECT_FALSE(observe(ComponentStates("robot", "enabled")));
+  EXPECT_TRUE(observe(ComponentStates("robot", "prepared", CanonicalValue(nullptr), stop)));
+  EXPECT_FALSE(observe(ComponentStates("robot", "prepared", CanonicalValue(nullptr), stop)));
+  const auto raised = core.AlarmSnapshot();
+  ASSERT_NE(AlarmFor(raised, kAlarm), nullptr);
+  EXPECT_EQ(Text(*AlarmFor(raised, kAlarm), "lifecycle_state"), "active_unacknowledged");
+  const auto &details = Member(*AlarmFor(raised, kAlarm), "details");
+  EXPECT_EQ(Text(details, "vendor_code"), "C1");
+  EXPECT_EQ(Text(Member(details, "external_text"), "text"), "Emergency stop button");
+  EXPECT_TRUE(observe(ComponentStates("robot", "prepared")));
+  EXPECT_FALSE(observe(ComponentStates("robot", "enabled")));
+  const auto returned = core.AlarmSnapshot();
+  EXPECT_EQ(Text(*AlarmFor(returned, kAlarm), "lifecycle_state"), "returned_unacknowledged");
+  // An unknown member of the stop is refused, as a fault's is.
+  auto unknown = stop.as_object();
+  unknown.emplace_back("since_ns", CanonicalValue(1.0));
+  EXPECT_THROW(static_cast<void>(observe(ComponentStates(
+                   "robot", "prepared", CanonicalValue(nullptr), CanonicalValue(unknown)))),
+               OperatorAlarmError);
+}
+
+// The latch rows are History events of no operation: a warning while latched,
+// information once cleared, and no alarm of their own.
+TEST(HeadlessApiCore, TheCellLatchRowsAreHistoryEventsWithoutAnAlarm) {
+  TemporaryDirectory directory;
+  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  const auto row = [](const bool latched, CanonicalValue duration) {
+    return CanonicalValue(CanonicalValue::Object{
+        {"api_version", CanonicalValue("manyforge.cell_latch_changed.v1")},
+        {"causes", CanonicalValue(CanonicalValue::Array{CanonicalValue(CanonicalValue::Object{
+                       {"code", CanonicalValue("estop")},
+                       {"component_id", CanonicalValue("robot")},
+                       {"kind", CanonicalValue("stop")}})})},
+        {"duration_ns", std::move(duration)},
+        {"latched", CanonicalValue(latched)}});
+  };
+  const auto ingest = [&](const std::uint64_t sequence, const CanonicalValue &payload) {
+    return Text(core.IngestOperationEvent(
+                    sequence, "cell_latch_changed", std::nullopt, std::nullopt, std::nullopt, 5,
+                    1797328800000000001LL, payload,
+                    content_identity::sha256_digest(content_identity::canonical_json(payload))),
+                "status");
+  };
+  EXPECT_EQ(ingest(1U, row(true, CanonicalValue(nullptr))), "ingested");
+  EXPECT_EQ(ingest(2U, row(false, CanonicalValue(4.0))), "ingested");
+  EXPECT_TRUE(Array(core.AlarmSnapshot(), "alarms").empty());
+  // The duration belongs to the cleared row only.
+  EXPECT_THROW(static_cast<void>(ingest(3U, row(true, CanonicalValue(4.0)))), OperatorAlarmError);
+}
+
+// Only an enabled component that goes offline unasked and without a fault is
+// alarmed; one that flaps stays one occurrence until it was back for 10 s.
+TEST(HeadlessApiCore, AnUnexpectedOfflineIsOneAlarmHoweverItFlaps) {
+  constexpr auto kAlarm = "manyforge.runtime.component_offline";
+  TemporaryDirectory directory;
+  auto now_ns = std::make_shared<std::atomic<std::int64_t>>(1000);
+  HeadlessApiCore core(Config(directory, "api.epoch.1"),
+                       HeadlessApiCoreClocks{[] { return std::int64_t{1796688000000000000LL}; },
+                                             [now_ns] { return now_ns->load(); }});
+  const auto observe = [&](const char *lifecycle, const char *reason = nullptr) {
+    return Changed(core.ObserveComponentFaults(
+        ComponentFaults(),
+        ComponentStates("robot", lifecycle,
+                        reason ? CanonicalValue(reason) : CanonicalValue(nullptr))));
+  };
+  // Asked for, or never enabled: no alarm.
+  EXPECT_FALSE(observe("offline", "controller_manager_unavailable"));
+  EXPECT_FALSE(observe("enabled"));
+  EXPECT_FALSE(observe("offline", "shutdown_by_operator"));
+  EXPECT_FALSE(observe("enabled"));
+  EXPECT_FALSE(observe("offline", "component_rebooting"));
+  EXPECT_FALSE(observe("enabled"));
+  EXPECT_FALSE(observe("offline", "simulator_unreachable"));
+  EXPECT_EQ(AlarmFor(core.AlarmSnapshot(), kAlarm), nullptr);
+
+  EXPECT_FALSE(observe("enabled"));
+  EXPECT_TRUE(observe("offline", "controller_manager_unavailable"));
+  for (int flap = 0; flap < 20; ++flap) {
+    now_ns->fetch_add(1'000'000'000);
+    EXPECT_FALSE(observe("enabled"));
+    now_ns->fetch_add(1'000'000'000);
+    EXPECT_FALSE(observe("offline", "controller_manager_unavailable"));
+  }
+  const auto raised = core.AlarmSnapshot();
+  ASSERT_NE(AlarmFor(raised, kAlarm), nullptr);
+  EXPECT_EQ(Text(*AlarmFor(raised, kAlarm), "lifecycle_state"), "active_unacknowledged");
+  EXPECT_EQ(Text(Member(*AlarmFor(raised, kAlarm), "details"), "offline_reason"),
+            "controller_manager_unavailable");
+  EXPECT_FALSE(observe("enabled"));
+  now_ns->fetch_add(kComponentBackOnlineNs);
+  // No new state is needed: the periodic refresh returns it.
+  static_cast<void>(core.RefreshAlarmSources());
+  EXPECT_EQ(Text(*AlarmFor(core.AlarmSnapshot(), kAlarm), "lifecycle_state"),
+            "returned_unacknowledged");
+}
+
+// An alarm list full of other alarms refuses the raise: the same offline is
+// submitted again and raised once there is room, for an e-stop alike.
+TEST(HeadlessApiCore, ARefusedOfflineOrEstopRaiseIsSubmittedAgain) {
+  constexpr auto kOffline = "manyforge.runtime.component_offline";
+  constexpr auto kEstop = "manyforge.runtime.component_estop";
+  TemporaryDirectory directory;
+  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  const CanonicalValue stop(CanonicalValue::Object{{"code", CanonicalValue("estop")}});
+  // E-stops of other components fill the alarm list; "last" no longer fits.
+  const auto observe = [&](const char *lifecycle, const char *reason) {
+    auto states = ComponentStates("robot", lifecycle,
+                                  reason ? CanonicalValue(reason) : CanonicalValue(nullptr))
+                      .as_array();
+    const auto add = [&](const std::string &component) {
+      states.push_back(ComponentStates(component.c_str(), "prepared", CanonicalValue(nullptr), stop)
+                           .as_array()
+                           .front());
+    };
+    for (std::size_t index = 0U; index < kMaximumLiveAlarmCapacity; ++index)
+      add("filler." + std::to_string(index));
+    add("last");
+    static_cast<void>(core.ObserveComponentFaults(ComponentFaults(),
+                                                  CanonicalValue(std::move(states))));
+  };
+  const auto alarm_of = [&](const std::string &definition, const std::string &component) {
+    const auto snapshot = core.AlarmSnapshot(std::nullopt);
+    for (const auto &alarm : Array(snapshot, "alarms"))
+      if (Text(alarm, "definition_id") == definition &&
+          content_identity::canonical_json(Member(alarm, "subject")).find('"' + component + '"') !=
+              std::string::npos)
+        return std::optional<CanonicalValue>(alarm);
+    return std::optional<CanonicalValue>();
+  };
+  observe("enabled", nullptr);
+  observe("offline", "controller_manager_unavailable");
+  EXPECT_FALSE(alarm_of(kOffline, "robot"));
+  EXPECT_FALSE(alarm_of(kEstop, "last"));
+
+  // Two e-stops end and are acknowledged: room for both.
+  const auto end_and_acknowledge = [&] {
+    static_cast<void>(core.ObserveComponentFaults(
+        ComponentFaults(), ComponentStates("robot", "offline",
+                                           CanonicalValue("controller_manager_unavailable"))));
+    for (const auto *component : {"filler.0", "filler.1"}) {
+      const auto alarm = alarm_of(kEstop, component);
+      ASSERT_TRUE(alarm);
+      EXPECT_EQ(Text(*alarm, "lifecycle_state"), "returned_unacknowledged");
+      static_cast<void>(core.AcknowledgeAlarm(
+          Text(*alarm, "condition_id"), Text(*alarm, "activation_id"),
+          Unsigned(*alarm, "record_revision"), Caller(), std::nullopt, true));
+    }
+  };
+  end_and_acknowledge();
+  EXPECT_FALSE(alarm_of(kOffline, "robot"));
+  auto states = ComponentStates("robot", "offline",
+                                CanonicalValue("controller_manager_unavailable")).as_array();
+  states.push_back(
+      ComponentStates("last", "prepared", CanonicalValue(nullptr), stop).as_array().front());
+  static_cast<void>(core.ObserveComponentFaults(ComponentFaults(),
+                                                CanonicalValue(std::move(states))));
+  EXPECT_TRUE(alarm_of(kOffline, "robot"));
+  EXPECT_TRUE(alarm_of(kEstop, "last"));
+}
+
+// The fault's own typed details reach the alarm.
+TEST(HeadlessApiCore, AComponentFaultAlarmKeepsTheFaultsDetails) {
+  TemporaryDirectory directory;
+  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  auto entry = ComponentFaultEntry("robot", "fault_process_exited");
+  auto fault = Member(entry, "fault").as_object();
+  fault.emplace_back("details", CanonicalValue(CanonicalValue::Object{
+                                    {"core_dumped", CanonicalValue(true)},
+                                    {"pid", CanonicalValue(42.0)}}));
+  EXPECT_TRUE(Changed(core.ObserveComponentFaults(
+      ComponentFaults({WithField(entry, "fault", CanonicalValue(std::move(fault)))}))));
+  const auto listed = ComponentFaultAlarms(core, "robot");
+  ASSERT_EQ(listed.size(), 1U);
+  const auto &details = Member(Member(listed.front(), "details"), "fault_details");
+  EXPECT_EQ(Member(details, "pid").as_number(), 42.0);
+  EXPECT_TRUE(Member(details, "core_dumped").as_bool());
+}
+
+// The launcher's own facts on the v5 report: each may be there or not.
+TEST(HeadlessApiCore, APreviousSessionReportCarriesTheLaunchersFacts) {
+  auto fields = Version4PreviousSessionReport(CanonicalValue(nullptr)).as_object();
+  for (auto &[name, value] : fields) {
+    if (name == "schema_version") value = CanonicalValue("manyforge.workbench_previous_session.v5");
+    if (name == "journal_families")
+      value = CanonicalValue(CanonicalValue::Array{CanonicalValue("manager"),
+                                                   CanonicalValue("kernel_operation")});
+  }
+  const auto stored = [&](CanonicalValue::Object extra) {
+    TemporaryDirectory store;
+    HeadlessApiCore core(Config(store, "api.epoch.1"), Clocks());
+    auto report = fields;
+    for (auto &member : extra) report.push_back(std::move(member));
+    return Text(core.AppendWorkbenchPreviousSessionReport(CanonicalValue(std::move(report))),
+                "status");
+  };
+  const CanonicalValue killed(CanonicalValue::Object{{"exit_status", CanonicalValue(nullptr)},
+                                                     {"signal", CanonicalValue(9.0)}});
+  const CanonicalValue failure(CanonicalValue::Object{
+      {"code", CanonicalValue("disk_space_below_floor")},
+      {"external_text", CanonicalValue(CanonicalValue::Object{
+                            {"cut", CanonicalValue(false)}, {"text", CanonicalValue("full")}})}});
+  const CanonicalValue removed(CanonicalValue::Object{
+      {"count", CanonicalValue(3.0)},
+      {"items", CanonicalValue(CanonicalValue::Array{CanonicalValue("previous-runs/a")})}});
+  EXPECT_EQ(stored({}), "stored");
+  EXPECT_EQ(stored({{"manager_exit", killed}}), "stored");
+  EXPECT_EQ(stored({{"manager_exit", killed}, {"launch_failure", failure},
+                    {"removed_files", removed}}),
+            "stored");
+  EXPECT_THROW(static_cast<void>(stored({{"other", killed}})), OperatorAlarmError);
+  EXPECT_THROW(static_cast<void>(stored({{"manager_exit", removed}})), OperatorAlarmError);
+}
+
 TEST(HeadlessApiCore, DataExchangePeerConditionsFollowComponentSnapshotsAcrossDeployments) {
   TemporaryDirectory directory;
   HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
@@ -6692,8 +6989,9 @@ TEST(HeadlessApiCore, ManagerFaultRaisesItsAlarmOnce) {
   const auto *alarm = AlarmFor(raised, "manyforge.runtime.manager_descriptors_exhausted");
   ASSERT_NE(alarm, nullptr);
   EXPECT_EQ(Text(*alarm, "lifecycle_state"), "active_unacknowledged");
-  EXPECT_EQ(Text(Member(*alarm, "details"), "code"), "manager_descriptors_exhausted");
-  EXPECT_EQ(Text(Member(*alarm, "details"), "reason"), "process_descriptor_limit");
+  const auto &failure = Member(Member(*alarm, "details"), "failure");
+  EXPECT_EQ(Text(failure, "code"), "manager_descriptors_exhausted");
+  EXPECT_EQ(Text(failure, "reason"), "process_descriptor_limit");
   // The same fault again (a later Manager value carries it on): no second
   // activation.
   status.Section("manager", faulted);
@@ -6702,6 +7000,34 @@ TEST(HeadlessApiCore, ManagerFaultRaisesItsAlarmOnce) {
                            "manyforge.runtime.manager_descriptors_exhausted"),
                  "activation_id"),
             Text(*alarm, "activation_id"));
+}
+
+// A silent Program engine: raised once while its fault lasts, returned when a
+// Reset ended it, raised again by the next silence.
+TEST(HeadlessApiCore, ASilentProgramEngineRaisesAndReturnsItsAlarm) {
+  constexpr auto kAlarm = "manyforge.runtime.program_engine_silent";
+  TemporaryDirectory directory;
+  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  ManagerStatusFeed status(core);
+  auto object = ManagerPayload().as_object();
+  auto error = core::MakeError("program_engine_silent", core::ErrorReason::silent);
+  error.producer = "manager";
+  object.emplace_back("fault", core::ErrorCanonicalValue(error));
+  const CanonicalValue silent(std::move(object));
+  status.Section("manager", ManagerPayload());
+  EXPECT_EQ(AlarmFor(core.AlarmSnapshot(), kAlarm), nullptr);
+  status.Section("manager", silent);
+  const auto raised = core.AlarmSnapshot();
+  ASSERT_NE(AlarmFor(raised, kAlarm), nullptr);
+  EXPECT_EQ(Text(*AlarmFor(raised, kAlarm), "lifecycle_state"), "active_unacknowledged");
+  EXPECT_EQ(Text(Member(Member(*AlarmFor(raised, kAlarm), "details"), "failure"), "code"),
+            "program_engine_silent");
+  status.Section("manager", silent);
+  EXPECT_EQ(Unsigned(core.AlarmSnapshot(), "generation"), Unsigned(raised, "generation"));
+  status.Section("manager", ManagerPayload());
+  const auto returned = core.AlarmSnapshot();
+  ASSERT_NE(AlarmFor(returned, kAlarm), nullptr);
+  EXPECT_EQ(Text(*AlarmFor(returned, kAlarm), "lifecycle_state"), "returned_unacknowledged");
 }
 
 TEST(HeadlessApiCore, DiskConditionAlarmGatesMotionWhileActiveAndClearsByItself) {

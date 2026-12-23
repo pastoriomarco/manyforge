@@ -294,6 +294,7 @@ shapes:
     members:
       later_count: {type: unsigned, presence: required, note: "HAC:1275; EHR:1898-1899"}
       reason_code: {type: string, presence: required, note: "HAC:1274; EHR:1897"}
+      error: {type: object, presence: omittable, ref: LinkError, note: "the first cause whole (rows written before this member existed lack it)"}
     note: "never cleared (HAC:1318-1321)"
 
   alarm_details.manyforge.runtime.component_fault:
@@ -322,6 +323,31 @@ shapes:
         note: "HAC:1433-1436; component_state.cpp:74-78"
       reason: {type: string, presence: omittable, enum: [fault_ended], note: "return update only, merged (HAC:1452-1453, OAR:483-484)"}
       vendor_code: {type: string, presence: omittable, note: "HAC:1437-1441, 1482-1484"}
+      fault_details: {type: object, presence: omittable, ref: ErrorDetailsComponentFault, note: "the published fault's own typed details (process id, exit status, core dump, joint, ...); HAC ObserveComponentFaults"}
+
+  alarm_details.manyforge.runtime.component_estop:
+    producers: ["HAC ObserveComponentFaults (activation: ComponentState.stop without its times; return: {reason})"]
+    members:
+      code: {type: string, presence: required, note: "shared.fbs ComponentStop.code: estop"}
+      vendor_code: {type: string, presence: omittable}
+      external_text: {type: object, presence: omittable, ref: ExternalText, note: "the controller's own text"}
+      reason: {type: string, presence: omittable, enum: [stop_ended], note: "return update only, merged"}
+
+  alarm_details.manyforge.runtime.component_offline:
+    producers: ["HAC ObserveComponentFaults (activation), ReturnComponentOfflinesLocked (return: {reason})"]
+    members:
+      offline_reason: {type: string, presence: required, note: "the component's published offline reason (a catalog token)"}
+      reason: {type: string, presence: omittable, enum: [offline_ended], note: "return update only, merged"}
+
+  alarm_details.manyforge.runtime.program_engine_silent:
+    producers: ["HAC ObserveManagerFault: the Manager section's fault"]
+    members:
+      failure: {type: object, presence: required, ref: ErrorCause, note: "program_engine_silent, reason silent; the return's empty update keeps it"}
+
+  alarm_details.manyforge.runtime.manager_descriptors_exhausted:
+    producers: ["HAC ObserveManagerFault: the Manager section's fault (never cleared)"]
+    members:
+      failure: {type: object, presence: required, ref: ErrorCause, note: "manager_descriptors_exhausted, its reason the limit"}
 
   alarm_details.manyforge.io.output_overwritten:
     producers: ["HAC: RaiseIoAnomalyAlarm (IngestOperationEvent) (activation and immediate return, same details)"]
@@ -500,6 +526,22 @@ shapes:
     producers: ["HAC:1452-1454, 1487"]
     members: {}
 
+  alarm_correlations.manyforge.runtime.component_estop:
+    producers: ["HAC SubmitComponentConditionLocked"]
+    members: {}
+
+  alarm_correlations.manyforge.runtime.component_offline:
+    producers: ["HAC SubmitComponentConditionLocked"]
+    members: {}
+
+  alarm_correlations.manyforge.runtime.manager_descriptors_exhausted:
+    producers: ["HAC ObserveManagerFault"]
+    members: {}
+
+  alarm_correlations.manyforge.runtime.program_engine_silent:
+    producers: ["HAC ObserveManagerFault"]
+    members: {}
+
   alarm_correlations.manyforge.io.output_overwritten:
     producers: ["HAC: RaiseIoAnomalyAlarm (IngestOperationEvent)"]
     members: {}
@@ -525,7 +567,7 @@ shapes:
 
   activity_command:
     producers: ["AH:536-562 CommandHistory.control_command (callers app.py:786, 790, control_session.py:657)", "app.py:1040-1050 refused Stop route", "SVC:2930-2948 persistent value write", "SVC:3099-3103 via 3128-3131, 3156-3159 acknowledge refusals", "AH:494-497 adds repeat_count"]
-    note: "One shape covering all four producer shapes: every member but repeat_count is omittable (absent from the producers that do not name it, or None-dropped). 16 members, the HHR:665 bound."
+    note: "One shape covering all four producer shapes: every member but repeat_count is omittable (absent from the producers that do not name it, or None-dropped). One record sets at most 16 of them, the HHR:665 bound."
     members:
       repeat_count: {type: unsigned, presence: required, note: "AH:494-497; HHR:682-684"}
       command_kind:
@@ -550,11 +592,27 @@ shapes:
         enum: [/api/execution/stops, /api/execution/stop-all, /api/execution/halt]
         note: "refused Stop route, app.py:1047; STOP_ROUTE_COMMANDS AH:84-88"
       reason: {type: string, presence: omittable, note: "refused Stop route, app.py:1047 (request.state reason, default recognized_stop_payload_invalid app.py:1011-1015)"}
-      action: {type: string, presence: omittable, enum: [set, reset, clear], note: "persistent value, SVC:2931; app.py:1543-1561"}
+      action: {type: string, presence: omittable, enum: [set, reset, clear, prepare, enable, disable, recover, reset_position, power_off, reboot, sim_reset, start_handeye_calibration, end_handeye_calibration], note: "persistent value, SVC:2931; app.py:1543-1561; a refused component group action"}
       key: {type: string, presence: omittable, note: "persistent value set/reset, SVC:2932 (None for clear -> dropped)"}
       condition_id: {type: string, presence: omittable, note: "alarm_acknowledge refusal, SVC:3130"}
       activation_id: {type: string, presence: omittable, note: "alarm_acknowledge refusal, SVC:3130; models.py:342"}
-      members: {type: unsigned, presence: omittable, note: "alarm_acknowledge_all refusal, SVC:3158 len(request.members)"}
+      members: {type: unsigned, presence: omittable, note: "how many the command named: alarm_acknowledge_all refusal, SVC:3158 len(request.members); a refused component group action"}
+      node_instance_id: {type: string, presence: omittable, note: "Program engine command end (p4.fbs P4CommandFinished)"}
+      keys: {type: string, presence: omittable, note: "stored_values_dropped, stored_values_save: the keys, at most 1 KiB (P4CommandFinished)"}
+      key_count: {type: unsigned, presence: omittable, note: "all keys concerned (P4CommandFinished)"}
+      failed_writes: {type: unsigned, presence: omittable, note: "stored_values_save saved again (P4CommandFinished)"}
+      duration_ms: {type: number, presence: omittable, note: "CommandHistory: only in the row that ends a run of identical answers (repeat_count of them): its first answer to its last; the Program engine's command end: its repeats or failed saves (P4CommandFinished)"}
+      value: {type: string, presence: omittable, note: "persistent value set, blackboard write, mock input: the value asked for as JSON text, cut at 2048 bytes"}
+      component_id: {type: string, presence: omittable, note: "operation_start, operation_stop, operation_reset: the operation's component"}
+      operation_kind: {type: string, presence: omittable, note: "operation_start: the kind of manual operation"}
+      signal_id: {type: string, presence: omittable, note: "mock_input_set"}
+      scenario_id: {type: string, presence: omittable, note: "scenario_load, scenario_new, scenario_save, deployment_apply, deployment_revert, program_apply"}
+      path: {type: string, presence: omittable, note: "the document or folder a Composer command named"}
+      step: {type: string, presence: omittable, note: "the Apply step that did not succeed (apply_orchestration.py)"}
+      apply_id: {type: unsigned, presence: omittable, note: "scene_preparation and the Composer commands: the Manager Apply it belongs to"}
+      apply_generation: {type: unsigned, presence: omittable, note: "with apply_id"}
+      session_id: {type: string, presence: omittable, note: "handeye_*: the calibration session"}
+      method: {type: string, presence: omittable, note: "handeye_solve: the method asked for"}
 
   activity_io_output:
     producers: ["SVC:1386-1390 io_output_record AH:347-370"]

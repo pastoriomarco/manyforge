@@ -73,6 +73,7 @@ from .apply_orchestration import (
     Preview,
     candidate_preview,
     apply_effect_unknown,
+    apply_recorded_by_manager,
     apply_step,
     apply_step_source,
     one_apply_at_a_time,
@@ -1454,7 +1455,7 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
                 _raise(error)
 
         return state.apply_commands.run(
-            "deployment_revert", body.request_key, run
+            "deployment_revert", body.request_key, run, state.scenario_record_facts
         )
 
     def authored_candidate(
@@ -1791,7 +1792,7 @@ def create_deployment_draft_router(state: ComposerState) -> APIRouter:
                 _raise(error)
 
         return state.apply_commands.run(
-            "deployment_apply", body.request_key, run
+            "deployment_apply", body.request_key, run, state.scenario_record_facts
         )
 
     @router.get("/api/deployment/effective")
@@ -2033,6 +2034,7 @@ class HeadlessApplyPorts:
             if terminal in ("failed", "unknown_effect"):
                 if terminal == "unknown_effect":
                     apply_effect_unknown()
+                apply_recorded_by_manager()
                 # A terminal failure carries the Manager's retained `failure`
                 # (Headless validates it, ManagerApplyStatus).
                 raise manager_apply_failure(status["failure"], terminal)

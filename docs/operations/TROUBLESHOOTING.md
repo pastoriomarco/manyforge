@@ -40,8 +40,9 @@ API, `http://127.0.0.1:9020`.
 | Real robot controller won't prepare; members show offline with `owner_unavailable` | Robot unreachable, wrong address key, site file not set | See [§Real robot does not connect](#real-robot-does-not-connect) below |
 | Robot controller e-stop with C2, before or after release | Normal: the controller keeps the error until it is cleared; it gates motion only | See [§Error left after an e-stop](#error-left-after-an-e-stop) below |
 | The controller process aborts with exit code -6 during shutdown | A race in rclcpp 32.0.x | See [Component process crashes on shutdown](#component-process-crashes-on-shutdown) |
-| Everything (components, Manager, Program state) goes stale for seconds at once on a Jetson | NVMe SSD lost an I/O completion (kernel waits 30 s) | See [§Everything goes stale for seconds at a time](#everything-goes-stale-for-seconds-at-a-time-jetson-nvme-stalls) below |
+| Everything (components, Manager, Program state) goes stale for seconds at once on a Jetson | The Orin lost an NVMe completion interrupt (kernel waits 30 s) | See [§Everything goes stale for seconds at a time](#everything-goes-stale-for-seconds-at-a-time-jetson-nvme-stalls) below |
 | Load, Apply or Revert refused with **Manager data too large to send** (`manager_status_section_oversized`); the Manager tile is offline with the same reason | The active cell's Manager data (cell graph, runtime units, Apply records) is larger than the Manager's status frame of 409,600 bytes, the limit a default host's socket allows. Such a cell cannot be loaded; the example cells use less than a quarter of it | Save the logs and report it with the Scenario |
+| A real robot faults with **Connection lost** now and then and recovers by itself | The robot's messages were late: another large transfer on the same network interface, or the network adapter reset itself (`journalctl -k` shows link messages at that time) | Give the robot its own network interface, and don't copy large files over the robot's interface while it is in use; then **Recover** the component |
 | An I/O device faults with **Every sender of this I/O device's inputs has gone** (`io_device_senders_gone`) | The process publishing its inputs (PLC bridge, ROS I/O node) stopped or left the network | See [§I/O device senders gone](#io-device-senders-gone) below |
 | An I/O bank faults with **Device stopped reporting** (`fault_stream_stale`), or with the reason `cycle_stopped` | The bank's state stopped arriving (bridge or PLC down, DDS), or arrives with a frozen `cycle` (the PLC program stopped) | See [§I/O bank stream stale](#io-bank-stream-stale) below |
 | Output writes fail with `io_output_not_applied`, and `io_anomaly.<id>.wrong_io_seq_number` grows | Commands lost or reordered between ManyForge and the PLC; the PLC rejected the numbers that followed | See [§I/O commands rejected](#io-commands-rejected) below |
@@ -307,7 +308,8 @@ the running one.
 **Common causes**:
 
 - ROS discovery isolation: a different middleware or domain in Isaac Sim and
-  in the cell (start-up line `ROS: ...`, `status`, the header badge), or the
+  in the cell (start-up line `ROS: ...`, `status`, **ROS network** in the
+  run information **i** next to **Reset**), or the
   cell's `ros.discovery` is `this_host` (or `listed_hosts` without the Isaac
   host, or without its peer kit sourced there) while Isaac runs on another
   host
@@ -534,8 +536,10 @@ seconds up to about 30 s; New or Load may be refused meanwhile
 (`manager_projection_unavailable`). The host's kernel log shows
 `nvme nvme0: I/O tag … timeout, completion polled`.
 
-**Cause**: the SSD lost an I/O completion and the kernel waits for its 30 s
-I/O timeout. Every process waiting on that disk stalls, including the ManyForge
+**Cause**: most likely a fault in how the Orin's PCIe controller delivers
+interrupts, seen with SSDs of several makes; it is not a ManyForge fault. The
+drive finishes the I/O, its completion interrupt is lost, and the kernel only
+looks again after its 30 s I/O timeout. Every process waiting on that disk stalls, including the ManyForge
 Manager, which writes its status files with a sync every 500 ms. A move already
 sent to the controller keeps executing; ManyForge's supervision may be delayed
 while it waits on the disk. The execution host's actions and
@@ -550,19 +554,16 @@ records (`historian_queue_overflow`).
 
 **Steps**:
 
-1. Candidate workaround (NVMe completion timeouts are confirmed; that power
-   saving (APST) causes them is not yet proven): disable NVMe power saving. Add `nvme_core.default_ps_max_latency_us=0` to the
-   kernel command line (Jetson: `/boot/extlinux/extlinux.conf`, `APPEND` line)
-   and reboot; check with `cat /sys/module/nvme_core/parameters/default_ps_max_latency_us`
-   (it prints `0`) and verify over time that `journalctl -k | grep nvme` shows no new timeouts
-   and the drive's temperature stays acceptable.
-   The SSD then stays in its working power states instead of its deep sleep
-   states: a few tenths of a watt more at idle and a slightly warmer drive,
-   with no effect on its wear (wear comes from writes). The drive throttles
-   itself before it overheats; check its temperature under load with
-   `sudo nvme smart-log /dev/nvme0` (`temperature`, compared with the drive's
-   warning temperature `wctemp` from `sudo nvme id-ctrl /dev/nvme0`, in kelvin).
-1. If it still happens, update the SSD firmware or use another drive.
+1. Confirm it: `journalctl -k | grep nvme` shows the `completion polled` lines
+   at the times of the stalls, and in `/proc/interrupts` every `nvme0q…` row
+   counts on CPU 0 only.
+1. Keep JetPack current: NVIDIA has acknowledged the fault for JetPack 7.2 on
+   Orin and is working on it
+   ([NVIDIA forum](https://forums.developer.nvidia.com/t/nvme-timeout-completion-polled/380388)).
+   Users there report that a kernel patch that routes these interrupts another
+   way (GICv2m) ends the stalls; NVIDIA has not released it.
+1. Don't expect a cure from the drive's power saving
+   (`nvme_core.default_ps_max_latency_us=0`): stalls continued without it.
 1. Until fixed, don't run a real robot on that host.
 
 ### Lite6 trocar FoundationPose stream is unstable or missing

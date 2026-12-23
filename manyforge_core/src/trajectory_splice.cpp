@@ -246,7 +246,8 @@ Result<TrajectoryDTO> build_quintic_trajectory_splice(const TrajectoryDTO& activ
 }
 
 Result<TrajectoryDTO> slice_future_trajectory(const TrajectoryDTO& trajectory,
-                                              const double start_path_s) {
+                                              const double start_path_s,
+                                              const bool keep_milestones) {
   if (!complete_curve(trajectory)) return rejected(ErrorReason::trajectory_splice_curve_invalid);
   if (!std::isfinite(start_path_s) ||
       start_path_s < trajectory.waypoints.front().time_from_start_s ||
@@ -274,6 +275,7 @@ Result<TrajectoryDTO> slice_future_trajectory(const TrajectoryDTO& trajectory,
   }
   if (!complete_curve(result))
     return rejected(ErrorReason::trajectory_splice_arithmetic_unrepresentable);
+  if (!keep_milestones) return Result<TrajectoryDTO>::Ok(std::move(result));
   if (const auto failure = rebase_milestones(trajectory, start_path_s, -start_path_s, 0.0,
                                              result.waypoints.back().time_from_start_s,
                                              result.cartesian_waypoint_times_s))

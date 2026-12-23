@@ -1,0 +1,55 @@
+{
+  "end": {
+    "component_id": null,
+    "end_reason": "completed",
+    "node_instance_id": null,
+    "rule_id": null,
+    "stopped_by": null
+  },
+  "history_record_kinds": [
+    "command_finished",
+    "operation_accepted",
+    "operation_acknowledge_completed_accepted",
+    "operation_completed",
+    "operation_executing",
+    "operation_planning",
+    "operation_prepared",
+    "operation_validating",
+    "program_node_attempt_finished",
+    "program_run_finished",
+    "program_run_started",
+    "runtime_scale_status_observed"
+  ],
+  "last_attempts": {
+    "close_gripper": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "move_back": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "move_to_ready": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "open_gripper": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "reopen_gripper": {
+      "error_code": null,
+      "outcome": "succeeded"
+    }
+  },
+  "node_statuses": {
+    "close_gripper": "success",
+    "main_sequence": "success",
+    "move_back": "success",
+    "move_to_ready": "success",
+    "open_gripper": "success",
+    "reopen_gripper": "success"
+  },
+  "run_finished_records": 1,
+  "state": "succeeded"
+}

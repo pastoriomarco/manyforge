@@ -3679,6 +3679,7 @@ void RunOwner::OnRequestSent(const NodeAttempt &attempt, const RequestRef reques
   record->blend_stopped = false;
   record->blend_reported = false;
   record->blend_withdrawn.reset();
+  record->blend_preparation_error = TypedError();
   record->blend_joined_into.reset();
   if (const auto *l1 = std::get_if<OutgoingRequest::L1>(&sent.frame)) {
     // The element the request went to (its robot): an owner recovery of its
@@ -6198,7 +6199,8 @@ void RunOwner::RecordBlendMiss(const NodeAttempt &attempt, const link::P2BlendRe
   // its reason names, the original refusal and the failing check.
   if (setup_.history != nullptr)
     setup_.history->BlendNotPossible(attempt, reason, operation_id, stop_id, join_failure, reason_node,
-                                     error_reason, check);
+                                     error_reason, check,
+                                     join_error.empty() ? std::nullopt : std::optional(join_error));
   state_sink_.OnRunChanged(setup_.program_run_id);
 }
 
@@ -6292,19 +6294,18 @@ void RunOwner::RecordUnarmedBlendEnd(const NodeRecord &record, const link::Submi
     // evidence of a preparation timeout.
     reason = link::P2BlendReasonCode::send_window_missed;
   } else if (!record.blend_blocked_by_publication && !prepared && record.blend_withdrawn) {
-    // B's preparation was withdrawn (a scene or B's motion changed) and not
-    // ready again by A's end: that change is the reason.
+    // B's preparation was withdrawn (a scene or B's motion changed) or failed,
+    // and none was ready again by A's end: that is the reason.
     reason = *record.blend_withdrawn;
+    if (reason == link::P2BlendReasonCode::preparation_failed) join_error = &record.blend_preparation_error;
   }
   if (!record.blend_blocked_by_publication && !arm_pending && prepared) {
     // Keep the preparation for Start even when the element supplied a miss.
     if (prep->second.join_miss) {
       reason = *prep->second.join_miss;
       reason_node = prep->second.join_miss_node;
-      if (reason == link::P2BlendReasonCode::joined_path_unavailable) {
-        join_failure = prep->second.join_failure;
-        join_error = &prep->second.join_error;
-      }
+      join_error = &prep->second.join_error;
+      if (reason == link::P2BlendReasonCode::joined_path_unavailable) join_failure = prep->second.join_failure;
     } else if (prep->second.joined_path_ready) {
       // OD-652, no silent exact end: B's joined path was ready but its arm
       // was not sent before A ended (an I/O confirm read or the gap still
@@ -6428,22 +6429,34 @@ bool RunOwner::HandlePreparationAnswer(const RequestRef request, const LinkFrame
     } else if (result != nullptr && result->preparation_id() == request.request_id &&
                result->status() == link::PreparationStatus::ready && !PreparationHeld(prep)) {
       prep.ready = true;
+      if (auto *source = Node(*prep.predecessor);
+          source != nullptr && source->blend_withdrawn == link::P2BlendReasonCode::preparation_failed) {
+        source->blend_withdrawn.reset();
+        source->blend_preparation_error = TypedError();
+      }
       prep.joined_path_ready = result->joined_path_ready();
       if (!prep.joined_path_ready) {
         if (const auto reason = result->join_miss(); reason.has_value()) {
           prep.join_miss = *reason;
           prep.join_miss_node.reset();
-          if (*reason == link::P2BlendReasonCode::joined_path_unavailable) {
+          if (const auto *refusal = result->error(); refusal != nullptr)
+            prep.join_error = TypedError::CopyOf(*refusal);
+          if (*reason == link::P2BlendReasonCode::joined_path_unavailable)
             if (const auto failure = result->join_failure(); failure.has_value())
               prep.join_failure = *failure;
-            if (const auto *refusal = result->error(); refusal != nullptr)
-              prep.join_error = TypedError::CopyOf(*refusal);
-          }
         }
       }
       if (prep.joined_path_ready) run_->RequestStep();
       state_sink_.OnRunChanged(setup_.program_run_id);
     } else {
+      // B could not be planned: its error says why A ends without a blend.
+      const link::LinkError *failure = frame != nullptr ? frame->refusal() : nullptr;
+      if (result != nullptr && result->status() == link::PreparationStatus::failed) failure = result->error();
+      if (failure != nullptr && !PreparationHeld(prep))
+        if (auto *source = Node(*prep.predecessor); source != nullptr && source->request == prep.attempted_after) {
+          source->blend_withdrawn = link::P2BlendReasonCode::preparation_failed;
+          source->blend_preparation_error = TypedError::CopyOf(*failure);
+        }
       DiscardMotionPreparation(prep, result != nullptr && result->status() == link::PreparationStatus::ready);
     }
     return true;

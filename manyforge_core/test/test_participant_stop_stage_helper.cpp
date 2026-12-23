@@ -49,10 +49,9 @@ std::optional<ErrorReason> CauseReason(const ErrorDTO& error) {
   return *error.cause->reason;
 }
 
-// CHANGED-BY: error-text slice (OD-516/518): a wrapped planner refusal keeps
-// its recommendation in its own members; the stage error carries no cause
-// details (OD-547 (3)), so the planner's choice shows as its stop_disposition
-// (planner_failed).
+// A wrapped planner refusal's details, its recommendation among them, are the
+// stage error's own (a cause holds none); the planner's choice also shows as
+// its stop_disposition (planner_failed).
 bool RecommendsHardStop(const ErrorDTO& error) {
   const auto& details = StopDetails(error);
   return details.recommended_disposition == RecommendedDisposition::hard_stop ||
@@ -1628,6 +1627,11 @@ TEST(ParticipantStopStageHelperTest, SpringBackSubstitutionUsesTheSameReplaceTim
   ASSERT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kSucceeded) << ErrorJson(*result.error);
   EXPECT_EQ(result.actual_provider_contract_mode, MotionControlledStopMode::kSpringBackHold);
   EXPECT_EQ(result.recoverable_substitution_reason, "soft_on_path_remaining_time_short");
+  EXPECT_EQ(result.refused_modes,
+            (std::vector<StopRefusedMode>{{MotionInterruptStopMode::kSoftOnPath,
+                                           ErrorReason::soft_on_path_remaining_time_short}}));
+  EXPECT_EQ(result.executed_mode, MotionInterruptStopMode::kSpringBackHold);
+  EXPECT_FALSE(result.brake_fallback.has_value());
   const auto replaces = Replaces(world.port);
   ASSERT_EQ(replaces.size(), 1U);
   EXPECT_LT(replaces.front().trajectory.waypoints.front().time_from_start_s, 0.0);
@@ -2060,6 +2064,8 @@ TEST(ParticipantStopStageHelperTest, PlannerChosenHardStopIsTaggedForTheKernel) 
   EXPECT_EQ(CauseReason(*result.error), ErrorReason::initial_path_deviation_exceeds_limit);
   EXPECT_EQ(StopDetails(*result.error).stop_disposition,
             StopDisposition::planner_selected_hard_stop);
+  // The planner's own details stay on the stage error (a cause holds none).
+  EXPECT_EQ(StopDetails(*result.error).recommended_disposition, RecommendedDisposition::hard_stop);
 }
 
 // Real Lite 6: the measured position trails the
@@ -2505,6 +2511,10 @@ TEST(ParticipantStopStageHelperTest, RefusedOrUninstalledBrakeFallsBackToTheCanc
     const auto& evidence = EvidenceObject(result);
     EXPECT_EQ(Text(evidence, "hard_stop_level"), "jtc_cancel_decelerate_on_cancel");
     EXPECT_EQ(Text(evidence, "hard_stop_fallback_reason"), "controlled_hard_stop_refused");
+    EXPECT_EQ(result.brake_fallback,
+              (StopBrakeFallback{HardStopLevel::jtc_cancel_decelerate_on_cancel,
+                                 "controlled_hard_stop_refused"}));
+    EXPECT_TRUE(result.refused_modes.empty());
     EXPECT_EQ(Text(std::get<JsonObjectDTO>(evidence.at("post_command_sample").value),
                    "finish_basis"),
               "cancel_reference_at_rest");

@@ -416,7 +416,8 @@ TEST(ManagerApplyHistory, AppliedDocumentsAreReadThroughTheStoreReaders) {
 
 TEST(ManagerApplyHistory, TheStartRecordNamesTheSiteSettings) {
   const auto settings = Document("site_settings", "{\"site\":true}");
-  const auto event = ApplicationStartedEvent(kStart, settings, Time());
+  const auto software = Document("software", "{\"version\":\"1\"}");
+  const auto event = ApplicationStartedEvent(kStart, settings, software, Time());
   EXPECT_EQ(event.component, "manyforge.manager");
   EXPECT_EQ(event.event_type, "application_started");
   const auto payload = Payload(event);
@@ -426,15 +427,34 @@ TEST(ManagerApplyHistory, TheStartRecordNamesTheSiteSettings) {
   EXPECT_EQ(Member(payload, "history_format").as_number(), static_cast<double>(SqliteEventHistoryStore::FormatVersion()));
   EXPECT_EQ(Member(payload, "retention_budgets").as_array().size(), SqliteEventHistoryStore::RetentionBudgets().size());
   // Without a site settings document it names none.
-  const auto without = Payload(ApplicationStartedEvent(kStart, std::nullopt, Time()));
+  const auto without = Payload(ApplicationStartedEvent(kStart, std::nullopt, software, Time()));
   EXPECT_EQ(without.find_object_member("site_settings_digest"), nullptr);
-  EXPECT_TRUE(Member(without, "content").as_array().empty());
+  ASSERT_EQ(Member(without, "content").as_array().size(), 1U);
+  EXPECT_EQ(Member(Member(without, "content").as_array().front(), "role").as_string(), "software");
   // It is a change-log record: it syncs its commit.
   TemporaryDirectory directory;
   SqliteEventHistoryStore store(directory.path(), kStart);
   EXPECT_EQ(store.Append(event), IEventHistoryStore::AppendStatus::kStored);
   EXPECT_TRUE(store.LastCommitDurable());
   store.Close();
+}
+
+// What ran: the version, the image's facts and the environment overrides that
+// change motion, and no other variable.
+TEST(ManagerApplyHistory, TheSoftwareDocumentNamesTheVersionAndTheOverrides) {
+  ASSERT_EQ(::setenv("MANYFORGE_IMAGE_REVISION", "abc", 1), 0);
+  ASSERT_EQ(::setenv("MANYFORGE_EXPERIMENTAL_RELEASE_TIMER_LATENCY_MS", "3", 1), 0);
+  ASSERT_EQ(::setenv("MANYFORGE_OTHER_SETTING", "hidden", 1), 0);
+  const auto document = SoftwareDocument();
+  ::unsetenv("MANYFORGE_IMAGE_REVISION");
+  ::unsetenv("MANYFORGE_EXPERIMENTAL_RELEASE_TIMER_LATENCY_MS");
+  ::unsetenv("MANYFORGE_OTHER_SETTING");
+  EXPECT_EQ(document.role, "software");
+  EXPECT_NE(document.bytes.find("\"version\":\""), std::string::npos);
+  EXPECT_NE(document.bytes.find("\"revision\":\"abc\""), std::string::npos);
+  EXPECT_NE(document.bytes.find("\"MANYFORGE_EXPERIMENTAL_RELEASE_TIMER_LATENCY_MS\":\"3\""),
+            std::string::npos);
+  EXPECT_EQ(document.bytes.find("hidden"), std::string::npos);
 }
 
 TEST(ManagerApplyHistory, ASetOfTheClockIsRecordedFromTheKnownOffset) {

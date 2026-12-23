@@ -57,6 +57,7 @@ shapes:
         active_tcp_changed: {shape: active_tcp_change_v3}
         io_anomaly_recorded: {shape: io_anomaly_recorded_v1}
         data_exchange_finished: {shape: data_exchange_finished_v1}
+        cell_latch_changed: {shape: cell_latch_changed_v1}
 
   operation_journal_record_v11:
     producers: ["SOJ:1316-1325 RecordValue", "callers SOJ:2277-2279, 2294-2296, 2318-2320, 2353-2356"]
@@ -379,6 +380,7 @@ shapes:
                 kind: {type: string, presence: required, enum: [angular, linear]}
                 value: {type: number, presence: required, note: "rad/s for angular, m/s for linear"}
       planning_attempt_index: {type: integer, presence: omittable, note: "OD-559 (4): zero-based planning attempt ordinal"}
+      replan_error: {type: object, presence: omittable, ref: LinkError, note: "why the first path was rejected and planned again; planning_attempt_index counts the attempts"}
 
   journal_operation_state:
     producers: ["SOJ:996-1071 OperationStateValue"]
@@ -537,6 +539,34 @@ shapes:
                   escalated: {type: bool, presence: required}
                   stop_path_collision: {type: bool, presence: required}
                   error_code: {type: string, presence: nullable}
+                  deviation:
+                    type: object
+                    presence: omittable
+                    note: "why the participant's Stop ran differently than asked; absent: it ran as asked (rows written before this member existed lack it too)"
+                    members:
+                      failed_stages:
+                        type: array
+                        presence: required
+                        note: "every stage that was not carried out, in stage order; its error whole"
+                        items:
+                          type: object
+                          members:
+                            stage_index: {type: integer, presence: required}
+                            stage_kind: {type: string, presence: required, enum: [nominal, controlled_fallback, software_hard, safety_system_request]}
+                            error: {type: object, presence: required, ref: LinkError}
+                      refused_modes:
+                        type: array
+                        presence: required
+                        note: "modes the containing stage refused, in the order tried: the first is the mode asked for; a failed stage names its own in its error"
+                        items:
+                          type: object
+                          members:
+                            mode: {type: string, presence: required, enum: [spring_back_hold, soft_on_path, hard_deceleration, spring_back_fast]}
+                            reason: {type: string, presence: nullable, ref: ErrorReason}
+                      executed_mode: {type: string, presence: nullable, enum: [spring_back_hold, soft_on_path, hard_deceleration, spring_back_fast], note: "set exactly when refused_modes is not empty"}
+                      hard_stop_level: {type: string, presence: nullable, enum: [goal_already_terminal, controlled_hard_stop, jtc_cancel_decelerate_on_cancel], note: "what ran instead of the controlled brake; set exactly with hard_stop_fallback_reason"}
+                      hard_stop_fallback_reason: {type: string, presence: nullable, note: "participant_stop_stage_helper.cpp RunHardStage"}
+                      monitoring_lost: {type: object, presence: omittable, ref: LinkError, note: "the runtime collision checks were lost while this Stop ran: the rest of it ran unmonitored (first loss whole; absent when that loss started the Stop)"}
 
   # --- the two further journal_payload families (not asked; reported) -------
 
@@ -577,6 +607,27 @@ shapes:
       anomaly: {type: string, presence: required, enum: [output_overwritten, wrong_io_seq_number, output_externally_set], note: "io_write_model.hpp IoAnomaly tokens"}
       alarm: {type: bool, presence: required, note: "some anomaly the record holds has the reaction alarm"}
       error: {type: object, presence: required, ref: LinkError}
+  cell_latch_changed_v1:
+    producers: ["SOJ WriteCellLatchChanged"]
+    note: >-
+      The cell latched, or its latch cleared: two rows per episode, whatever its causes do
+      meanwhile. What happened to a cause's component is whole in its own alarm
+      (component_fault, component_estop, component_offline) or its failed Stop's event.
+    members:
+      api_version: {type: string, presence: required, enum: ["manyforge.cell_latch_changed.v1"]}
+      latched: {type: bool, presence: required}
+      causes:
+        type: array
+        presence: required
+        note: "latched: what latched the cell; cleared: everything that held it meanwhile. One entry per component and kind"
+        items:
+          type: object
+          members:
+            component_id: {type: string, presence: required}
+            kind: {type: string, presence: required, enum: [fault, offline, activity_unknown, stop], note: "component_state.cpp CellLatchCauseKind tokens"}
+            code: {type: string, presence: nullable, note: "the fault or stop code, or the component state's reason (stop_unconfirmed: its last Stop failed)"}
+      duration_ns: {type: integer, presence: nullable, note: "int64_text_above_2^53; set exactly when cleared"}
+      more_causes: {type: unsigned, presence: omittable, note: "more causes were present than the 16 listed; approximate count, not the number of distinct causes; absent when all are listed"}
   data_exchange_finished_v1:
     producers: ["SOJ WriteDataExchangeCompleted"]
     members:

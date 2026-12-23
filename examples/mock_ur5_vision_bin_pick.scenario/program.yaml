@@ -310,12 +310,12 @@
                             "position_max_m": [
                               0,
                               0,
-                              0
+                              0.165
                             ],
                             "position_min_m": [
                               0,
                               0,
-                              0
+                              0.165
                             ]
                           },
                           "search_strategy": "first_feasible"
@@ -329,8 +329,8 @@
                         },
                         "tool_completion_timeout_s": 15.0,
                         "tool_position": {
-                          "kind": "named_preset",
-                          "name": "closed"
+                          "kind": "angular_rad",
+                          "value_rad": 0.6
                         },
                         "tool_target": {
                           "command_target_id": "gripper",
@@ -347,6 +347,7 @@
                           "component_id": "ur5_robot",
                           "frame_id": "base"
                         },
+                        "execution_timeout_s": 30.0,
                         "target": {
                           "command_target_id": "arm",
                           "component_id": "ur5_robot"
@@ -396,6 +397,7 @@
                             "rule_id": "selected_object_grasp"
                           }
                         ],
+                        "execution_timeout_s": 30.0,
                         "target": {
                           "command_target_id": "arm",
                           "component_id": "ur5_robot"
@@ -469,6 +471,7 @@
                           "component_id": "ur5_robot",
                           "frame_id": "base"
                         },
+                        "execution_timeout_s": 30.0,
                         "target": {
                           "command_target_id": "arm",
                           "component_id": "ur5_robot"
@@ -535,7 +538,7 @@
                           "position_m": [
                             0.22,
                             0.26,
-                            0.28
+                            0.185
                           ]
                         },
                         "selected_object_id": "left_part",
@@ -566,6 +569,7 @@
                           "component_id": "ur5_robot",
                           "frame_id": "base"
                         },
+                        "execution_timeout_s": 30.0,
                         "target": {
                           "command_target_id": "arm",
                           "component_id": "ur5_robot"
@@ -592,6 +596,7 @@
                           "component_id": "ur5_robot",
                           "frame_id": "base"
                         },
+                        "execution_timeout_s": 30.0,
                         "target": {
                           "command_target_id": "arm",
                           "component_id": "ur5_robot"
@@ -655,6 +660,7 @@
                           "component_id": "ur5_robot",
                           "frame_id": "base"
                         },
+                        "execution_timeout_s": 30.0,
                         "target": {
                           "command_target_id": "arm",
                           "component_id": "ur5_robot"
@@ -784,12 +790,12 @@
                             "position_max_m": [
                               0,
                               0,
-                              0
+                              0.165
                             ],
                             "position_min_m": [
                               0,
                               0,
-                              0
+                              0.165
                             ]
                           },
                           "search_strategy": "first_feasible"
@@ -803,8 +809,8 @@
                         },
                         "tool_completion_timeout_s": 15.0,
                         "tool_position": {
-                          "kind": "named_preset",
-                          "name": "closed"
+                          "kind": "angular_rad",
+                          "value_rad": 0.6
                         },
                         "tool_target": {
                           "command_target_id": "gripper",
@@ -821,6 +827,7 @@
                           "component_id": "ur5_robot",
                           "frame_id": "base"
                         },
+                        "execution_timeout_s": 30.0,
                         "target": {
                           "command_target_id": "arm",
                           "component_id": "ur5_robot"
@@ -870,6 +877,7 @@
                             "rule_id": "selected_object_grasp"
                           }
                         ],
+                        "execution_timeout_s": 30.0,
                         "target": {
                           "command_target_id": "arm",
                           "component_id": "ur5_robot"
@@ -943,6 +951,7 @@
                           "component_id": "ur5_robot",
                           "frame_id": "base"
                         },
+                        "execution_timeout_s": 30.0,
                         "target": {
                           "command_target_id": "arm",
                           "component_id": "ur5_robot"
@@ -1009,7 +1018,7 @@
                           "position_m": [
                             0.22,
                             -0.26,
-                            0.28
+                            0.185
                           ]
                         },
                         "selected_object_id": "right_part",
@@ -1040,6 +1049,7 @@
                           "component_id": "ur5_robot",
                           "frame_id": "base"
                         },
+                        "execution_timeout_s": 30.0,
                         "target": {
                           "command_target_id": "arm",
                           "component_id": "ur5_robot"
@@ -1066,6 +1076,7 @@
                           "component_id": "ur5_robot",
                           "frame_id": "base"
                         },
+                        "execution_timeout_s": 30.0,
                         "target": {
                           "command_target_id": "arm",
                           "component_id": "ur5_robot"
@@ -1129,6 +1140,7 @@
                           "component_id": "ur5_robot",
                           "frame_id": "base"
                         },
+                        "execution_timeout_s": 30.0,
                         "target": {
                           "command_target_id": "arm",
                           "component_id": "ur5_robot"
@@ -1254,7 +1266,7 @@
         "position_m": [
           0.45,
           0,
-          -0.021
+          -0.023
         ]
       },
       "scene_resource_id": "table",

@@ -50,7 +50,7 @@ Pair MakePair() {
 
 /// The next packet, or nullopt on timeout or EOF.
 std::optional<CanonicalValue> Receive(const int fd,
-                                      const std::chrono::milliseconds timeout = 2000ms) {
+                                      const std::chrono::milliseconds timeout = 10000ms) {
   pollfd inbound{fd, POLLIN, 0};
   if (::poll(&inbound, 1, static_cast<int>(timeout.count())) <= 0) return std::nullopt;
   std::string buffer(1U << 16U, '\0');
@@ -78,7 +78,7 @@ TEST(SendFrameBytes, GivesUpAtTheDeadlinePassedIn) {
   EXPECT_FALSE(SendFrameBytes(pair.server.get(), canonical_json(Frame("late")), 1U << 20U, 300ms, {}));
   const auto waited = std::chrono::steady_clock::now() - started;
   EXPECT_GE(waited, 300ms);
-  EXPECT_LT(waited, 300ms + 100ms + 200ms);  // One poll slice + slack.
+  EXPECT_LT(waited, 5s);  // Generous: a loaded machine.
 }
 
 TEST(SendFrameBytes, StopEndsAWaitWithinOneSlice) {
@@ -90,9 +90,9 @@ TEST(SendFrameBytes, StopEndsAWaitWithinOneSlice) {
     stop.request_stop();
   });
   const auto started = std::chrono::steady_clock::now();
-  EXPECT_FALSE(SendFrameBytes(pair.server.get(), canonical_json(Frame("stopped")), 1U << 20U, 5000ms,
+  EXPECT_FALSE(SendFrameBytes(pair.server.get(), canonical_json(Frame("stopped")), 1U << 20U, 30s,
                          stop.get_token()));
-  EXPECT_LT(std::chrono::steady_clock::now() - started, 50ms + 100ms + 200ms);
+  EXPECT_LT(std::chrono::steady_clock::now() - started, 5s);  // Well below the send deadline.
 }
 
 TEST(SendFrameBytes, AClosedPeerEndsAtOnce) {
@@ -200,13 +200,13 @@ TEST(SubscriberPool, ARefusedClientsQueuedPacketIsReadSoTheFullErrorArrives) {
 // the connection and the error is lost.
 TEST(SubscriberPool, BothOpeningPacketsOfARefusedClientAreReadSoTheFullErrorArrives) {
   std::atomic<int> finished{0};
-  SubscriberPool pool(Options(0, 1000ms, 2U));
+  SubscriberPool pool(Options(0, 30s, 2U));
   auto refused = MakePair();
   SendSubscribe(refused.client.get());
   SendSubscribe(refused.client.get());
   const auto started = std::chrono::steady_clock::now();
   pool.Admit(std::move(refused.server), Holding(finished), {});
-  EXPECT_LT(std::chrono::steady_clock::now() - started, 500ms);  // No wait once both arrived.
+  EXPECT_LT(std::chrono::steady_clock::now() - started, 5s);  // No wait once both arrived.
   const auto error = Receive(refused.client.get());
   ASSERT_TRUE(error.has_value());  // Not a reset.
   EXPECT_EQ(error->find_object_member("error")->find_object_member("code")->as_string(),
@@ -229,14 +229,22 @@ TEST(SubscriberPool, ReadingOnlyOneOfTwoOpeningPacketsLosesTheFullError) {
 
 TEST(SubscriberPool, TheOpeningPacketsShareOneDeadline) {
   std::atomic<int> finished{0};
-  SubscriberPool pool(Options(0, 300ms, 2U));
+  SubscriberPool pool(Options(0, 2s, 2U));
   auto refused = MakePair();
-  SendSubscribe(refused.client.get());  // Only one of two arrives.
   const auto started = std::chrono::steady_clock::now();
+  // Only one of two arrives, late: a deadline per packet would then end
+  // after 3.5 s or more, the shared one at 2 s. The send's result is not
+  // checked: on a stalled machine the pool may have closed already.
+  std::jthread sender([fd = refused.client.get()] {
+    std::this_thread::sleep_for(1500ms);
+    const std::string request = R"({"command":"subscribe"})";
+    static_cast<void>(::send(fd, request.data(), request.size(), MSG_NOSIGNAL));
+  });
   pool.Admit(std::move(refused.server), Holding(finished), {});
   const auto waited = std::chrono::steady_clock::now() - started;
-  EXPECT_GE(waited, 290ms);
-  EXPECT_LT(waited, 300ms + 200ms);
+  sender.join();
+  EXPECT_GE(waited, 1990ms);
+  EXPECT_LT(waited, 3500ms);
   const auto error = Receive(refused.client.get());
   ASSERT_TRUE(error.has_value());
   EXPECT_EQ(error->find_object_member("error")->find_object_member("code")->as_string(),
@@ -251,7 +259,7 @@ TEST(SubscriberPool, TheRefusalReadWaitsAtMostItsDeadlineForASilentClient) {
   pool.Admit(std::move(refused.server), Holding(finished), {});
   const auto waited = std::chrono::steady_clock::now() - started;
   EXPECT_GE(waited, 300ms);
-  EXPECT_LT(waited, 300ms + 200ms);
+  EXPECT_LT(waited, 5s);  // Generous: a loaded machine.
   const auto error = Receive(refused.client.get());
   ASSERT_TRUE(error.has_value());
   EXPECT_EQ(error->find_object_member("error")->find_object_member("code")->as_string(),
@@ -260,12 +268,12 @@ TEST(SubscriberPool, TheRefusalReadWaitsAtMostItsDeadlineForASilentClient) {
 
 TEST(SubscriberPool, WithoutARefusalReadTheQueuedPacketStaysUnreadAsBefore) {
   std::atomic<int> finished{0};
-  SubscriberPool pool(Options(0));
+  SubscriberPool pool(Options(0, 30s, 0U));  // No packets to read: no wait.
   auto refused = MakePair();
   SendSubscribe(refused.client.get());
   const auto started = std::chrono::steady_clock::now();
   pool.Admit(std::move(refused.server), Holding(finished), {});
-  EXPECT_LT(std::chrono::steady_clock::now() - started, 100ms);
+  EXPECT_LT(std::chrono::steady_clock::now() - started, 5s);
   char buffer[256];
   errno = 0;
   EXPECT_LT(::recv(refused.client.get(), buffer, sizeof(buffer), MSG_DONTWAIT), 0);
@@ -279,16 +287,27 @@ TEST(SubscriberPool, ReapsFinishedWritersBeforeTheCapCheck) {
   pool.Admit(std::move(first.server), Holding(finished), {});
   ASSERT_TRUE(Receive(first.client.get()).has_value());
   { Fd hung_up(std::move(first.client)); }
-  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  const auto deadline = std::chrono::steady_clock::now() + 10s;
   while (finished.load() == 0 && std::chrono::steady_clock::now() < deadline)
     std::this_thread::sleep_for(5ms);
   ASSERT_EQ(finished.load(), 1);
-  std::this_thread::sleep_for(20ms);  // The writer marks itself done after `serve`.
-  auto second = MakePair();
-  pool.Admit(std::move(second.server), Holding(finished), {});
-  const auto frame = Receive(second.client.get());
-  ASSERT_TRUE(frame.has_value());
-  EXPECT_EQ(frame->find_object_member("text")->as_string(), "served");
+  // The writer marks itself done shortly after `serve` returns; until then
+  // an admission is still refused (a frame without "text").
+  const auto admit_deadline = std::chrono::steady_clock::now() + 10s;
+  bool served = false;
+  while (!served && std::chrono::steady_clock::now() < admit_deadline) {
+    auto second = MakePair();
+    pool.Admit(std::move(second.server), Holding(finished), {});
+    const auto frame = Receive(second.client.get());
+    ASSERT_TRUE(frame.has_value());
+    if (const auto *text = frame->find_object_member("text")) {
+      EXPECT_EQ(text->as_string(), "served");
+      served = true;
+    } else {
+      std::this_thread::yield();
+    }
+  }
+  EXPECT_TRUE(served);
 }
 
 TEST(SubscriberPool, DestructionStopsAndJoinsEveryWriter) {

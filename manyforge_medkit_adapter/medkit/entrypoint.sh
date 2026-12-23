@@ -1,8 +1,9 @@
 #!/bin/bash
 # The optional medkit container: fault manager, gateway and ManyForge's
-# bridge, outside ManyForge's core and execution path. The container ends
-# when any of the three ends; its restart policy starts it again and the
-# bridge reconciles on connect.
+# bridge, outside ManyForge's core and execution path. The bridge runs the
+# gateway as its child and starts it again when the applied cell changed. The
+# container ends when any of the three ends; its restart policy starts it
+# again and the bridge reconciles on connect.
 set -eo pipefail
 
 # shellcheck disable=SC1090,SC1091
@@ -37,47 +38,19 @@ if [[ ! -f "$manifest" ]]; then
   # Until the bridge has read the applied cell.
   printf '%s\n' '{"manifest_version": "1.0", "metadata": {"name": "manyforge", "version": "0", "description": "Waiting for the applied cell"}, "areas": [], "components": [], "apps": []}' > "$manifest"
 fi
-# Secrets for this start only. The bridge is the gateway's one client, with the
-# deployer role: the manifest reload, nothing else.
+# The gateway refuses every write: authentication is on and no client exists.
+# It still wants a signing secret, a new one for this start.
 secret=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
-bridge_secret=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
-gateway_host=${MANYFORGE_MEDKIT_GATEWAY_HOST:-127.0.0.1}
-gateway_port=${MANYFORGE_MEDKIT_GATEWAY_PORT:-8080}
-case "$gateway_host" in
-  0.0.0.0 | ::) bridge_gateway_host=127.0.0.1 ;;
-  *) bridge_gateway_host=$gateway_host ;;
-esac
-gateway_url="http://$bridge_gateway_host:$gateway_port"
 
 ros2 run ros2_medkit_fault_manager fault_manager_node --ros-args \
   -r __node:=fault_manager --params-file /opt/manyforge/medkit/fault_manager.yaml &
-fault_manager_pid=$!
-ros2 run ros2_medkit_gateway gateway_node --ros-args \
+# The executable itself, not `ros2 run`: the bridge signals this process.
+gateway=$(ros2 pkg prefix ros2_medkit_gateway)/lib/ros2_medkit_gateway/gateway_node
+PYTHONPATH="/opt/manyforge${PYTHONPATH:+:$PYTHONPATH}" python3 -m manyforge_medkit_adapter.adapter -- \
+  "$gateway" --ros-args \
   --params-file /opt/manyforge/medkit/gateway.yaml \
-  -p "server.host:=$gateway_host" \
-  -p "server.port:=$gateway_port" \
+  -p "server.host:=${MANYFORGE_MEDKIT_GATEWAY_HOST:-127.0.0.1}" \
+  -p "server.port:=${MANYFORGE_MEDKIT_GATEWAY_PORT:-8080}" \
   -p "discovery.manifest_path:=$manifest" \
-  -p "auth.jwt_secret:=$secret" \
-  -p "auth.clients:=[\"manyforge-bridge:$bridge_secret:deployer\"]" &
-gateway_pid=$!
-
-# The bridge starts once the gateway answers, so its first manifest reload
-# reaches it. No time limit: the wait ends when the gateway answers, or when
-# the gateway or the fault manager exits, which ends the container.
-until curl -fsS -o /dev/null --max-time 5 "$gateway_url/api/v1/health" 2>/dev/null; do
-  for pid in "$fault_manager_pid" "$gateway_pid"; do
-    if ! kill -0 "$pid" 2>/dev/null; then
-      status=0
-      wait "$pid" || status=$?
-      echo "medkit process $pid exited ($status) before the gateway answered" >&2
-      exit "$status"
-    fi
-  done
-  sleep 0.2
-done
-
-MANYFORGE_MEDKIT_GATEWAY_URL=$gateway_url \
-  MANYFORGE_MEDKIT_GATEWAY_CLIENT_ID=manyforge-bridge \
-  MANYFORGE_MEDKIT_GATEWAY_CLIENT_SECRET=$bridge_secret \
-  PYTHONPATH=/opt/manyforge python3 -m manyforge_medkit_adapter.adapter &
+  -p "auth.jwt_secret:=$secret" &
 wait -n

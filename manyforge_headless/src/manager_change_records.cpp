@@ -4,7 +4,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
+#include <string_view>
 #include <utility>
+
+#include <unistd.h>
 
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/types/client_address.hpp>
@@ -181,15 +185,47 @@ HistorianEvent ApplyFinishedEvent(const component_manager::PersistedManagerApply
                             time.occurred_at_ns, time.occurred_at_utc_ns, CanonicalValue(std::move(payload)));
 }
 
+AppliedDocument SoftwareDocument() {
+  // A bound per value: these are short settings, not documents.
+  const auto value = [](const std::string_view text) {
+    return CanonicalValue(content_identity::utf8_nfc_escaping_invalid(text.substr(0U, 256U)));
+  };
+  Object image;
+  for (const auto &[variable, member] :
+       {std::pair{"MANYFORGE_IMAGE_VERSION", "version"},
+        std::pair{"MANYFORGE_IMAGE_REVISION", "revision"},
+        std::pair{"MANYFORGE_IMAGE_BASE", "base_image"}})
+    if (const char *text = std::getenv(variable); text != nullptr && *text != '\0')
+      image.emplace_back(member, value(text));
+  Object overrides;
+  for (char **entry = ::environ; entry != nullptr && *entry != nullptr; ++entry) {
+    const std::string_view variable(*entry);
+    const auto equals = variable.find('=');
+    if (equals == std::string_view::npos) continue;
+    for (const std::string_view prefix :
+         {"MANYFORGE_EXPERIMENTAL_", "MANYFORGE_SCHEDULED_", "MANYFORGE_VALIDATION_"})
+      if (variable.starts_with(prefix))
+        overrides.emplace_back(std::string(variable.substr(0U, equals)),
+                               value(variable.substr(equals + 1U)));
+  }
+  return {"software", std::string(kJsonMediaType),
+          content_identity::canonical_json(CanonicalValue(
+              Object{{"image", CanonicalValue(std::move(image))},
+                     {"overrides", CanonicalValue(std::move(overrides))},
+                     {"version", CanonicalValue(MANYFORGE_SOFTWARE_VERSION)}}))};
+}
+
 HistorianEvent ApplicationStartedEvent(const std::string &application_start_id,
                                        const std::optional<AppliedDocument> &site_settings,
+                                       const AppliedDocument &software,
                                        const HistorianRecordTime &time) {
   Object payload{{"schema_version", CanonicalValue("manyforge.application_started.v1")},
                  {"application_start_id", CanonicalValue(application_start_id)}};
   if (site_settings.has_value())
     payload.emplace_back("site_settings_digest", CanonicalValue(AppliedDocumentDigest(*site_settings)));
-  payload.emplace_back("content", ContentRefs(site_settings.has_value() ? std::vector{*site_settings}
-                                                                          : std::vector<AppliedDocument>{}));
+  std::vector<AppliedDocument> documents{software};
+  if (site_settings.has_value()) documents.insert(documents.begin(), *site_settings);
+  payload.emplace_back("content", ContentRefs(documents));
   payload.emplace_back("history_format", Number(SqliteEventHistoryStore::FormatVersion()));
   Array budgets;
   for (const auto &[name, bytes] : SqliteEventHistoryStore::RetentionBudgets())

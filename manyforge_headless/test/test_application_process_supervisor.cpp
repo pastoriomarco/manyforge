@@ -354,6 +354,12 @@ TEST(ApplicationProcessSupervisor, StopsAllInParallelAndKillsOnlyWhenForced) {
   EXPECT_NE(log.find("application stop: headless exited pid="),
             std::string::npos);
   EXPECT_NE(log.find(" signal=9"), std::string::npos);
+  // The killed process, for the application stop's History record; once.
+  const auto killed_processes = supervisor.TakeKilled();
+  ASSERT_EQ(killed_processes.size(), 1U);
+  EXPECT_EQ(killed_processes.front().first, core::ApplicationRole::kHeadless);
+  EXPECT_GT(killed_processes.front().second, 0);
+  EXPECT_TRUE(supervisor.TakeKilled().empty());
   std::filesystem::remove_all(root);
 }
 

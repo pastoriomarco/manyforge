@@ -7,10 +7,12 @@ import {
   fullId, isApplicationStartId, parseIdFilter, type ApplicationStartId, type DisplayIdKind,
 } from '../api/applicationIdentity';
 import type { HistorianDetail, HistorianEvent, HistorianRetention, ProgramNodeCounts } from '../types/headless';
-import { parseProgramRunEnd } from '../api/parsers/components';
+import { parseProgramRunEnd, parseTypedError } from '../api/parsers/components';
 import { parseProgramNodeCounts } from '../api/parsers/historian';
 import { ErrorCutHint, NodeCountsTable } from './ProgramHistoryRecords';
 import { codedErrorText, localText, runEndPresentation, utcText, type RunEndPresentation } from '../state/componentPresentation';
+import { humanizeReasonCode, structuredErrorText, typedErrorDisplay } from '../state/structuredError';
+import { historyRecordLines } from './historyRecordFacts';
 import { copyToClipboard } from '../utils/clipboard';
 import type { NoticeHistoryRef } from '../state/workbenchNotices';
 
@@ -841,7 +843,9 @@ export function ExecutionHistoryPanel({
               {typeof selectedDetail.event.payload.code === 'string'
                 && <p><strong>{codedErrorText({ code: selectedDetail.event.payload.code })}</strong></p>}
               <HistoryRunEnd payload={selectedDetail.event.payload} />
+              {historyRecordLines(selectedDetail.event).map((line, index) => <p role="status" key={index}>{line}</p>)}
               <HistoryBlendJoined event={selectedDetail.event} />
+              <HistoryStopDeviations event={selectedDetail.event} />
               <HistoryErrorCut payload={selectedDetail.event.payload} />
               <HistoryNodeCounts event={selectedDetail.event} />
               <HistoryReferences payload={selectedDetail.event.payload} onUse={applyReference} />
@@ -915,6 +919,73 @@ function HistoryBlendJoined({ event }: { event: HistorianEvent }) {
   const into = historyBlendJoinedInto(event.eventType, event.payload);
   if (into === null) return null;
   return <p role="status">Blended into <code>{into}</code></p>;
+}
+
+const STOP_STAGE_LABELS: Record<string, string> = {
+  nominal: 'Gentle stop',
+  controlled_fallback: 'Fallback stop',
+  software_hard: 'Hard stop',
+  safety_system_request: 'Safety system stop',
+};
+
+const STOP_MODE_LABELS: Record<string, string> = {
+  soft_on_path: 'soft stop on the path',
+  spring_back_hold: 'spring back and hold',
+  spring_back_fast: 'fast spring back',
+  hard_deceleration: 'hard stop',
+};
+
+const HARD_STOP_LEVEL_LABELS: Record<string, string> = {
+  goal_already_terminal: 'the motion had already ended',
+  controlled_hard_stop: 'the controlled brake was used',
+  jtc_cancel_decelerate_on_cancel: "the controller's own cancel was used",
+};
+
+const memberRecord = (value: unknown): Record<string, unknown> => (
+  typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {});
+const memberRecords = (value: unknown): Record<string, unknown>[] => (
+  Array.isArray(value) ? value.map(memberRecord) : []);
+const labelled = (labels: Record<string, string>, token: unknown): string => (
+  labels[String(token)] ?? humanizeReasonCode(String(token)));
+
+/** Why a completed Stop ran differently than asked: one line per deviation, none when it ran as asked. */
+export function historyStopDeviations(eventType: string, payload: Record<string, unknown>): string[] {
+  if (eventType !== 'stop_event_completed') return [];
+  const covered = memberRecords(memberRecord(payload.journal_payload).covered);
+  return covered.flatMap((entry) => {
+    const deviation = memberRecord(entry.deviation);
+    const lines = memberRecords(deviation.failed_stages).map((failed) => (
+      `${labelled(STOP_STAGE_LABELS, failed.stage_kind)} not carried out: ${
+        structuredErrorText(typedErrorDisplay(parseTypedError(failed.error, 'history.failed_stage.error'), null))}`));
+    const refused = memberRecords(deviation.refused_modes);
+    if (refused.length > 0) {
+      const modes = refused.map(({ mode, reason }) => `${labelled(STOP_MODE_LABELS, mode)}${
+        typeof reason === 'string' ? ` (${codedErrorText({ code: reason, message: humanizeReasonCode(reason) })})` : ''}`);
+      lines.push(`Stopped with ${labelled(STOP_MODE_LABELS, deviation.executed_mode)} instead of ${modes.join(', then ')}`);
+    }
+    if (typeof deviation.hard_stop_fallback_reason === 'string') {
+      lines.push(`Hard stop brake not used, ${labelled(HARD_STOP_LEVEL_LABELS, deviation.hard_stop_level)}: ${
+        codedErrorText({
+          code: deviation.hard_stop_fallback_reason, message: humanizeReasonCode(deviation.hard_stop_fallback_reason),
+        })}`);
+    }
+    if (deviation.monitoring_lost !== undefined) {
+      lines.push(`Collision checks lost while stopping, the rest of the Stop ran without them: ${structuredErrorText(
+        typedErrorDisplay(parseTypedError(deviation.monitoring_lost, 'history.monitoring_lost'), null))}`);
+    }
+    if (entry.stop_path_collision === true) lines.push('Collision reported while stopping');
+    return covered.length > 1 ? lines.map((line) => `Operation ${String(entry.operation_id)}: ${line}`) : lines;
+  });
+}
+
+function HistoryStopDeviations({ event }: { event: HistorianEvent }) {
+  let lines: string[];
+  try {
+    lines = historyStopDeviations(event.eventType, event.payload);
+  } catch (reason) {
+    return <p className="error-state notice severity-error" role="alert">{reason instanceof Error ? reason.message : String(reason)}</p>;
+  }
+  return <>{lines.map((line, index) => <p role="status" key={index}>{line}</p>)}</>;
 }
 
 function HistoryRunEnd({ payload }: { payload: Record<string, unknown> }) {

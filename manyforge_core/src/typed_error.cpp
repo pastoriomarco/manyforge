@@ -43,7 +43,8 @@ ErrorDetailsArm ArmOf(const std::string_view code) noexcept {
 
 }  // namespace
 
-void PackLinkError(flatbuffers::FlatBufferBuilder &builder, const ErrorDTO &error) {
+flatbuffers::Offset<link::LinkError> WholeLinkError(flatbuffers::FlatBufferBuilder &builder,
+                                                    const ErrorDTO &error) {
   const auto *source = &error;
   ErrorDTO whole;
   if (error.details.type == ErrorDetailsArm::NONE) {
@@ -51,7 +52,11 @@ void PackLinkError(flatbuffers::FlatBufferBuilder &builder, const ErrorDTO &erro
     whole.details = EmptyDetailsOf(whole.code);
     source = &whole;
   }
-  builder.Finish(link::LinkError::Pack(builder, source));
+  return link::LinkError::Pack(builder, source);
+}
+
+void PackLinkError(flatbuffers::FlatBufferBuilder &builder, const ErrorDTO &error) {
+  builder.Finish(WholeLinkError(builder, error));
 }
 
 namespace {

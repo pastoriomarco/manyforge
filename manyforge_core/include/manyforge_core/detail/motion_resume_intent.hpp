@@ -2,12 +2,11 @@
 
 #include <algorithm>
 #include <cmath>
-#include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/motion_spec.hpp>
 #include <manyforge_core/types/trajectory_dto.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <optional>
-#include <stdexcept>
+#include <vector>
 
 namespace manyforge::core::detail {
 
@@ -18,33 +17,46 @@ struct MotionResumeIntent {
   std::size_t next_cartesian_waypoint{};
 };
 
-inline Result<MotionResumeIntent> capture_motion_resume_intent(
+// A resumed motion is always planned again from where the robot is. The progress
+// on the original path only tells which points of a Cartesian path it already
+// passed; without it every point is still ahead. It is never a reason to refuse.
+inline MotionResumeIntent capture_motion_resume_intent(
     const ResolvedMotionSpecDTO& motion, const TrajectoryDTO& trajectory,
     std::optional<double> original_cursor_s) {
   const auto* path = std::get_if<CartesianPathDTO>(&motion);
-  if (!path) return Result<MotionResumeIntent>::Ok({motion, 0U});
+  if (!path) return {motion, 0U};
   const auto& milestones = trajectory.cartesian_waypoint_times_s;
-  if (!original_cursor_s || !std::isfinite(*original_cursor_s) || *original_cursor_s < 0.0 ||
-      milestones.size() < 2U || milestones.size() > 4096U ||
-      milestones.size() != path->waypoints.size() || trajectory.waypoints.empty() ||
-      trajectory.waypoints.front().time_from_start_s != 0.0 || milestones.front() != 0.0 ||
-      milestones.back() != trajectory.waypoints.back().time_from_start_s ||
-      *original_cursor_s > milestones.back() ||
-      !std::is_sorted(milestones.begin(), milestones.end()) ||
-      !std::all_of(milestones.begin(), milestones.end(),
-                   [](double time) { return std::isfinite(time) && time >= 0.0; })) {
-    return Result<MotionResumeIntent>::Err(
-        MakeError(kErrorExecutionRejected, ErrorReason::cartesian_resume_progress_unavailable));
-  }
+  if (path->waypoints.size() < 3U || !original_cursor_s || !std::isfinite(*original_cursor_s) ||
+      milestones.size() != path->waypoints.size() ||
+      !std::is_sorted(milestones.begin(), milestones.end()))
+    return {motion, 1U};
   // Consume reached intermediate visits, but an interrupted node retains its
   // final target until normal execution reports success. Repositioning after
   // Stop therefore plans back to that target, not to consumed intermediate ones.
   const auto next = std::upper_bound(milestones.begin() + 1, milestones.end(), *original_cursor_s);
-  return Result<MotionResumeIntent>::Ok(
-      {motion,
-       std::min(static_cast<std::size_t>(next - milestones.begin()), path->waypoints.size() - 1U)});
+  return {motion,
+          std::min(static_cast<std::size_t>(next - milestones.begin()), path->waypoints.size() - 1U)};
 }
 
+// A successor path's waypoint times on the path joined from its predecessor:
+// from the rejoin on, the joined path is the successor shifted in time. The
+// blend rounds off a waypoint that lies before the rejoin: it counts as passed
+// at the rejoin. Empty for a single target, which needs no progress. The first
+// entry is the joined path's start, as for every path.
+inline std::vector<double> joined_waypoint_times(const TrajectoryDTO& successor,
+                                                 const TrajectoryDTO& joined, double rejoin_s) {
+  auto times = successor.cartesian_waypoint_times_s;
+  const double end = joined.waypoints.back().time_from_start_s;
+  const double shift = end - successor.waypoints.back().time_from_start_s;
+  if (times.size() < 3U) return {};
+  for (auto& time : times) time = std::clamp(time + shift, rejoin_s, end);
+  times.front() = 0.0;
+  times.back() = end;
+  return times;
+}
+
+// The targets are poses of the TCP in the base frame: the new attempt's TCP goes
+// to the same ones. `current_tcp` is that TCP's pose now.
 inline ResolvedMotionSpecDTO resume_motion_from_current_tcp(const MotionResumeIntent& intent,
                                                             const Pose3DTO& current_tcp) {
   auto motion = intent.motion;

@@ -1,5 +1,6 @@
 from fastapi.testclient import TestClient
 
+from manyforge_headless_api.activity_history import ComponentActionCallers
 from manyforge_headless_api.app import create_app
 from manyforge_headless_api.identity import RequestAdmission
 from manyforge_headless_api.service import HeadlessService
@@ -57,10 +58,10 @@ def test_recovery_routes_forward_confirmation_and_reject_undisclosed_fields():
 ])
 def test_group_rechecks_confirmation_and_stops_on_change_or_failure(monkeypatch, owner_changed, first_outcome, bad_phases, member_case, expected):
     class ImmediateThread:
-        def __init__(self, *, target, **_kwargs):
-            self.target = target
+        def __init__(self, *, target, args=(), **_kwargs):
+            self.target, self.args = target, args
         def start(self):
-            self.target()
+            self.target(*self.args)
 
     monkeypatch.setattr("manyforge_headless_api.service.Thread", ImmediateThread)
     events = []
@@ -123,6 +124,7 @@ def test_malformed_composite_acceptance_is_unknown_not_refused(monkeypatch):
     monkeypatch.setattr("manyforge_headless_api.service.record_activity", record_activity)
     service = object.__new__(HeadlessService)
     service.core = object()
+    service.component_action_callers = ComponentActionCallers()
     service.execution = SimpleNamespace(component_recover_enable=lambda *_args: {
         "ok": True, "accepted": {"action": "enable"},
     })
@@ -139,14 +141,16 @@ def _recovering_service(monkeypatch, states, after_dispatch):
     `after_dispatch(states)` shapes what the host shows."""
 
     class ImmediateThread:
-        def __init__(self, *, target, **_kwargs):
-            self.target = target
+        def __init__(self, *, target, args=(), **_kwargs):
+            self.target, self.args = target, args
         def start(self):
-            self.target()
+            self.target(*self.args)
 
     monkeypatch.setattr("manyforge_headless_api.service.Thread", ImmediateThread)
-    monkeypatch.setattr("manyforge_headless_api.service.record_activity", lambda _core, _event: None)
     service = HeadlessService(object(), object(), application_start_id="3f9a0000000000a1")
+    service.recorded = []
+    monkeypatch.setattr("manyforge_headless_api.service.record_activity",
+                        lambda _core, event: service.recorded.append(event))
     service.component_model = lambda: SimpleNamespace(component_states=states)
     service._last_stop_event_id = lambda: None
     row = {"component_id": "arm1", "cause_code": None, "vendor_code": None,
@@ -166,7 +170,7 @@ def _recovering_service(monkeypatch, states, after_dispatch):
     return service, targets, called
 
 
-def test_group_ends_on_the_owner_stall_fault_with_its_code(monkeypatch, caplog):
+def test_group_ends_on_the_owner_stall_fault_with_its_code(monkeypatch):
     # OD-214 (T27): no limit of its own; a composite whose owner stalled never
     # finishes, and the group ends unknown with the stall's code.
     states = [{"component_id": "arm1", "lifecycle": "prepared", "capabilities": []}]
@@ -177,11 +181,15 @@ def test_group_ends_on_the_owner_stall_fault_with_its_code(monkeypatch, caplog):
             "operator_action": "recover", "since_ns": 1, "since_utc_ns": 2})
 
     service, targets, called = _recovering_service(monkeypatch, states, stall)
-    with caplog.at_level("WARNING", logger="manyforge_headless_api.service"):
-        assert service.component_recover_enable_group(targets) == {"action": "enable"}
+    second = {**targets[0], "component_id": "arm2"}
+    states.append({"component_id": "arm2", "lifecycle": "prepared", "capabilities": []})
+    service.manager_graph = lambda: {"cell_graph": {"components": []}}
+    assert service.component_recover_enable_group([*targets, second]) == {"action": "enable"}
     assert called == ["arm1"]
-    [record] = [r for r in caplog.records if r.getMessage() == "component_recovery_outcome_unknown"]
-    assert record.error_code == "component_owner_stalled"
+    # The stall is arm1's own alarm; the member it kept from starting names it.
+    [record] = service.recorded
+    assert record["subject"] == "arm2"
+    assert record["error"]["cause"]["code"] == "component_owner_stalled"
     assert service._group_action_lock.acquire(blocking=False)  # released
 
 
@@ -218,7 +226,7 @@ def test_group_keeps_waiting_through_another_fault_until_its_last_action(monkeyp
     assert service._group_action_lock.acquire(blocking=False)
 
 
-def test_group_ends_when_the_host_read_fails(monkeypatch, caplog):
+def test_group_ends_when_the_host_read_fails(monkeypatch):
     # OD-214 (T27): a lost host ends the wait with the read's error.
     states = [{"component_id": "arm1", "lifecycle": "prepared", "capabilities": []}]
 
@@ -236,9 +244,9 @@ def test_group_ends_when_the_host_read_fails(monkeypatch, caplog):
         service.component_model = pending
 
     service, targets, called = _recovering_service(monkeypatch, states, lose)
-    with caplog.at_level("WARNING", logger="manyforge_headless_api.service"):
-        assert service.component_recover_enable_group(targets) == {"action": "enable"}
+    assert service.component_recover_enable_group(targets) == {"action": "enable"}
     assert called == ["arm1"]
-    [record] = [r for r in caplog.records if r.getMessage() == "component_recovery_group_refused"]
-    assert record.error_code == "execution_owner_unavailable"
+    [record] = service.recorded
+    assert (record["subject"], record["outcome"]) == ("arm1", "unknown")
+    assert record["error"]["code"] == "execution_owner_unavailable"
     assert service._group_action_lock.acquire(blocking=False)

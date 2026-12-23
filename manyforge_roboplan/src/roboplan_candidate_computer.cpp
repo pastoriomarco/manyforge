@@ -93,10 +93,15 @@ collision_failure_details(const roboplan::Scene &scene,
   const auto &data = scene.getCollisionData();
   const auto pair_count =
       std::min(model.collisionPairs.size(), data.collisionResults.size());
-  // Pairs the request's contact rules deactivated keep stale results.
+  // Pairs the request's contact rules deactivated keep stale results. A result
+  // also counts as a collision inside the pair's clearance: a pair still apart
+  // is left to the distance pass below, which looks for a contact first and
+  // names a clearance as one.
   for (std::size_t index = 0U; !start_state && index < pair_count; ++index) {
     if (!data.activeCollisionPairs[index] ||
-        !data.collisionResults[index].isCollision()) {
+        !data.collisionResults[index].isCollision() ||
+        (index < data.distanceResults.size() &&
+         data.distanceResults[index].min_distance > 0.0)) {
       continue;
     }
     const auto &pair = model.collisionPairs[index];

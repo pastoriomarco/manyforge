@@ -1,5 +1,6 @@
 #include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_roboplan/controller_launch_process.hpp>
+#include <manyforge_roboplan/host_error_report.hpp>
 #include "child_spawn_thread.hpp"
 #include <manyforge_content_identity/content_identity.hpp>
 
@@ -1172,6 +1173,7 @@ bool ControllerLaunchProcess::poll_stop() noexcept {
       observe_exit_locked();
       if (group_owned_)
         stop_kill_sent_ = ::kill(-pid_, SIGKILL) == 0;
+      stop_forced_ = stop_kill_sent_ && !stop_scanned_drained_;
       stop_escalated_ = true;
     }
   }
@@ -1225,6 +1227,15 @@ bool ControllerLaunchProcess::poll_stop() noexcept {
       }
     }
     stop_complete_ = true;
+  }
+  // History's record of a group that outlived its time to stop.
+  if (owned && stop_forced_) {
+    link::ErrorDetailsHostEventT details;
+    details.component_id = command().controllable_component_id;
+    details.pid = pid_;
+    RecordHostCondition("component_process:" + command().controllable_component_id,
+                    core::MakeError("component_process_killed", std::move(details)),
+                    core::LogSeverity::kWarning);
   }
   if (owned) {
     try {
@@ -1954,6 +1965,8 @@ std::optional<Ros2ControlProcessExit> ControllerLaunchProcessExit(
   if (state.exit_evidence) {
     exit.pid = state.exit_evidence->pid;
     exit.core_dumped = state.exit_evidence->core_dumped;
+    exit.exit_status = state.exit_evidence->exit_status;
+    exit.signal = state.exit_evidence->signal;
     exit.robot_description_sha256 = state.exit_evidence->robot_description_sha256;
     exit.controllers_sha256 = state.exit_evidence->controllers_sha256;
   }

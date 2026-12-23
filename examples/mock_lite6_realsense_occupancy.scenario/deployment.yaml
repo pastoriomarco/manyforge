@@ -266,9 +266,7 @@
       "component_profile_id": "intel.realsense_d435",
       "configuration": {
         "runtime_configuration": {
-          "camera": {
-            "serial": "243322073694"
-          }
+          "camera": {}
         },
         "runtime_kind": "ros2_control"
       },

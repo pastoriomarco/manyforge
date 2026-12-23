@@ -4307,7 +4307,20 @@ class HostComponentProcess final : public IComponentProcess {
   }
   // An I/O device: its exit fault stays until its step has awaited the new
   // process; a failed step leaves it (the operator can try again).
-  if (!handle) return ready(restarted.process, *drivers, stop);
+  // History names the restart: the Prepare or Recover that asked for it says
+  // only its own result.
+  const auto driver_restarted = [&] {
+    link::ErrorDetailsHostEventT details;
+    details.component_id = component_id;
+    RecordHostCondition("component_driver:" + component_id,
+                    core::MakeError("component_driver_restarted", std::move(details)),
+                    core::LogSeverity::kWarning);
+  };
+  if (!handle) {
+    auto made_ready = ready(restarted.process, *drivers, stop);
+    if (made_ready.ok()) driver_restarted();
+    return made_ready;
+  }
   handle->ReplaceControllerProcessFaultSource(
       ControllerLaunchSupervisor::fault_source(restarted.process,
                                                CachedControllerLaunchReadinessSource(handle)),
@@ -4331,6 +4344,7 @@ class HostComponentProcess final : public IComponentProcess {
   }
   restarted.process->watch_exit(handle->ControllerLaunchExitWatch());
   if (rebind_refused) return failed(std::move(*rebind_refused));
+  driver_restarted();
   return core::Result<void>::Ok();
 }
 
@@ -7389,17 +7403,22 @@ void ConfigureProgramResetPositionAccess(ExecutionCompositionAccess& access,
   };
 }
 
-// A gripper-only component's measured source. Missing measurement is logged,
+/// History's record of a component running without its measured state.
+void ReportMeasuredSourceUnavailable(const std::string &component, core::ErrorDTO cause) noexcept {
+  link::ErrorDetailsComponentReferenceT details;
+  details.component_id = component;
+  RecordHostCondition("measured_source:" + component,
+                  core::MakeError("configured_robot_measured_state_unavailable",
+                                  core::ErrorReason::measured_source_missing, std::move(details)),
+                  core::LogSeverity::kWarning, std::move(cause));
+}
+
+// A gripper-only component's measured source. Missing measurement is reported,
 // never an Apply or Enable failure.
 void PrepareGripperMeasuredSource(const core::ControllableComponentId &component,
                                   const Composition &view) {
   const auto prepared = view.gripper_runtime->PrepareCurrentMeasuredSources();
-  if (!prepared.ok())
-    core::LogLine(core::LogSeverity::kWarning,
-                  core::LogText("manyforge measured gripper source unavailable: component=",
-                                component.value(), " code=", prepared.error().code,
-                                " error=", core::ErrorJson(prepared.error())),
-                  prepared.error().code);
+  if (!prepared.ok()) ReportMeasuredSourceUnavailable(component.value(), prepared.error());
 }
 
 /// Enable publishes a gripper-only component's route, and that route re-seal
@@ -7413,17 +7432,8 @@ void PrepareGripperMeasuredSourceAfterRouteOpen(
     for (auto found = first; found != last; ++found)
       if (found->second && !found->second->runtime && found->second->gripper_runtime)
         PrepareGripperMeasuredSource(component, *found->second);
-  } catch (const std::exception &error) {
-    try {
-      core::LogLine(core::LogSeverity::kWarning, core::LogText("manyforge measured gripper source preparation failed: ",
-                                      error.what()));
-    }
-    catch (...) {}
   } catch (...) {
-    try {
-      core::LogLine(core::LogSeverity::kWarning, "manyforge measured gripper source preparation failed: unknown exception");
-    }
-    catch (...) {}
+    ReportMeasuredSourceUnavailable(component.value(), host_detail::CaughtCause());
   }
 }
 
@@ -7446,28 +7456,13 @@ void PrepareInstalledMeasuredSourcesAfterContext(const Composition &composition)
         // Stage only after the existing context factory qualified its closure.
         // Missing measurement does not add Apply/lifecycle admission rules.
         const auto prepared = view->runtime->PrepareCurrentMeasuredSources();
-        if (!prepared.ok()) {
-          core::LogLine(core::LogSeverity::kWarning,
-                        core::LogText("manyforge measured source preparation: component=",
-                                      component.value(), " code=", prepared.error().code,
-                                      " error=", core::ErrorJson(prepared.error())),
-                        prepared.error().code);
-        }
+        if (!prepared.ok()) ReportMeasuredSourceUnavailable(component.value(), prepared.error());
       }
     }
-  } catch (const std::exception &error) {
+  } catch (...) {
     // This new optional measurement preparation must not convert an already
     // qualified context into an Apply failure. Existing capture stays absent.
-    try {
-      core::LogLine(core::LogSeverity::kWarning, core::LogText("manyforge measured source preparation failed: ",
-                                      error.what()));
-    }
-    catch (...) {}
-  } catch (...) {
-    try {
-      core::LogLine(core::LogSeverity::kWarning, "manyforge measured source preparation failed: unknown exception");
-    }
-    catch (...) {}
+    ReportMeasuredSourceUnavailable({}, host_detail::CaughtCause());
   }
 }
 
@@ -7888,6 +7883,32 @@ void RefreshRetainedPublicationView(
 /// `kExecutionHostShutdownIncompleteExitStatus` (RunExecutionHostMain).
 std::atomic<bool> g_history_final_export_incomplete{false};
 
+/// History's record of a step of this host's end that did not finish; the
+/// caller also writes its stderr line, as History may be gone by then.
+void ReportShutdownIncomplete(const std::string_view stage, const std::string &component = {},
+                              std::optional<core::ErrorDTO> cause = std::nullopt) noexcept {
+  link::ErrorDetailsHostEventT details;
+  details.component_id = component;
+  details.stage = std::string(stage);
+  RecordHostCondition(core::LogText("shutdown:", stage),
+                  core::MakeError("execution_host_shutdown_step_incomplete", std::move(details)),
+                  core::LogSeverity::kError, std::move(cause));
+}
+
+/// Keeps the failure under a refusal the Manager gets: the refusal carries it
+/// only as a one-level cause without details (core::AsCause), so History has
+/// it whole and the refusal's cause its reference. A refusal without a cause
+/// carries everything itself and is logged. Once per Apply.
+void KeepRefusalCause(core::ErrorDTO &refusal, const core::ErrorDTO &cause) {
+  if (!refusal.cause) {
+    core::LogLine(core::LogSeverity::kError,
+                  "native composition refused: " + core::ErrorJson(refusal), refusal.code);
+    return;
+  }
+  if (const auto reference = RecordWithReference(cause))
+    refusal.cause->reference = std::make_unique<core::ErrorReference>(*reference);
+}
+
 [[nodiscard]] int
 RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
   // Start-up steps are logged (OD-214): the Manager waits for this host's
@@ -7934,6 +7955,15 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       content_identity::CanonicalValue(content_identity::CanonicalValue::Object{
           {"application_start_id", content_identity::CanonicalValue(ApplicationStartIdText(config.application_start_id))}}));
   host_signal_recorder_lane->Start();
+  // History's writer of the failures this host's owners report. Declared
+  // before every owner, so it outlives them and writes their last ones.
+  struct HostErrorHistoryOwner final {
+    explicit HostErrorHistoryOwner(const std::filesystem::path &manager_run_root) {
+      if (!manager_run_root.empty())
+        InstallHostErrorHistory(std::make_shared<HostErrorHistory>(manager_run_root));
+    }
+    ~HostErrorHistoryOwner() { CloseHostErrorHistory(); }
+  } host_error_history_owner{config.manager_run_root};
   // These outlive every borrowed host owner and the SAME servicing lane.
   std::mutex manager_liveness_failure_mutex;
   std::exception_ptr manager_liveness_failure;
@@ -8084,6 +8114,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       if (!sessions.SealAndFinish()) {
         std::fprintf(stderr, "{\"code\":\"execution_host_shutdown_incomplete\",\"phase\":\"history_final_export\"}\n");
         std::fflush(stderr);
+        ReportShutdownIncomplete("history_final_export");
         g_history_final_export_incomplete.store(true, std::memory_order_release);
       }
       recorder_lane.Shutdown();
@@ -8128,6 +8159,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
         details.pid = evidence.pid;
         details.core_dumped = evidence.core_dumped;
         if (evidence.exit_status) details.exit_status = *evidence.exit_status;
+        if (evidence.signal) details.signal = *evidence.signal;
         details.robot_description_sha256 = evidence.robot_description_sha256;
         details.controllers_sha256 = evidence.controllers_sha256;
         auto error = core::MakeError("fault_process_exited", std::move(details));
@@ -9376,7 +9408,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
     return pending_discards.empty();
   };
 
-  const Composition *retired_failure_logged_for = nullptr;
+  const Composition *retired_failure_reported_for = nullptr;
   const auto try_release_retired_composition = [&] {
     std::vector<ProtectedCompositionPins> pending_pins;
     std::set<core::IResolvedParticipantExecutionEngine *> pending_engines;
@@ -9386,7 +9418,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
         managed_composition_mutex, active_managed_composition,
         prepared_managed_composition, failed_prepared_composition,
         retired_managed_composition, retired_registration_engines,
-        retired_failure_logged_for, retiring_occupancy_map, stable_addressed_kernel,
+        retired_failure_reported_for, retiring_occupancy_map, stable_addressed_kernel,
         snapshot_registration_engines, IndexNativeComponentCompositions,
         [](const auto &process) {
           return host_controller_launch_supervisor().retire_exact(process);
@@ -9855,15 +9887,13 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
             detached_owner_clock, detached_owner_scheduler);
     } catch (const std::exception &error) {
       // A data/setup inconsistency found while composing refuses this
-      // Apply only: typed, with its cause, logged once here.
+      // Apply only: typed, with its cause, recorded whole once here.
       discard_root(prepared_managed_composition);
       // The installed cell stays: its components (a stopped one shows its
       // own state) are coordinated again.
       coordinate(installed_components);
-      core::LogLine(core::LogSeverity::kError,
-                    core::LogText("ERROR native composition refused: apply=",
-                                  selection.apply_id.value(), " cause=", error.what()));
       auto refusal = host_detail::ScenarioCompositionRefusal(error).error();
+      KeepRefusalCause(refusal, host_detail::CaughtCause());
       host_detail::ReportStoppedComponents(refusal, stopped_components);
       return failed(std::move(refusal));
     }
@@ -10210,9 +10240,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       coordinate(installed_components);
       auto error =
           host_detail::HostApplyFailureBeforeEffect(std::current_exception(), stopped_components);
-      core::LogLine(core::LogSeverity::kError,
-                    "native selected composition failed before effect: " + core::ErrorJson(error),
-                    error.code);
+      KeepRefusalCause(error, host_detail::CaughtCause());
       return failed(std::move(error));
     }
     // Outside the install locks: the installed map's owner takes its Load.
@@ -10504,7 +10532,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
           // A malformed or foreign packet is refused and answered; the host
           // stays alive and the Kernel's internal fault is raised after the
           // servicing lock is released (OD-121 (6), contract 1.13).
-          std::optional<std::string> refusal_cause;
+          std::optional<core::ErrorDTO> refusal_cause;
           {
             const auto liveness_lock_start = DiagnosticClock::now();
             std::lock_guard servicing_lock(manager_liveness_servicing_mutex);
@@ -10518,7 +10546,8 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
               continue;
             }
             const auto refuse = [&](const std::exception &error) {
-              refusal_cause = error.what();
+              refusal_cause = core::CauseOf(error, core::kErrorRequestInvalidCode,
+                                            component_manager::kExecutionHostProducer);
               return component_manager::detail::EncodeManagerLivenessRejection(
                   link::HostLivenessRejectionReason::packet_refused);
             };
@@ -10648,10 +10677,9 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
             }
           }
           if (refusal_cause.has_value()) {
-            core::LogLine(core::LogSeverity::kError, "Manager liveness packet refused: " + *refusal_cause,
-                          "manager_liveness_packet_refused");
-            stable_kernel_owner->ContainInternalFault(
-                "manager_liveness_packet_refused");
+            auto fault = core::MakeError("manager_liveness_packet_refused");
+            core::SetCause(fault, *std::move(refusal_cause));
+            stable_kernel_owner->ContainInternalFault(fault);
             continue;
           }
           LogSlowRpc(timing_kind, timing, reply_sent);
@@ -10669,7 +10697,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
   // No host deadline (OD-187 (1)): each owner step waits for its own end;
   // the components' own lifecycle bounds stay theirs.
   constexpr auto shutdown_deadline = std::chrono::steady_clock::time_point::max();
-  std::string shutdown_failure_cause;
+  std::optional<core::ErrorDTO> shutdown_failure_cause;
   std::string shutdown_failure_component;
   std::vector<std::shared_ptr<core::ExecutionKernel>> shutdown_motion_engines;
   const std::function<bool()> quiesce_component_owners = [&]() {
@@ -10689,12 +10717,12 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
                              retired_managed_composition.get(), failed_prepared_composition.get()}) {
       RetireShutdownProcesses(CoordinatedComponentsOf(root), retired,
           [&](const std::string &id, const core::ErrorDTO &error) {
-            if (!shutdown_failure_cause.empty()) return;
-            shutdown_failure_cause = error.code.size() <= 128U ? error.code : "internal_error";
+            if (shutdown_failure_cause) return;
+            shutdown_failure_cause = error;
             shutdown_failure_component = id.size() <= 256U ? id : "<too_long>";
           });
     }
-    if (!shutdown_failure_cause.empty()) return false;
+    if (shutdown_failure_cause) return false;
     shutdown_failure_phase = "component_quiesce";
     std::set<RetainedRos2ControlRuntimeHandle *> seen;
     std::set<core::ExecutionKernel *> seen_engines;
@@ -10708,7 +10736,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
         const auto result = handle->QuiesceForHostShutdown(deadline);
         if (result.outcome != RetainedRos2ControlRuntimeHandle::HostQuiesceOutcome::kSettled) {
           shutdown_failure_phase.store(result.stage, std::memory_order_release);
-          shutdown_failure_cause = result.code.size() <= 128U ? result.code : "internal_error";
+          shutdown_failure_cause = core::MakeError(result.code);
           const auto &component_id = composition->controllable_component_id.value();
           shutdown_failure_component = component_id.size() <= 256U ? component_id : "<too_long>";
           return false;
@@ -10771,6 +10799,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
   const core::RequestKey planned_stop_key = request_keys.Mint();
   const std::function<void()> planned_application_stop = [&]() noexcept {
     const char *outcome = "not_requested";
+    std::optional<core::ErrorDTO> cause;
     try {
       if (stable_kernel_owner != nullptr) {
         const core::FullStopIntentDTO intent{
@@ -10784,7 +10813,10 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
         outcome = "not_settled";
         while (true) {
           const auto status = stable_kernel_owner->read_stop(accepted.event_id);
-          if (!status.ok()) break;
+          if (!status.ok()) {
+            cause = status.error();
+            break;
+          }
           if (status.value().complete) {
             outcome = nullptr;
             break;
@@ -10794,6 +10826,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       }
     } catch (...) {
       outcome = "exception";
+      cause = host_detail::CaughtCause();
     }
     if (outcome != nullptr) {
       constexpr std::string_view kPlannedStopOverrunCode =
@@ -10802,6 +10835,10 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
                    static_cast<int>(kPlannedStopOverrunCode.size()),
                    kPlannedStopOverrunCode.data(), outcome);
       std::fflush(stderr);
+      link::ErrorDetailsHostEventT details;
+      details.stage = outcome;
+      RecordHostCondition("planned_stop", core::MakeError(kPlannedStopOverrunCode, std::move(details)),
+                      core::LogSeverity::kError, std::move(cause));
     }
   };
 
@@ -10820,7 +10857,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
     const std::function<bool()> &quiesce_owners;
     const std::function<bool()> &detach_scheduler;
     std::atomic<const char *> &failure_phase;
-    const std::string &failure_cause;
+    const std::optional<core::ErrorDTO> &failure_cause;
     const std::string &failure_component;
     const std::function<void()> &planned_stop;
     ~DrainBeforeLivenessShutdown() {
@@ -10878,12 +10915,16 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
         teardown_only = true;
       }
       if (!quiesce_owners()) {
-        const auto cause = content_identity::canonical_json(CanonicalValue(failure_cause));
+        const auto cause = content_identity::canonical_json(
+            CanonicalValue(failure_cause ? failure_cause->code : std::string()));
         const auto component = content_identity::canonical_json(CanonicalValue(failure_component));
         std::fprintf(stderr,
                      "{\"code\":\"execution_host_shutdown_incomplete\",\"phase\":\"%s\",\"cause_code\":%s,\"component\":%s}\n",
                      failure_phase.load(std::memory_order_acquire), cause.c_str(), component.c_str());
         std::fflush(stderr);
+        ReportShutdownIncomplete(failure_phase.load(std::memory_order_acquire), failure_component,
+                                 failure_cause);
+        CloseHostErrorHistory();
         std::_Exit(component_manager::kExecutionHostShutdownIncompleteExitStatus);
       }
       // Wait for calls holding the shared lease, then make queued evidence
@@ -10897,6 +10938,8 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
                      "{\"code\":\"execution_host_shutdown_incomplete\",\"phase\":\"%s\"}\n",
                      failure_phase.load(std::memory_order_acquire));
         std::fflush(stderr);
+        ReportShutdownIncomplete(failure_phase.load(std::memory_order_acquire));
+        CloseHostErrorHistory();
         std::_Exit(component_manager::kExecutionHostShutdownIncompleteExitStatus);
       }
       failure_phase.store("kernel_destruction", std::memory_order_release);
@@ -11458,14 +11501,10 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
             }, decoded);
       } catch (const std::exception &error) {
         auto failure = host_detail::SelectedRuntimeCompositionRpcError(error);
-        // A composition refusal was logged once where it was found.
-        if (failure.code != component_manager::kScenarioCompositionRefusedCode) {
-          // A TypedError's what() is its error as compact JSON (code, reason).
-          const auto *typed = dynamic_cast<const core::TypedError *>(&error);
-          core::LogLine(core::LogSeverity::kError,
-                        core::LogText("native selected composition failed: ", error.what()),
-                        typed ? std::string_view(typed->code()) : std::string_view{});
-        }
+        // A composition refusal was recorded once where it was found.
+        if (failure.code != component_manager::kScenarioCompositionRefusedCode)
+          RecordHostCondition("selected_composition",
+                              failure.cause ? host_detail::CaughtCause() : failure);
         response =
             component_manager::detail::SelectedRuntimeCompositionRpcFailure{
                 std::move(failure)};
@@ -11881,9 +11920,9 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       auto refused = core::MakeError("native_projection_request_failed");
       auto cause = core::CauseOf(error, refused.code, "kernel");
       // The refusal carries this only as a one-level cause without details
-      // (core::AsCause); its whole account is logged here.
-      core::LogLine(core::LogSeverity::kWarning,
-                    "native projection request refused: error=" + core::ErrorJson(cause));
+      // (core::AsCause); History has its whole account, a repeated one once
+      // with its count.
+      RecordHostCondition("native_projection", cause, core::LogSeverity::kWarning);
       core::SetCause(refused, std::move(cause));
       response = component_manager::detail::NativeProjectionRpcFailure{
           std::move(refused)};
@@ -11904,12 +11943,43 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
 
 namespace manyforge::roboplan_backend::host_detail {
 
+namespace {
+
+/// The exception being handled ends the host: its own record, written before
+/// the process exits (the exit alone tells the Manager no cause). The log line
+/// stays, as History may be gone.
+void RecordHostEnd(const std::filesystem::path &manager_run_root) noexcept {
+  if (manager_run_root.empty()) return;
+  try {
+    const std::array<std::optional<core::ErrorDTO>, 1U> cause{CaughtCause()};
+    auto ended = core::MakeError("execution_host_internal_fault");
+    core::SetCause(ended, *cause.front());
+    HostHistoryRecord(manager_run_root, "kernel", ended, {}, cause)
+        .Write(HostErrorHistory::kSendDeadline);
+  } catch (...) {
+    // The log line and the exit status are what is left.
+  }
+}
+
+} // namespace
+
 int RunExecutionHostMain(int argc, char **argv) {
+  std::filesystem::path manager_run_root;
+  // Failures reported after History's writer closed, or before it opened.
+  struct NotTakenLog final {
+    ~NotTakenLog() {
+      if (const auto count = HostReportsNotTaken(); count != 0U)
+        core::LogLine(core::LogSeverity::kError,
+                      core::LogText("Execution host failures not recorded in History: ", count),
+                      "history_records_lost");
+    }
+  } not_taken_log;
   try {
     manyforge::roboplan_backend::InstallSignalHandlers();
     // The execution host runs only as the Manager's managed child.
-    const int status = manyforge::roboplan_backend::RunManagedRuntimeChild(
-        manyforge::roboplan_backend::ParseManagedRuntimeArguments(argc, argv));
+    const auto config = manyforge::roboplan_backend::ParseManagedRuntimeArguments(argc, argv);
+    manager_run_root = config.manager_run_root;
+    const int status = manyforge::roboplan_backend::RunManagedRuntimeChild(config);
 #ifdef MANYFORGE_QUALIFICATION_TIMING
     if (!core::detail::timing::export_csv()) {
       core::LogLine(core::LogSeverity::kError, "Qualification CSV export failed");
@@ -11922,10 +11992,12 @@ int RunExecutionHostMain(int argc, char **argv) {
     return status;
   } catch (const std::exception &error) {
     core::LogLine(core::LogSeverity::kError, error.what());
+    RecordHostEnd(manager_run_root);
     return 70;
   } catch (...) {
     core::LogLine(core::LogSeverity::kError,
                   "Execution host failed with an unknown error");
+    RecordHostEnd(manager_run_root);
     return 71;
   }
 }

@@ -229,6 +229,8 @@ set_target_properties(manyforge_headless_owner_publication PROPERTIES
 # content it applied, its start.
 add_library(manyforge_manager_change_records src/manager_change_records.cpp)
 add_library(manyforge::manager_change_records ALIAS manyforge_manager_change_records)
+target_compile_definitions(manyforge_manager_change_records PRIVATE
+  MANYFORGE_SOFTWARE_VERSION="${PROJECT_VERSION}")
 target_include_directories(manyforge_manager_change_records PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
@@ -487,7 +489,8 @@ if(BUILD_TESTING)
     test/test_gateway_events_host.cpp
     "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_roboplan/src/execution_host_history_record.cpp")
   target_include_directories(test_gateway_events_host PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_roboplan/src")
+    "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_roboplan/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_roboplan/include")
   target_link_libraries(test_gateway_events_host PRIVATE
     manyforge::link_schema_object_api manyforge_gateway manyforge_core GTest::gtest_main)
   gtest_discover_tests(test_gateway_events_host

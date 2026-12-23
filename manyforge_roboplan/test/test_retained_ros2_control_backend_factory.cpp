@@ -1,3 +1,4 @@
+#include "fake_host_error_history.hpp"
 #include "retired_composition_release.hpp"
 #include <manyforge_core/testing/heap_resource_addressed_kernel.hpp>
 #include <manyforge_core/sqlite_operation_journal.hpp>
@@ -1033,11 +1034,10 @@ TEST(RetainedCompositionReleaseTest, FailedHandleKeepsSharedBackendGroupPending)
     if (handle == independent) ++independent_calls;
     return handle->QuiesceForHostShutdown(deadline);
   };
-  ::testing::internal::CaptureStderr();
+  testing_support::ScopedHostErrorHistory reported;
   host_detail::SettleApplyPendingSnapshots(
       local, pending, {nullptr, nullptr, nullptr, nullptr}, [&] { return kernel.get(); },
       registrations, collect, &injected);
-  const auto logs = ::testing::internal::GetCapturedStderr();
   EXPECT_EQ(first_calls, 1);
   EXPECT_EQ(second_calls, 0); // same failed backend-owner group
   EXPECT_EQ(independent_calls, 1);
@@ -1047,7 +1047,12 @@ TEST(RetainedCompositionReleaseTest, FailedHandleKeepsSharedBackendGroupPending)
   ASSERT_EQ(pending.size(), 2U);
   EXPECT_EQ(pending[0].snapshots.front().gripper_runtime.get(), first_runtime.get());
   EXPECT_EQ(pending[1].snapshots.front().gripper_runtime.get(), second_runtime.get());
-  EXPECT_NE(logs.find("component_quiesce_not_drained"), std::string::npos);
+  // Each held composition is one condition of History, with its cause.
+  EXPECT_EQ(reported->count(HostErrorReport::Kind::kRaised, "retired_composition_not_released"), 2U);
+  for (const auto &report : reported->reports()) {
+    ASSERT_TRUE(report.source.has_value());
+    EXPECT_EQ(report.source->code, "component_quiesce_not_drained");
+  }
   const auto still_registered = kernel->release_retired_engine(first_runtime->participant_engine());
   ASSERT_FALSE(still_registered.ok());
   EXPECT_TRUE(core::HasReason(still_registered.error(),
@@ -1058,12 +1063,10 @@ TEST(RetainedCompositionReleaseTest, FailedHandleKeepsSharedBackendGroupPending)
   // Host persistent retry moves the whole batch into the same grouped settle.
   std::vector<host_detail::PendingDiscard> retry;
   retry.swap(pending);
-  ::testing::internal::CaptureStderr();
   host_detail::SettleApplyPendingSnapshots(
       retry, pending, {nullptr, nullptr, nullptr, nullptr}, [&] { return kernel.get(); },
       registrations, collect, &injected);
-  const auto retry_logs = ::testing::internal::GetCapturedStderr();
-  EXPECT_TRUE(retry_logs.empty());
+  EXPECT_EQ(reported->reports().size(), 2U);  // held already: not raised again
   ASSERT_EQ(pending.size(), 2U);
   EXPECT_EQ(first_calls, 2);
   EXPECT_EQ(second_calls, 0);
@@ -1091,6 +1094,7 @@ TEST(RetainedCompositionReleaseTest, FailedHandleKeepsSharedBackendGroupPending)
       retry, pending, {nullptr, nullptr, nullptr, nullptr}, [&] { return empty_kernel.get(); },
       registrations, collect, &injected);
   EXPECT_TRUE(pending.empty());
+  EXPECT_EQ(reported->count(HostErrorReport::Kind::kCleared), 2U);
   EXPECT_EQ(first_calls, 3);
   EXPECT_EQ(second_calls, 1);
   empty_kernel.reset();

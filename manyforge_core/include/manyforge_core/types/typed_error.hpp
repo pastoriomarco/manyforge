@@ -153,6 +153,10 @@ inline void SetReference(ErrorDTO &error, const ErrorReference &reference) {
 /// carrier copy is cut from (link_error_encode.hpp LinkErrorOffset).
 void PackLinkError(flatbuffers::FlatBufferBuilder &builder, const ErrorDTO &error);
 
+/// The same whole form as a member of a table being written into `builder`.
+[[nodiscard]] flatbuffers::Offset<link::LinkError> WholeLinkError(
+    flatbuffers::FlatBufferBuilder &builder, const ErrorDTO &error);
+
 /// A reference's History key (OD-547 (4)): "<16 lowercase hex epoch>-<decimal
 /// sequence>", the value of the holding record's top-level `error_reference`
 /// and of the History query's `error_reference` filter. Allocates: cold

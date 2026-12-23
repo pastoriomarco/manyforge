@@ -10,7 +10,7 @@
 namespace manyforge::roboplan_backend {
 
 /// An exited controller launch, as the fault's typed details carry it
-/// (C19, S4 ruling): its process id, whether it dumped core, and the
+/// (C19, S4 ruling): its process id, how it ended, whether it dumped core, and the
 /// digests of the description and controllers it ran. Empty members when
 /// the launch failed without an observed exit.
 struct Ros2ControlProcessExit final {
@@ -18,6 +18,9 @@ struct Ros2ControlProcessExit final {
   bool core_dumped{};
   std::string robot_description_sha256;
   std::string controllers_sha256;
+  /// How it ended: its exit status, or the signal that ended it.
+  std::optional<std::int64_t> exit_status{};
+  std::optional<std::int64_t> signal{};
 
   friend bool operator==(const Ros2ControlProcessExit &, const Ros2ControlProcessExit &) = default;
 };

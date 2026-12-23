@@ -143,6 +143,9 @@ Reset takes the cycle's current identity from `GET /api/cycle/status`
 (`program_run_id`, `cycle_generation`, `cycle_claim_generation`,
 `terminal_or_settlement_reference`) and options for what to restore (initial
 scene, robot position, stored values).
+Every Reset also releases a manual operation that has ended but still holds the
+cell, for example one stopped by a component fault. It does not stop a manual
+operation that is still moving.
 
 ### Questions and recovery offers
 

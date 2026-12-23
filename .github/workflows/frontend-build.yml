@@ -33,12 +33,16 @@ concurrency:
 jobs:
   # The reference ROS image (Lyrical) published for this commit's image
   # inputs, by digest, as ros-integration.yml pulls it; this workflow never
-  # builds it.
+  # builds it. A push that changes the inputs starts ros-image.yml at the same
+  # time: this job waits while that run is going, and fails if it ends without
+  # the image.
   image:
     name: Resolve the reference ROS image
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    # As long as ros-image.yml may build.
+    timeout-minutes: 360
     permissions:
+      actions: read
       contents: read
       packages: read
     outputs:
@@ -52,13 +56,29 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Resolve the image digest
         id: image
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           ref="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/manyforge-ros:$(scripts/ci/ros-image-inputs.sh)"
-          if ! manifest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}'); then
-            echo "::error::No reference ROS image $ref for this commit's image inputs. Run the ros-image workflow on this ref first."
-            exit 1
-          fi
+          runs="repos/$GITHUB_REPOSITORY/actions/workflows/ros-image.yml/runs?head_sha=$GITHUB_SHA&per_page=100"
+          # The run of the same push may be listed a little after this one starts.
+          listed_by=$((SECONDS + 120))
+          while :; do
+            # Read before the image: a run that ended has published it by then.
+            state=$(gh api "$runs" --jq '"\([.workflow_runs[] | select(.status != "completed")] | length) \(.total_count)"')
+            read -r going total <<<"$state"
+            if manifest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}'); then
+              break
+            fi
+            if [ "$going" -eq 0 ] &&
+                { [ "$total" -gt 0 ] || [ "$GITHUB_REF" != refs/heads/dev ] || [ "$SECONDS" -ge "$listed_by" ]; }; then
+              echo "::error::No reference ROS image $ref for this commit's image inputs. Run the ros-image workflow on this ref first."
+              exit 1
+            fi
+            echo "Waiting for the ros-image run of this commit"
+            sleep 30
+          done
           pinned="${ref%:*}@$(jq -r .digest <<<"$manifest")"
           echo "Reference image: $pinned"
           echo "pinned=$pinned" >> "$GITHUB_OUTPUT"

@@ -662,7 +662,10 @@ table ManagerHistoryRequestsRejectedPayload {
 /// `manyforge.manager` / `engine_request_refused` (with the request's
 /// `command`, `element` and `request_id`), `manager_command_refused` and
 /// `apply_terminal_failure` (the error alone). `error_reference` is the key
-/// of the error's reference when it has one.
+/// of the error's reference when it has one. A failure of the Manager's own
+/// names what it concerns: `carried_object_lost_not_cleared` the gripper
+/// (`component_id`, `command_target_id`), `application_stop_incomplete` the
+/// process (its role as `component_id`, `pid`).
 table ManagerHistoryRefusalPayload {
   code:string (required);
   error:LinkError (required);
@@ -670,6 +673,9 @@ table ManagerHistoryRefusalPayload {
   command:string (omittable);
   element:string (omittable);
   request_id:ulong = null (omittable);
+  component_id:string (omittable);
+  command_target_id:string (omittable);
+  pid:long = null (omittable);
 }
 
 /// `manyforge.manager` / `carrier_stop_not_accepted`: a carried-object-lost

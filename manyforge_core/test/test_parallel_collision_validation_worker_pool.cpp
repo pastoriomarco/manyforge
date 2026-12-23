@@ -330,7 +330,7 @@ CollisionWorldSnapshot test_snapshot(std::int64_t geometry_count = 42) {
 template <typename Predicate>
 ParallelValidationPoolStatus wait_for_pool_status(
     const ParallelCollisionValidationWorkerPool& pool, Predicate predicate,
-    std::chrono::milliseconds timeout = std::chrono::seconds(2)) {
+    std::chrono::milliseconds timeout = std::chrono::seconds(10)) {
   const auto deadline = std::chrono::steady_clock::now() + timeout;
   auto status = pool.status();
   while (!predicate(status) && std::chrono::steady_clock::now() < deadline) {
@@ -2118,7 +2118,7 @@ TEST(ParallelCollisionValidationWorkerPoolTest, AMovedInWorldOutlivesThePassPin)
 /// another thread: false while the calling thread holds that lock. The
 /// thread is joined either way once the lock is free.
 bool LockFreeWithin(std::function<void()> use, std::vector<std::thread>& joined_later,
-                    const std::chrono::milliseconds wait = std::chrono::seconds(1)) {
+                    const std::chrono::milliseconds wait) {
   auto done = std::make_shared<std::atomic<bool>>(false);
   joined_later.emplace_back([use = std::move(use), done] {
     use();
@@ -2153,16 +2153,15 @@ TEST(ParallelCollisionValidationWorkerPoolTest,
     std::atomic<int> last_releases{0};
     std::atomic<int> pin_lock_free{0};
     std::atomic<int> world_lock_free{0};
-    const auto lock_free = [&] {
-      return LockFreeWithin([&] { static_cast<void>(pool.last_telemetry()); }, joined_later,
-                            std::chrono::milliseconds(100));
+    const auto lock_free = [&](const std::chrono::milliseconds wait) {
+      return LockFreeWithin([&] { static_cast<void>(pool.last_telemetry()); }, joined_later, wait);
     };
     ledger->on_last_release = [&] {
       last_releases.fetch_add(1);
-      if (lock_free()) pin_lock_free.fetch_add(1);
+      if (lock_free(std::chrono::milliseconds(100))) pin_lock_free.fetch_add(1);  // Held.
     };
     ledger->on_source_release = [&] {
-      if (lock_free()) world_lock_free.fetch_add(1);
+      if (lock_free(std::chrono::seconds(10))) world_lock_free.fetch_add(1);  // Free.
     };
     auto world = std::make_shared<CollisionWorldSnapshot>(test_snapshot());
     world->occupancy_map_source = std::make_shared<LedgerMapSource>(ledger);

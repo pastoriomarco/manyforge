@@ -44,7 +44,7 @@ def record(
             "occurred_at_ns": str(time_ns),
             "occurred_at_wall": "2026-09-06T12:00:00Z",
             "payload": {
-                "schema_version": "manyforge.operation_history_event.v2",
+                "schema_version": "manyforge.operation_history_event.v3",
                 "operation_id": operation,
                 "native_sequence": sequence,
                 "operation_revision": revision,
@@ -561,6 +561,41 @@ def test_stop_latency_comes_from_the_stop_event_completion_row():
     # The Stop event id is a causal reference of each row.
     references = bundle["normalized_trace"]["records"][1]["causal_references"]
     assert references["stop_event_id"] == ["3"]
+
+
+def test_debug_export_keeps_why_a_stop_ran_differently_than_asked():
+    deviation = {
+        "executed_mode": None,
+        "failed_stages": [{
+            "error": {
+                "cause": {
+                    "code": "motion_interrupt_backend_stop_failed", "producer": "kernel",
+                    "reason": "soft_on_path_retimer_not_dispatchable",
+                },
+                "code": "motion_interrupt_backend_stop_failed",
+                "details": {"joint": "joint2", "limit": 10.0, "peak_value": 12.5},
+                "producer": "kernel",
+                "reason": "controlled_stop_planner_failed",
+            },
+            "stage_index": 0, "stage_kind": "nominal",
+        }],
+        "hard_stop_fallback_reason": None,
+        "hard_stop_level": None,
+        "refused_modes": [],
+    }
+    row = _stop_row(1, "stop_event_completed", {
+        "schema_version": "manyforge.stop_event.v1", "row": "completed",
+        "event_id": 3, "applied": "stop_all", "result": "stopped",
+        "accepted_at_ns": 1_000, "completed_at_ns": 251_000,
+        "covered": [{"operation_id": 4, "participant_ordinal": 1, "deviation": deviation}],
+    })
+    bundle = forensic_bundle(
+        {"events": [row], "truncated": False, "next_before_sequence": None},
+        program_run_id=None,
+        exported_at_ns=1,
+    )
+    exported = bundle["normalized_trace"]["records"][0]["attributes"]
+    assert exported["journal_payload"]["covered"][0]["deviation"] == deviation
 
 
 def test_debug_export_stops_after_eight_pages_empty_ones_counting(monkeypatch):

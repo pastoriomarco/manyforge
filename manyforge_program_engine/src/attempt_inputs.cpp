@@ -598,7 +598,7 @@ std::variant<AttemptInputs, NodeFailure> ResolveAttemptInputs(const ValueStore &
         const auto *field = value.find_object_member(source.field);
         if (field == nullptr)
           return Missing(source.path, origin.first, origin.second);
-        value = *field;
+        value = CanonicalValue(*field);  // copied first: the field is part of `value`
       }
     }
     if (const auto problem = SetParameterValue(rules, inputs.parameters, source.target, source.parameter,

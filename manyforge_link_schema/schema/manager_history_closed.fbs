@@ -60,6 +60,12 @@ enum HistAlarmDetailsManyforgeRuntimeComponentFaultOperatorAction : ubyte { enab
 /// alarm_details.manyforge.runtime.component_fault.reason.
 enum HistAlarmDetailsManyforgeRuntimeComponentFaultReason : ubyte { fault_ended }
 
+/// alarm_details.manyforge.runtime.component_estop.reason.
+enum HistAlarmDetailsManyforgeRuntimeComponentEstopReason : ubyte { stop_ended }
+
+/// alarm_details.manyforge.runtime.component_offline.reason.
+enum HistAlarmDetailsManyforgeRuntimeComponentOfflineReason : ubyte { offline_ended }
+
 /// alarm_details.manyforge.io.output_overwritten.anomaly.
 enum HistAlarmDetailsManyforgeIoOutputOverwrittenAnomaly : ubyte { output_overwritten }
 
@@ -82,7 +88,7 @@ enum HistActivityCommandDisposition : ubyte { received, rejected, joined, alread
 enum HistActivityCommandRecognizedRoute : ubyte { _api_execution_stops (json: "/api/execution/stops"), _api_execution_stop_all (json: "/api/execution/stop-all"), _api_execution_halt (json: "/api/execution/halt") }
 
 /// activity_command.action.
-enum HistActivityCommandAction : ubyte { set, reset, clear }
+enum HistActivityCommandAction : ubyte { set, reset, clear, prepare, enable, disable, recover, reset_position, power_off, reboot, sim_reset, start_handeye_calibration, end_handeye_calibration }
 
 /// activity_io_output.origin.
 enum HistActivityIoOutputOrigin : ubyte { manual }
@@ -331,6 +337,8 @@ table HistAlarmDetailsManyforgeRuntimeKernelInternalFault {
   later_count:ulong;
   /// HAC:1274; EHR:1897
   reason_code:string (required);
+  /// the first cause whole (rows written before this member existed lack it)
+  error:LinkError (omittable);
 }
 
 /// alarm_details.manyforge.runtime.component_fault.
@@ -349,6 +357,39 @@ table HistAlarmDetailsManyforgeRuntimeComponentFault {
   reason:HistAlarmDetailsManyforgeRuntimeComponentFaultReason = null (omittable);
   /// HAC:1437-1441, 1482-1484
   vendor_code:string (omittable);
+  /// the published fault's own typed details (process id, exit status, core dump, joint, ...); HAC ObserveComponentFaults
+  fault_details:ErrorDetailsComponentFault (omittable);
+}
+
+/// alarm_details.manyforge.runtime.component_estop.
+table HistAlarmDetailsManyforgeRuntimeComponentEstop {
+  /// shared.fbs ComponentStop.code: estop
+  code:string (required);
+  vendor_code:string (omittable);
+  /// the controller's own text
+  external_text:ExternalText (omittable);
+  /// return update only, merged
+  reason:HistAlarmDetailsManyforgeRuntimeComponentEstopReason = null (omittable);
+}
+
+/// alarm_details.manyforge.runtime.component_offline.
+table HistAlarmDetailsManyforgeRuntimeComponentOffline {
+  /// the component's published offline reason (a catalog token)
+  offline_reason:string (required);
+  /// return update only, merged
+  reason:HistAlarmDetailsManyforgeRuntimeComponentOfflineReason = null (omittable);
+}
+
+/// alarm_details.manyforge.runtime.program_engine_silent.
+table HistAlarmDetailsManyforgeRuntimeProgramEngineSilent {
+  /// program_engine_silent, reason silent; the return's empty update keeps it
+  failure:ErrorCause (required);
+}
+
+/// alarm_details.manyforge.runtime.manager_descriptors_exhausted.
+table HistAlarmDetailsManyforgeRuntimeManagerDescriptorsExhausted {
+  /// manager_descriptors_exhausted, its reason the limit
+  failure:ErrorCause (required);
 }
 
 /// alarm_details.manyforge.io.output_overwritten.
@@ -592,6 +633,22 @@ table HistAlarmCorrelationsManyforgeRuntimeKernelInternalFault {
 table HistAlarmCorrelationsManyforgeRuntimeComponentFault {
 }
 
+/// alarm_correlations.manyforge.runtime.component_estop.
+table HistAlarmCorrelationsManyforgeRuntimeComponentEstop {
+}
+
+/// alarm_correlations.manyforge.runtime.component_offline.
+table HistAlarmCorrelationsManyforgeRuntimeComponentOffline {
+}
+
+/// alarm_correlations.manyforge.runtime.manager_descriptors_exhausted.
+table HistAlarmCorrelationsManyforgeRuntimeManagerDescriptorsExhausted {
+}
+
+/// alarm_correlations.manyforge.runtime.program_engine_silent.
+table HistAlarmCorrelationsManyforgeRuntimeProgramEngineSilent {
+}
+
 /// alarm_correlations.manyforge.io.output_overwritten.
 table HistAlarmCorrelationsManyforgeIoOutputOverwritten {
 }
@@ -632,7 +689,7 @@ table HistActivityCommand {
   recognized_route:HistActivityCommandRecognizedRoute = null (omittable);
   /// refused Stop route, app.py:1047 (request.state reason, default recognized_stop_payload_invalid app.py:1011-1015)
   reason:string (omittable);
-  /// persistent value, SVC:2931; app.py:1543-1561
+  /// persistent value, SVC:2931; app.py:1543-1561; a refused component group action
   action:HistActivityCommandAction = null (omittable);
   /// persistent value set/reset, SVC:2932 (None for clear -> dropped)
   key:string (omittable);
@@ -640,8 +697,40 @@ table HistActivityCommand {
   condition_id:string (omittable);
   /// alarm_acknowledge refusal, SVC:3130; models.py:342
   activation_id:string (omittable);
-  /// alarm_acknowledge_all refusal, SVC:3158 len(request.members)
+  /// how many the command named: alarm_acknowledge_all refusal, SVC:3158 len(request.members); a refused component group action
   members:ulong = null (omittable);
+  /// Program engine command end (p4.fbs P4CommandFinished)
+  node_instance_id:string (omittable);
+  /// stored_values_dropped, stored_values_save: the keys, at most 1 KiB (P4CommandFinished)
+  keys:string (omittable);
+  /// all keys concerned (P4CommandFinished)
+  key_count:ulong = null (omittable);
+  /// stored_values_save saved again (P4CommandFinished)
+  failed_writes:ulong = null (omittable);
+  /// CommandHistory: only in the row that ends a run of identical answers (repeat_count of them): its first answer to its last; the Program engine's command end: its repeats or failed saves (P4CommandFinished)
+  duration_ms:double = null (omittable);
+  /// persistent value set, blackboard write, mock input: the value asked for as JSON text, cut at 2048 bytes
+  value:string (omittable);
+  /// operation_start, operation_stop, operation_reset: the operation's component
+  component_id:string (omittable);
+  /// operation_start: the kind of manual operation
+  operation_kind:string (omittable);
+  /// mock_input_set
+  signal_id:string (omittable);
+  /// scenario_load, scenario_new, scenario_save, deployment_apply, deployment_revert, program_apply
+  scenario_id:string (omittable);
+  /// the document or folder a Composer command named
+  path:string (omittable);
+  /// the Apply step that did not succeed (apply_orchestration.py)
+  step:string (omittable);
+  /// scene_preparation and the Composer commands: the Manager Apply it belongs to
+  apply_id:ulong = null (omittable);
+  /// with apply_id
+  apply_generation:ulong = null (omittable);
+  /// handeye_*: the calibration session
+  session_id:string (omittable);
+  /// handeye_solve: the method asked for
+  method:string (omittable);
 }
 
 /// activity_io_output.value: by JSON kind.
@@ -734,6 +823,8 @@ table HistRunEventProgramRunFinishedFacts {
   rule_id:string (omittable);
   component_id:string (omittable);
   node_instance_id:string (omittable);
+  late_ticks:ulong = null (omittable);
+  longest_tick_ms:double = null (omittable);
   program_run_id:ulong;
   /// A number up to 2^53-1, decimal text beyond (history_records.cpp:1241-1248).
   occurred_at_ns:long;
@@ -930,6 +1021,10 @@ union HistAlarmDetails {
   manyforge_runtime_disk_cannot_keep_records:HistAlarmDetailsManyforgeRuntimeDiskCannotKeepRecords (json: "manyforge.runtime.disk_cannot_keep_records"),
   manyforge_runtime_kernel_internal_fault:HistAlarmDetailsManyforgeRuntimeKernelInternalFault (json: "manyforge.runtime.kernel_internal_fault"),
   manyforge_runtime_component_fault:HistAlarmDetailsManyforgeRuntimeComponentFault (json: "manyforge.runtime.component_fault"),
+  manyforge_runtime_component_estop:HistAlarmDetailsManyforgeRuntimeComponentEstop (json: "manyforge.runtime.component_estop"),
+  manyforge_runtime_component_offline:HistAlarmDetailsManyforgeRuntimeComponentOffline (json: "manyforge.runtime.component_offline"),
+  manyforge_runtime_program_engine_silent:HistAlarmDetailsManyforgeRuntimeProgramEngineSilent (json: "manyforge.runtime.program_engine_silent"),
+  manyforge_runtime_manager_descriptors_exhausted:HistAlarmDetailsManyforgeRuntimeManagerDescriptorsExhausted (json: "manyforge.runtime.manager_descriptors_exhausted"),
   manyforge_io_output_overwritten:HistAlarmDetailsManyforgeIoOutputOverwritten (json: "manyforge.io.output_overwritten"),
   manyforge_io_wrong_io_seq_number:HistAlarmDetailsManyforgeIoWrongIoSeqNumber (json: "manyforge.io.wrong_io_seq_number"),
   manyforge_io_output_externally_set:HistAlarmDetailsManyforgeIoOutputExternallySet (json: "manyforge.io.output_externally_set"),
@@ -962,6 +1057,10 @@ union HistAlarmCorrelations {
   manyforge_runtime_disk_cannot_keep_records:HistAlarmCorrelationsManyforgeRuntimeDiskCannotKeepRecords (json: "manyforge.runtime.disk_cannot_keep_records"),
   manyforge_runtime_kernel_internal_fault:HistAlarmCorrelationsManyforgeRuntimeKernelInternalFault (json: "manyforge.runtime.kernel_internal_fault"),
   manyforge_runtime_component_fault:HistAlarmCorrelationsManyforgeRuntimeComponentFault (json: "manyforge.runtime.component_fault"),
+  manyforge_runtime_component_estop:HistAlarmCorrelationsManyforgeRuntimeComponentEstop (json: "manyforge.runtime.component_estop"),
+  manyforge_runtime_component_offline:HistAlarmCorrelationsManyforgeRuntimeComponentOffline (json: "manyforge.runtime.component_offline"),
+  manyforge_runtime_manager_descriptors_exhausted:HistAlarmCorrelationsManyforgeRuntimeManagerDescriptorsExhausted (json: "manyforge.runtime.manager_descriptors_exhausted"),
+  manyforge_runtime_program_engine_silent:HistAlarmCorrelationsManyforgeRuntimeProgramEngineSilent (json: "manyforge.runtime.program_engine_silent"),
   manyforge_io_output_overwritten:HistAlarmCorrelationsManyforgeIoOutputOverwritten (json: "manyforge.io.output_overwritten"),
   manyforge_io_wrong_io_seq_number:HistAlarmCorrelationsManyforgeIoWrongIoSeqNumber (json: "manyforge.io.wrong_io_seq_number"),
   manyforge_io_output_externally_set:HistAlarmCorrelationsManyforgeIoOutputExternallySet (json: "manyforge.io.output_externally_set"),

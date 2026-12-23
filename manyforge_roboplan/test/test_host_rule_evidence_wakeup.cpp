@@ -1,4 +1,5 @@
 #include "execution_host_responses.hpp"
+#include "fake_host_error_history.hpp"
 #include "host_io_signal_runtime.hpp"
 #include "ros_host_composition.hpp"
 
@@ -60,22 +61,47 @@ TEST_F(HostRuleEvidenceWakeupTest, CoalescesWakeAndRunsWithoutRuntimeLock) {
   EXPECT_EQ(scheduler->pending_count(core::SchedulerPriority::RuntimeSafety), 0U);
 }
 
-TEST_F(HostRuleEvidenceWakeupTest, OriginalProcessingErrorDoesNotScheduleRetry) {
+TEST_F(HostRuleEvidenceWakeupTest, AFailedEvaluationIsOneConditionAndRunsAgainAtABoundedInterval) {
+  using Kind = HostErrorReport::Kind;
+  constexpr core::Duration kSecond = 1'000'000'000;
+  testing_support::ScopedHostErrorHistory history;
   unsigned calls{};
+  bool failing = true;
   runtime->SetRuleEvidenceProcessor([&] {
     ++calls;
-    return core::Result<bool>::Err(core::MakeError("persistence_degraded"));
+    if (failing) return core::Result<bool>::Err(core::MakeError("persistence_degraded"));
+    return core::Result<bool>::Ok(true);
   });
   runtime->Start();
-  testing::internal::CaptureStderr();
   Advance();
-  const auto diagnostic = testing::internal::GetCapturedStderr();
-  // The one diagnostic line carries the processor's typed error.
-  EXPECT_NE(diagnostic.find("\"code\":\"persistence_degraded\""), std::string::npos);
   EXPECT_EQ(calls, 1U);
+  // Armed again, but not at once.
+  EXPECT_EQ(scheduler->pending_count(core::SchedulerPriority::RuntimeSafety), 1U);
+  Advance();
+  clock->advance(kSecond - 1);
+  Advance();
+  EXPECT_EQ(calls, 1U);
+  clock->advance(1);
+  Advance();
+  EXPECT_EQ(calls, 2U);
+  // Every failure is the one condition, with the processor's typed error.
+  const auto reports = history->reports();
+  ASSERT_EQ(reports.size(), 2U);
+  for (const auto &report : reports) {
+    EXPECT_EQ(report.kind, Kind::kRaised);
+    EXPECT_TRUE(report.key.starts_with("io_rules#"));
+    EXPECT_EQ(report.key, reports.front().key);
+    EXPECT_EQ(report.error.code, "io_rule_evaluation_failed");
+    ASSERT_TRUE(report.source.has_value());
+    EXPECT_EQ(report.source->code, "persistence_degraded");
+  }
+  // Working again: the condition ends once and nothing polls.
+  failing = false;
+  clock->advance(kSecond);
+  Advance();
+  EXPECT_EQ(calls, 3U);
+  EXPECT_EQ(history->count(Kind::kCleared), 1U);
   EXPECT_EQ(scheduler->pending_count(core::SchedulerPriority::RuntimeSafety), 0U);
-  Advance();
-  EXPECT_EQ(calls, 1U);
 }
 
 TEST_F(HostRuleEvidenceWakeupTest, DetachAndShutdownCancelQueuedWork) {

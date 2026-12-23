@@ -1,115 +1,20 @@
-"""Hermetic tests of the gateway's manifest reload and of when the bridge asks
-for it, against a local stub of the gateway and of ManyForge's graph route."""
+"""Hermetic tests of the gateway process the bridge owns, and of when the
+bridge starts it again, against ManyForge's graph as a local value."""
 
 from __future__ import annotations
 
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import json
 from pathlib import Path
-import socket
+import sys
 import threading
-from typing import Any, Iterator
+import time
+from typing import Any
 
 import pytest
 
+from manyforge_medkit_adapter import gateway as gateway_module
 from manyforge_medkit_adapter.adapter import Bridge
 from manyforge_medkit_adapter.faults import ErrorCatalog
-from manyforge_medkit_adapter.gateway import (
-    GATEWAY_UNREACHABLE,
-    RELOADED,
-    GatewayClient,
-    reload_manifest,
-)
-
-SECRET = "s3cret"
-RELOAD = "/api/v1/manifest/reload"
-INVALID = {
-    "error_code": "vendor-error",
-    "vendor_code": "x-medkit-manifest-invalid",
-    "message": "Manifest is invalid (1 errors); the previous manifest stays active",
-    "parameters": {
-        "manifest_path": "/var/lib/manyforge-medkit/manifest.yaml",
-        "strict": True,
-        "errors": [{"rule_id": "R007", "message": "Duplicate component ID: arm", "path": "components[2]"}],
-        "warnings": [],
-    },
-}
-STATUS = {
-    "status": "active",
-    "discovery_mode": "hybrid",
-    "manifest_path": "/var/lib/manyforge-medkit/manifest.yaml",
-    "statistics": {"areas_count": 1, "components_count": 3, "apps_count": 1, "functions_count": 0},
-}
-
-
-class _Stub:
-    """The gateway's token and reload routes and ManyForge's graph route."""
-
-    def __init__(self) -> None:
-        self.requests: list[tuple[str, str, str | None, Any]] = []
-        self.reload_answer: tuple[int, dict[str, Any]] = (200, STATUS)
-        self.graph: dict[str, Any] = _graph()
-        stub = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *_args: Any) -> None:
-                pass
-
-            def _answer(self, status: int, body: dict[str, Any]) -> None:
-                data = json.dumps(body).encode()
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-
-            def _body(self) -> Any:
-                length = int(self.headers.get("Content-Length") or 0)
-                return json.loads(self.rfile.read(length)) if length else None
-
-            def do_GET(self) -> None:
-                stub.requests.append(("GET", self.path, None, None))
-                self._answer(200, stub.graph)
-
-            def do_POST(self) -> None:
-                body = self._body()
-                stub.requests.append(("POST", self.path, self.headers.get("Authorization"), body))
-                if self.path == "/api/v1/auth/authorize":
-                    if body["client_secret"] != SECRET:
-                        self._answer(
-                            401, {"error": "invalid_client", "error_description": "Invalid client credentials"}
-                        )
-                        return
-                    self._answer(200, {"access_token": "token-1", "token_type": "Bearer", "expires_in": 3600})
-                    return
-                if not self._authorized():
-                    return
-                self._answer(*stub.reload_answer)
-
-            def _authorized(self) -> bool:
-                if self.headers.get("Authorization") == "Bearer token-1":
-                    return True
-                self._answer(401, {"error": "invalid_token", "error_description": "Missing Authorization header"})
-                return False
-
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-
-    def client(self, secret: str = SECRET) -> GatewayClient:
-        return GatewayClient(self.url, "manyforge-bridge", secret, 5.0)
-
-    def reloads(self) -> int:
-        """The reload requests, token requests left out."""
-        return sum(1 for _, path, _, _ in self.requests if path == RELOAD)
-
-
-@pytest.fixture
-def stub() -> Iterator[_Stub]:
-    server = _Stub()
-    yield server
-    server.server.shutdown()
-    server.server.server_close()
+from manyforge_medkit_adapter.gateway import GatewayProcess
 
 
 def _graph(components: tuple[str, ...] = ("arm",), revision: str = "graph.1") -> dict[str, Any]:
@@ -173,91 +78,90 @@ class _Ros:
         pass
 
 
-def _bridge(stub: _Stub, directory: Path) -> Bridge:
-    return Bridge(
-        stub.url,
-        directory / "manifest.yaml",
-        ErrorCatalog({}),
-        _Ros(),
-        stub.client(),
-    )
+class _Gateway:
+    """Counts the starts; what the manifest and the reports were at each."""
+
+    def __init__(self) -> None:
+        self.restarts = 0
+
+    def restart(self) -> None:
+        self.restarts += 1
 
 
-def test_reload_takes_a_token_and_reports_the_new_tree(stub: _Stub):
-    outcome = reload_manifest(stub.client())
-    assert outcome.ok and outcome.code == RELOADED
-    assert outcome.message == "1 areas, 3 components, 1 apps"
-    assert [(method, path, token) for method, path, token, _ in stub.requests] == [
-        ("POST", "/api/v1/auth/authorize", None),
-        ("POST", RELOAD, "Bearer token-1"),
-    ]
+def _bridge(monkeypatch: pytest.MonkeyPatch, directory: Path, gateway: Any, graphs: list[dict[str, Any]]) -> Bridge:
+    bridge = Bridge("http://unused", directory / "manifest.yaml", ErrorCatalog({}), _Ros(), gateway)
+    monkeypatch.setattr(bridge, "_manager_graph", lambda: graphs[-1])
+    return bridge
 
 
-def test_a_refused_manifest_carries_the_gateway_code_and_its_errors(stub: _Stub):
-    stub.reload_answer = (409, INVALID)
-    outcome = reload_manifest(stub.client())
-    assert not outcome.ok
-    assert outcome.code == "x-medkit-manifest-invalid"
-    assert outcome.message == INVALID["message"]
-    assert outcome.errors == ("R007: Duplicate component ID: arm",)
+def test_the_gateway_starts_again_only_when_the_manifest_changed(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    gateway, graphs = _Gateway(), [_graph()]
+    bridge = _bridge(monkeypatch, tmp_path, gateway, graphs)
 
-
-def test_a_refused_token_stops_before_the_reload(stub: _Stub):
-    outcome = reload_manifest(stub.client(secret="wrong"))
-    assert (outcome.code, outcome.message) == ("invalid_client", "Invalid client credentials")
-    assert stub.reloads() == 0
-
-
-def test_a_gateway_that_does_not_listen_is_unreachable():
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    client = GatewayClient(f"http://127.0.0.1:{port}", "manyforge-bridge", SECRET, 5.0)
-    assert reload_manifest(client).code == GATEWAY_UNREACHABLE
-
-
-def test_the_bridge_reloads_once_per_changed_manifest_and_at_first_connect(stub: _Stub, tmp_path: Path):
-    bridge = _bridge(stub, tmp_path)
-
-    # First connect: the manifest is written and reloaded.
+    # First connect: the manifest is written and read.
     bridge.handle(_shell(), True)
     assert (tmp_path / "manifest.yaml").exists()
-    assert stub.reloads() == 1
+    assert gateway.restarts == 1
 
-    # Same applied cell: nothing written, nothing sent; a reconnect neither.
+    # Same applied cell, and a reconnect: untouched.
     bridge.handle(_shell(), False)
     bridge.handle(_shell(), True)
-    assert stub.reloads() == 1
+    assert gateway.restarts == 1
 
-    # An Apply that adds a component: one reload.
-    stub.graph = _graph(components=("arm", "gripper"), revision="graph.2")
+    # An Apply that adds a component: once more.
+    graphs.append(_graph(components=("arm", "gripper"), revision="graph.2"))
     bridge.handle(_shell("graph.2"), False)
-    assert stub.reloads() == 2
+    assert gateway.restarts == 2
 
-    # An Apply whose manifest comes out the same (only the bundle differs):
-    # nothing sent.
-    stub.graph = {**_graph(components=("arm", "gripper"), revision="graph.2"), "retained_bundle_id": "bundle.2"}
+    # An Apply whose manifest comes out the same (only the bundle differs).
+    graphs.append({**graphs[-1], "retained_bundle_id": "bundle.2"})
     bridge.handle(_shell("graph.2", "bundle.2"), False)
-    assert stub.reloads() == 2
-    assert sum(1 for method, _, _, _ in stub.requests if method == "GET") == 3
+    assert gateway.restarts == 2
 
 
-def test_the_bridge_reloads_at_first_connect_even_without_a_change(stub: _Stub, tmp_path: Path):
-    bridge = _bridge(stub, tmp_path)
+def test_no_applied_cell_leaves_the_gateway_alone(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    gateway = _Gateway()
     shell = _shell()
     shell["runtime"]["sections"]["manager"]["payload"]["manager_ready"] = False
-    bridge.handle(shell, True)
+    _bridge(monkeypatch, tmp_path, gateway, [_graph()]).handle(shell, True)
     assert not (tmp_path / "manifest.yaml").exists()
-    assert stub.reloads() == 1
+    assert gateway.restarts == 0
 
 
-def test_a_refused_reload_is_logged_and_not_retried(
-    stub: _Stub, tmp_path: Path, caplog: pytest.LogCaptureFixture
+def _until(done: Any) -> None:
+    deadline = time.monotonic() + 30.0
+    while not done():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+# A stand-in gateway: notes each start, then runs until it is ended.
+_RUN = "import sys, time; open(sys.argv[1], 'a').write('start\\n'); time.sleep(600)"
+_DEAF = "import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); " + _RUN
+
+
+@pytest.mark.parametrize("program", [_RUN, _DEAF])
+def test_a_restart_replaces_the_process_and_is_not_an_end(
+    program: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
-    stub.reload_answer = (409, INVALID)
-    bridge = _bridge(stub, tmp_path)
-    bridge.handle(_shell(), True)
-    bridge.handle(_shell(), False)
-    assert stub.reloads() == 1
-    assert "x-medkit-manifest-invalid" in caplog.text
-    assert "R007: Duplicate component ID: arm" in caplog.text
+    monkeypatch.setattr(gateway_module, "STOP_GRACE_S", 0.2)
+    starts, ends = tmp_path / "starts", []
+    gateway = GatewayProcess([sys.executable, "-c", program, str(starts)], ends.append)
+    gateway.start()
+    _until(lambda: starts.exists() and starts.read_text() == "start\n")
+    first = gateway._process
+    gateway.restart()
+    _until(lambda: starts.read_text() == "start\nstart\n")
+    assert first is not None and first.returncode is not None  # ended, not left behind
+    gateway.stop()
+    assert ends == []
+
+
+def test_a_gateway_that_ends_by_itself_is_reported():
+    ended, codes = threading.Event(), []
+    gateway = GatewayProcess([sys.executable, "-c", "raise SystemExit(3)"], lambda code: (codes.append(code), ended.set()))
+    gateway.start()
+    assert ended.wait(30.0)
+    assert codes == [3]

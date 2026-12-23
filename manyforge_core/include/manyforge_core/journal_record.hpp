@@ -5,6 +5,7 @@
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_core/stop_state.hpp>
 #include <manyforge_core/types/cell_admission.hpp>
+#include <manyforge_core/types/component_state.hpp>
 #include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/io_rule_state.hpp>
 #include <manyforge_core/types/operation_runtime.hpp>
@@ -112,13 +113,46 @@ struct JournalDataExchangeCompleted final {
   std::int64_t duration_ns{};
 };
 
+/// One component that holds or held the cell latched. What happened to it is
+/// whole in its own alarm (fault, e-stop, offline) or its failed Stop's event;
+/// this names which one.
+struct CellLatchRecordCause final {
+  std::string component_id;
+  CellLatchCauseKind kind{CellLatchCauseKind::kFault};
+  /// The fault's or stop's code, or the component state's reason.
+  std::optional<std::string> code;
+
+  friend bool operator==(const CellLatchRecordCause&, const CellLatchRecordCause&) = default;
+};
+
+/// `cell_latch_changed`: the cell latched, or its latch cleared. One latch
+/// episode has exactly these two rows: causes that join it meanwhile are in
+/// the second one. An episode starts only with a Stop or during an execution
+/// and ends when every component is healthy and idle, so an unsteady cause
+/// adds no rows. Not an operation row. Posted, where the latch changes, as a
+/// reference to its episode in the Kernel's ring; the writer fills in
+/// `causes`, `duration_ns` and `more_causes` just before the write.
+struct JournalCellLatchChanged final {
+  bool latched{};
+  /// While latched: what latched the cell. Cleared: everything that held it.
+  std::vector<CellLatchRecordCause> causes{};
+  std::int64_t occurred_at_ns{};
+  /// Cleared only: how long the cell was latched.
+  std::optional<std::int64_t> duration_ns{};
+  /// Not 0: more causes were present than listed. An approximate count, not
+  /// the number of distinct ones: one cause can count several times, and
+  /// causes present at different times are not added up.
+  std::uint32_t more_causes{};
+  std::uint64_t episode{};
+};
+
 /// `active_tcp_changed`: one confirmed Active TCP change, posted by the robot
 /// owner after its own lock is released (`post_active_tcp_change`).
 using JournalRecordPayload =
     std::variant<JournalOperationAccepted, JournalControlAccepted, JournalOperationState,
                  JournalRuntimeScaleAccepted, JournalStopEventRow, IoRuleStateChangeDTO, JournalCellClaimAcquired,
                  JournalCellClaimReleased, ActiveTcpChangeDTO, JournalIoAnomalyRecorded,
-                 JournalDataExchangeCompleted>;
+                 JournalDataExchangeCompleted, JournalCellLatchChanged>;
 
 /// One record posted to the journal writer in the section that made the
 /// action. Queue order is action order.

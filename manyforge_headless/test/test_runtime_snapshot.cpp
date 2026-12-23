@@ -350,6 +350,25 @@ TEST(RuntimeSnapshotAggregator,
   EXPECT_GT(lost.projection_generation, known.projection_generation);
 }
 
+// The Manager's `fault` is one of its two typed ones, with that one's reason.
+TEST(RuntimeSnapshotAggregator, AManagerFaultIsItsDescriptorLimitOrASilentEngine) {
+  const auto accepted = [](const std::string_view code, const core::ErrorReason reason) {
+    auto fields = ManagerPayload(kCellId, "graph-1").as_object();
+    fields.emplace_back("fault", core::ErrorCanonicalValue(core::MakeError(code, reason)));
+    Harness h;
+    h.ConnectFullState(1U);
+    static_cast<void>(h.Apply(
+        StatusSectionFrame("manager", 2U, CanonicalValue(std::move(fields)), 1U, 20)));
+    const auto value = h.mirror.Load()->sections[ManagerStatusMirror::kManager].last_valid;
+    return value != nullptr && value->payload.find_object_member("fault") != nullptr;
+  };
+  EXPECT_TRUE(accepted("program_engine_silent", core::ErrorReason::silent));
+  EXPECT_TRUE(accepted("manager_descriptors_exhausted",
+                       core::ErrorReason::process_descriptor_limit));
+  EXPECT_FALSE(accepted("program_engine_silent", core::ErrorReason::process_descriptor_limit));
+  EXPECT_FALSE(accepted("apply_busy", core::ErrorReason::silent));
+}
+
 TEST(RuntimeSnapshotAggregator, SilenceMakesSectionsStaleUntilTheTickAdvances) {
   Harness h;
   h.ConnectFullState(1U);

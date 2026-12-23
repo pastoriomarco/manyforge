@@ -19,7 +19,9 @@ if [[ "${UBSAN_OPTIONS}" != *"exitcode="* ]]; then
 fi
 export UBSAN_OPTIONS
 
-sanitizer_flags="-fsanitize=address,undefined -fno-omit-frame-pointer -g"
+# gcc 13's -O1 sanitizer build reports false "may be used uninitialized" warnings inside its
+# own library headers; they still print but do not fail the build.
+sanitizer_flags="-fsanitize=address,undefined -fno-omit-frame-pointer -g -Wno-error=maybe-uninitialized"
 
 run_package() {
   local package="$1"

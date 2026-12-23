@@ -138,9 +138,9 @@ _EXPECTED_ASSISTANT_PROMPT_CONTRACTS: Final = {
         "response_contract": {"response_mode": "json_object"},
     },
     ("vision_pose_selection", "infer_grasp_pose_v1"): {
-        "version": "1",
+        "version": "2",
         "template_text_sha256": (
-            "29888cd8ca46c597e6fae283d3f7e2512092fe9f1a9874781c46da5754516c49"
+            "3b866db0276131e7ab73d398745079ce45ea4a6c675e7e3265f90ac0c296bcf9"
         ),
         "variables": {},
         "response_contract": {"response_mode": "json_object"},

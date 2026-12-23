@@ -4,11 +4,12 @@ A thin adapter outside ManyForge's core and execution path. It follows the
 control WebSocket read-only, reports ManyForge's component faults and alarms
 through the fault manager's ``~/report_fault`` (reconciling against
 ``~/list_faults`` on each connect), writes the gateway's entity manifest
-when an Apply completes and has the gateway reload it, and publishes the
-per-entity configuration and state topics. One-way: nothing from medkit reaches ManyForge.
+when an Apply completes and starts the gateway again to read it, and
+publishes the per-entity configuration and state topics. One-way: nothing
+from medkit reaches ManyForge.
 
-Runs in the optional medkit container (Dockerfile.medkit), next to the
-gateway and the fault manager.
+Runs in the optional medkit container (Dockerfile.medkit), next to the fault
+manager; the gateway is its child process.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from urllib.request import urlopen
 import uuid
 
 from .faults import OPEN_STATUSES, ErrorCatalog, FaultMapper, FaultReport, open_manyforge_faults
-from .gateway import GatewayClient, reload_manifest
+from .gateway import GatewayProcess
 from .manifest import build_manifest, write_manifest
 from .stream import ControlStreamClosed, follow
 from .topics import EntityTopics, applied_identity
@@ -129,7 +130,7 @@ class Bridge:
         manifest_path: Path,
         catalog: ErrorCatalog,
         ros: Any,
-        gateway: GatewayClient,
+        gateway: GatewayProcess,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._manifest_path = manifest_path
@@ -138,46 +139,25 @@ class Bridge:
         self._mapper = FaultMapper(catalog)
         self._topics = EntityTopics(ros)
         self._applied: tuple[str, str, str] | None = None
-        # The gateway may have read the file before this process wrote it:
-        # the first state value reloads once even without a change.
-        self._gateway_reloaded = False
 
     def _manager_graph(self) -> dict[str, Any]:
         with urlopen(f"{self._base_url}/api/manager/graph", timeout=SERVICE_LOST_PEER_S) as reply:
             return json.load(reply)
 
-    def _reload_gateway(self) -> None:
-        """One reload request; a refusal is logged and not retried (the
-        gateway keeps its previous entity tree)."""
-
-        outcome = reload_manifest(self._gateway)
-        self._gateway_reloaded = True
-        if outcome.ok:
-            _LOGGER.info("gateway reloaded the manifest: %s", outcome.message)
-        else:
-            _LOGGER.error(
-                "gateway did not reload the manifest (%s): %s%s",
-                outcome.code,
-                outcome.message,
-                "".join(f"; {error}" for error in outcome.errors),
-            )
-
     def handle(self, shell: dict[str, Any], first: bool) -> None:
         identity = applied_identity(shell)
-        reload = not self._gateway_reloaded
+        manifest_changed = False
         if identity is not None and identity != self._applied:
             graph = self._manager_graph()
             if (graph["cell_graph"]["cell_id"], graph["graph_revision"],
                     graph["retained_bundle_id"]) == identity:
                 if write_manifest(self._manifest_path, build_manifest(graph)):
                     _LOGGER.info("manifest written for %s", identity)
-                    reload = True
+                    manifest_changed = True
                 self._topics.configure(graph)
                 self._applied = identity
             # Otherwise the Manager moved on between the stream value and
             # the read; the next stream value carries the newer identity.
-        if reload:
-            self._reload_gateway()
         if first:
             reports = self._mapper.reconcile(
                 shell, open_manyforge_faults(self._ros.open_faults())
@@ -187,6 +167,9 @@ class Bridge:
         for report in reports:
             self._ros.report(report)
         self._topics.update(shell)
+        # Last: the faults of this value never wait for the gateway.
+        if manifest_changed:
+            self._gateway.restart()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -209,31 +192,27 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--fault-manager", default="/fault_manager")
     parser.add_argument(
-        "--gateway-url",
-        default=os.environ.get("MANYFORGE_MEDKIT_GATEWAY_URL", "http://127.0.0.1:8080"),
-        help="the medkit gateway's address",
-    )
-    parser.add_argument(
-        "--gateway-client-id",
-        default=os.environ.get("MANYFORGE_MEDKIT_GATEWAY_CLIENT_ID", "manyforge-bridge"),
+        "gateway_command",
+        nargs="+",
+        help="the medkit gateway's command line, after --",
     )
     arguments = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
 
     from websockets.exceptions import WebSocketException
 
+    def gateway_ended(code: int) -> None:
+        _LOGGER.error("the medkit gateway ended (%s)", code)
+        os._exit(EXIT_PEER_LOST)
+
+    gateway = GatewayProcess(arguments.gateway_command, gateway_ended)
+    gateway.start()
     bridge = Bridge(
         arguments.manyforge_url,
         arguments.manifest,
         ErrorCatalog.load(arguments.error_catalog),
         _RosSide(arguments.fault_manager),
-        GatewayClient(
-            arguments.gateway_url,
-            arguments.gateway_client_id,
-            # The entrypoint's per-start secret; never on the command line.
-            os.environ["MANYFORGE_MEDKIT_GATEWAY_CLIENT_SECRET"],
-            SERVICE_LOST_PEER_S,
-        ),
+        gateway,
     )
     incarnation = uuid.uuid4().hex
     while True:

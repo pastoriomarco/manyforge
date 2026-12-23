@@ -1,6 +1,7 @@
 #pragma once
 
 #include <manyforge_core/ports/iplanner_backend.hpp>
+#include <manyforge_roboplan/host_error_report.hpp>
 #include <manyforge_roboplan/roboplan_candidate_computer.hpp>
 #include <manyforge_roboplan/roboplan_occupancy_map.hpp>
 #include <cstdint>
@@ -8,6 +9,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -32,11 +34,15 @@ struct RoboPlanCandidateProjectionDTO final {
 /// after it (OD-649): the map reference the restore used and the inner
 /// client's offer it displaced or last observed (either may be the last
 /// reference of a map), released there so no descriptor closes under the
-/// lock, and a refusal to log there.
+/// lock, and what to report there: a refusal, or the end of an earlier one.
 struct OccupancyMapRestore final {
   std::shared_ptr<const RoboPlanOccupancyMap> held;
   std::shared_ptr<const void> displaced;
   std::optional<core::ErrorDTO> refusal;
+  bool refusal_ended{false};
+  /// The client's condition "this planner refuses the occupancy map"; set
+  /// with either of the two above.
+  std::shared_ptr<HostCondition> condition;
 };
 
 /// Private candidate-computation transport used by the addressed planner

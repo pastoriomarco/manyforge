@@ -1,4 +1,5 @@
 import { errorCatalogRow } from '../state/commandRefusal';
+import { codedErrorText } from '../state/componentPresentation';
 import { errorMessage } from '../state/structuralResource';
 import {
   parseApplyPreview,
@@ -294,11 +295,13 @@ function errorMessageFromPayload(payload: unknown, fallback: string): string {
     !Array.isArray(record.detail)
   ) {
     const detail = record.detail as Record<string, unknown>;
-    if (typeof detail.message === 'string' && detail.message.trim()) {
+    const code = typeof detail.code === 'string' ? detail.code.trim() : '';
+    // An owner's refusal without its own text carries its code there.
+    if (typeof detail.message === 'string' && detail.message.trim() && detail.message !== code) {
       return detail.message;
     }
-    if (typeof detail.code === 'string' && detail.code.trim()) {
-      return detail.code;
+    if (code) {
+      return codedErrorText({ code, reason: typeof detail.reason === 'string' ? detail.reason : undefined });
     }
   }
   if (typeof record.message === 'string' && record.message.trim()) {

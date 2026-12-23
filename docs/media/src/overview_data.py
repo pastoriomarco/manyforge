@@ -43,6 +43,9 @@ ICONS = {
     "data": "M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3zM4 6v12c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3",
     "bbox": "M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4|r9,9,6,6",
     "arm": "M4 21h9M8.5 21v-4l4.5-6 5 2.5M13 11l-1.5-5|c8.5,17,1.6|c13,11,1.6|c18,13.5,1.6",
+    "exchange": "M3 5h7v6H3zM14 13h7v6h-7zM14 8h4v2M10 16H6v-2",
+    "blend": "M4 20v-6a8 8 0 018-8h8|c4,20,1.5|c20,6,1.5",
+    "network": "M12 7v5M5 17v-5h14v5|r9,3,6,4|r2,17,6,4|r16,17,6,4",
     "camera": "M3 8h4l2-3h6l2 3h4v11H3z|c12,13,3.5",
 }
 
@@ -83,8 +86,10 @@ BLOCKS = {
     "items": [
         ("motion", "Motion", "Move, move-until-signal, probe"),
         ("pick", "Pick & place planning", "Pick and place sequences, validated"),
+        ("camera", "Bin picking", "Observe parts, select the next one"),
         ("gripper", "Grippers", "Position and pneumatic"),
         ("signal", "I/O & signals", "Read, wait, set, rules"),
+        ("exchange", "Data exchange", "Requests to external devices"),
         ("axes", "Geometry & poses", "Offsets, bounds, distances"),
         ("spark", "Model query (AI)", "Call AI models from a Program"),
         ("logic", "Logic & flow", "Blackboard, timers, repeat"),
@@ -101,9 +106,11 @@ RUNTIME = {
         ("chip", "Execution kernel", "ROS-free; owns Stop and outcome"),
         ("path", "RoboPlan planning", "Candidates in a worker process"),
         ("collide", "Collision checking", "Before and during motion; contact tolerances"),
+        ("blend", "Motion blending", "Smooth corners, no stop between moves"),
         ("swap", "Trajectory preemption", "Replace a motion in flight"),
-        ("stop", "Stop profiles & rules", "Light curtain, part lost, …"),
+        ("stop", "Stop profiles & rules", "Soft or spring-back; light curtain, part lost, …"),
         ("journal", "Manager & historian", "Apply, supervision, journal"),
+        ("network", "ROS network settings", "Middleware, domain and discovery scope"),
     ],
 }
 

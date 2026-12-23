@@ -287,32 +287,67 @@ TEST_F(PerceptionMockProviderAction, AnswersTheBinInTheCamerasOpticalFrameWithCl
   EXPECT_TRUE(reader_->Calls().empty());  // no earlier observation to check
 }
 
+// Read from the feedback topic, not through the action client: a client drops
+// feedback that arrives before the answer to its own goal request, and the mock
+// captures as soon as it accepts.
 TEST_F(PerceptionMockProviderAction, CaptureFeedbackNamesTheTerminalCapture) {
-  SetEnabled(true);
-  auto capture = std::make_shared<std::promise<Action::Feedback>>();
-  auto captures = std::make_shared<std::atomic<unsigned>>(0U);
-  auto observed = capture->get_future();
-  rclcpp_action::Client<Action>::SendGoalOptions options;
-  options.feedback_callback = [capture, captures](const ClientHandle::SharedPtr &,
-                                                  const std::shared_ptr<const Action::Feedback> &feedback) {
-    if (feedback->kind == Action::Feedback::KIND_CAPTURE && captures->fetch_add(1U) == 0U)
-      capture->set_value(*feedback);
+  struct Captures final {
+    std::mutex mutex;
+    std::condition_variable received;
+    std::vector<Action::Feedback> rows;
+    /// Under `mutex`.
+    std::ptrdiff_t Of(const std::string &request_id) const {
+      return std::count_if(rows.begin(), rows.end(), [&](const auto &feedback) {
+        return feedback.request_id == request_id;
+      });
+    }
   };
-  auto accepted = client_->async_send_goal(MakeGoal(1U), options);
-  ASSERT_EQ(accepted.wait_for(10s), std::future_status::ready);
-  const auto handle = accepted.get();
-  ASSERT_TRUE(handle);
-  ASSERT_EQ(observed.wait_for(10s), std::future_status::ready);
-  const auto answer = ResultOf(handle);
+  const auto captures = std::make_shared<Captures>();
+  const auto feedback_topic = client_node_->create_subscription<Action::Impl::FeedbackMessage>(
+      "estimate_instances/_action/feedback", rclcpp::QoS(10).reliable(),
+      [captures](const Action::Impl::FeedbackMessage &message) {
+        if (message.feedback.kind != Action::Feedback::KIND_CAPTURE) return;
+        const std::lock_guard lock(captures->mutex);
+        captures->rows.push_back(message.feedback);
+        captures->received.notify_all();
+      });
+  SetEnabled(true);
+  // Until the provider's publisher has this subscription: a probe's capture
+  // arrives.
+  auto probe = MakeGoal(1U);
+  probe.request_id = "probe";
+  probe.model_id = "probe";
+  const auto deadline = std::chrono::steady_clock::now() + 10s;
+  for (bool connected = false; !connected;) {
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline);
+    static_cast<void>(Observe(probe));
+    std::unique_lock lock(captures->mutex);
+    connected =
+        captures->received.wait_for(lock, 100ms, [&] { return captures->Of("probe") > 0; });
+  }
+
+  auto goal = MakeGoal(1U);
+  goal.request_id = "capture";  // the camera frame's probes are "observe-1"
+  const auto answer = Observe(goal);
   ASSERT_EQ(answer.code, rclcpp_action::ResultCode::SUCCEEDED);
-  const auto feedback = observed.get();
+  // A later goal's capture closes the count: the topic keeps the order.
+  auto last = probe;
+  last.request_id = "last";
+  static_cast<void>(Observe(last));
+  std::unique_lock lock(captures->mutex);
+  ASSERT_TRUE(
+      captures->received.wait_for(lock, 10s, [&] { return captures->Of("last") > 0; }));
+  ASSERT_EQ(captures->Of(goal.request_id), 1);
+  const auto &rows = captures->rows;
+  const auto feedback = *std::find_if(rows.begin(), rows.end(), [&](const auto &row) {
+    return row.request_id == goal.request_id;
+  });
   EXPECT_EQ(feedback.capture, answer.result.capture);
   EXPECT_EQ(feedback.capture_epoch, answer.result.capture_epoch);
   EXPECT_EQ(feedback.calibration_id, answer.result.calibration_id);
   EXPECT_EQ(feedback.provider_session, answer.result.provider_session);
   EXPECT_EQ(feedback.request_id, answer.result.request_id);
   EXPECT_EQ(feedback.attempt, answer.result.attempt);
-  EXPECT_EQ(captures->load(), 1U);
 }
 
 TEST_F(PerceptionMockProviderAction, AnotherModelAbortsWithFailed) {

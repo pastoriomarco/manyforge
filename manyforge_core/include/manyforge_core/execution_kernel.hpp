@@ -74,6 +74,13 @@ struct ExecutionKernelConfig {
   // Names this robot in typed log lines (the component id); nothing else.
   std::string log_label;
 
+  // Takes the reports of late current-state checks (`log_label`, the check
+  // period, the report) on the Monitoring lane, or directly while the engine
+  // is taken down; memory only, it never waits. Without it the first late
+  // check of each monitoring run is one log line.
+  std::function<void(const std::string&, Duration, const RuntimeCollisionMonitorLateEpisode&)>
+      late_collision_checks;
+
   // Lower-priority, bounded future-trajectory collision checking. This never
   // replaces or borrows from the reserved current-state monitor above.
   Duration runtime_collision_lookahead_cycle_budget_ns = 200'000'000;

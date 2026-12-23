@@ -532,7 +532,7 @@ struct AsyncHistorianHealth final {
   /// Records dropped because the queue was full.
   std::uint64_t overflow_count;
   /// Records dropped because they could not be made into a History entry or
-  /// their write failed.
+  /// their write failed, and those a remote writer lost.
   std::uint64_t delivery_failure_count;
 };
 
@@ -609,6 +609,11 @@ public:
   /// A committed fact could not be made into a History entry (for example
   /// during encoding): it is counted as dropped like any other lost record.
   void ReportDeliveryFailure(manyforge::core::ErrorDTO error);
+  /// `lost` more records another process's writer lost, counted like this
+  /// writer's own. With `cause` they are part of a loss episode here (health,
+  /// alarm, `historian_records_lost` row); without, that writer has a
+  /// historian that does both, so they are only counted.
+  void ReportRemoteLosses(std::uint64_t lost, std::optional<manyforge::core::ErrorDTO> cause);
   [[nodiscard]] std::uint64_t CommittedOperationSequence() const noexcept {
     return committed_operation_sequence_.load();
   }
@@ -676,7 +681,8 @@ private:
   /// `historian_records_lost` row with them.
   std::pair<std::int64_t, std::int64_t> first_loss_{};
   std::pair<std::int64_t, std::int64_t> last_loss_{};
-  /// Losses counted when the previous episode ended.
+  /// Losses counted when the previous episode ended, and those another
+  /// writer's historian reports.
   std::uint64_t reported_losses_{};
   std::uint64_t health_generation_{};
   std::optional<manyforge::core::ErrorDTO> error_;

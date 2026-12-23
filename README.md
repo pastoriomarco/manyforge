@@ -59,10 +59,19 @@ controller, so what you rehearse in Mock or Isaac is what the robot executes.
 - **Motion you can trust**: RoboPlan planning with collision checks before
   dispatch and runtime collision monitoring, within the vendor's TCP speed
   limits.
-- **Stops, holds and recovery**: operator Stops per motion group, rules on
+- **Blending and preemption**: consecutive moves blend through a smooth corner
+  without stopping, and a higher-priority motion can replace one in flight.
+- **Bin picking**: observe the parts in a bin, pick them one at a time and end
+  when it is empty ([guide](docs/authoring/BIN_PICKING.md)).
+- **Data exchange**: a Program sends requests to external devices and uses
+  their replies ([guide](docs/authoring/DATA_EXCHANGE.md)).
+- **Stops, holds and recovery**: Stop profiles (soft on the path, or
+  spring-back), operator Stops per motion group, rules on
   signals (light curtains, part-lost), retries and operator recovery.
 - **Components, not code**: arms, grippers, I/O devices and sensors are
   configured in a Deployment; a Program runs on any compatible Deployment.
+- **ROS network settings**: middleware, domain and discovery scope are set per
+  cell ([guide](docs/operations/DEVELOPMENT_WORKBENCH.md#taking-a-cell-to-production-ros-network)).
 - **Optional AI assistant**: an OpenAI-compatible model can edit the Draft
   through the Composer's tools; you review and Apply.
 

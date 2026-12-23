@@ -1,5 +1,5 @@
 api_version: manyforge.program.v5
-program_revision: sha256:395fd805505b174c05eee3840d6ebacf2a218f51afd902487e8a3afd3a532b14
+program_revision: sha256:4383cd320650e3d2f293339d95043195d0cb1376cee601a65502cc28a512f15b
 program_profile: manyforge-cell-v1
 catalog:
   api_version: manyforge.node_catalog.v4
@@ -69,7 +69,7 @@ scene:
     position_m:
     - 0.55
     - 0.0
-    - -0.021
+    - -0.023
     orientation:
       xyzw:
       - 0.0
@@ -131,6 +131,7 @@ tree:
       tcp_endpoint:
         kind: current
       velocity_scale: 0.35
+      execution_timeout_s: 30.0
     children: []
     value_sources:
       goal:
@@ -149,6 +150,7 @@ tree:
       tcp_endpoint:
         kind: current
       velocity_scale: 0.2
+      execution_timeout_s: 30.0
     children: []
     value_sources:
       goal:
@@ -194,6 +196,7 @@ tree:
           - 0.0
           - -90.0
       velocity_scale: 0.35
+      execution_timeout_s: 30.0
     children: []
   - node_id: motion.move_to_pose
     instance_id: move_to_place_pose
@@ -213,15 +216,16 @@ tree:
             component_id: ur5_robot
             frame_id: base
         position_m:
-        - 0.22
+        - 0.4
         - 0.0
-        - 0.3
+        - 0.185
         orientation:
           rpy_deg:
           - 180.0
           - 0.0
           - -90.0
       velocity_scale: 0.35
+      execution_timeout_s: 30.0
     children: []
   - node_id: logic.set_value
     instance_id: open_gripper

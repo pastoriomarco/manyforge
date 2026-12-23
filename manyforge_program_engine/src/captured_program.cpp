@@ -398,14 +398,16 @@ class Compiler {
                          const std::set<std::string, std::less<>> &unpublished) {
     program_.node_rule_keys.assign(rule_keys_.begin(), rule_keys_.end());
     // Model §2.5: the keys a confirmed decision reads are published to the
-    // host, as the keys of a host rule are.
+    // host, as the keys of a host rule are. A key no value source carries
+    // is not: the decision then has no host comparison (ConfirmSourceOf)
+    // and its gap is not armed.
     std::set<std::string> decided;
     for (const auto &node : program_.nodes)
       if (node.timing == "confirm_at_blend" && (node.node_id == "logic.check_value" ||
                                                 node.node_id == "logic.check_condition" ||
                                                 node.node_id == "logic.wait_for_value"))
         for (const auto &key : node.reads)
-          if (!IsInterruptStateKey(key))
+          if (!IsInterruptStateKey(key) && !unpublished.contains(key))
             decided.insert(key);
     program_.decision_keys.assign(decided.begin(), decided.end());
     // H2 (D32): the keys a guarded node reads, each confirmed at B's send

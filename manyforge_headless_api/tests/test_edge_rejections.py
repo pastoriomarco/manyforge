@@ -9,6 +9,7 @@ import pytest
 from manyforge_headless_api.edge_rejections import (
     WINDOW_NS,
     EdgeRejectionWindows,
+    record_windows,
     request_source,
 )
 
@@ -34,7 +35,7 @@ def _windows(capacity: int = 2, start: int = 5 * WINDOW_NS + 1_000):
     core, clock, timers = _Core(), _Clock(start), []
     windows = EdgeRejectionWindows(
         capacity,
-        core,
+        lambda records: record_windows(core, records),
         monotonic_ns=clock,
         wall_ns=lambda: clock.now + 1_000_000_000_000,
         timer=lambda delay, callback: timers.append((delay, callback)),
@@ -115,7 +116,7 @@ def test_a_late_rejection_closes_the_ended_window_first() -> None:
 
 def test_capacity_is_refused_at_configuration() -> None:
     with pytest.raises(ValueError):
-        EdgeRejectionWindows(0, _Core())
+        EdgeRejectionWindows(0, lambda _records: None)
 
 
 def test_request_source_is_the_client_address() -> None:

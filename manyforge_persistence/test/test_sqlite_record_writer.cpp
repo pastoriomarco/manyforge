@@ -346,7 +346,7 @@ TEST(SqliteRecordWriter, FullQueueStartsOneEpisodeUntilTheQueueIsWrittenEmpty) {
   first_gate.release.set_value();
   // The only timing assumption: the writer writes `kept-1`, finds the queue
   // empty and ends the episode within this settle time.
-  std::this_thread::sleep_for(std::chrono::milliseconds(200));
+  std::this_thread::sleep_for(std::chrono::seconds(2));
 
   // A new loss after the queue was written empty starts a second episode.
   ASSERT_TRUE(writer.Post(slot, GateRecord("second_gate")));

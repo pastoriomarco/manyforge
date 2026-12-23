@@ -64,7 +64,7 @@ catalog:
   api_version: manyforge.node_catalog.v4
   content_version: 5.2.0
 program_profile: manyforge-cell-v1
-program_revision: sha256:8d351bd17c0250205799fb06b7e50d96b730cfc34226e391ebde5c4516fa6526
+program_revision: sha256:c20130d3d5bd72dc3bf29d62da1c43b5bfd975912237da407143576cf1927d62
 scene:
 - pose:
     frame_ref:
@@ -262,6 +262,7 @@ tree:
                     base_frame:
                       component_id: lite6_robot
                       frame_id: base
+                    execution_timeout_s: 30.0
                     target:
                       command_target_id: arm
                       component_id: lite6_robot
@@ -280,6 +281,7 @@ tree:
                     base_frame:
                       component_id: lite6_robot
                       frame_id: base
+                    execution_timeout_s: 30.0
                     target:
                       command_target_id: arm
                       component_id: lite6_robot
@@ -332,6 +334,7 @@ tree:
                     base_frame:
                       component_id: lite6_robot
                       frame_id: base
+                    execution_timeout_s: 30.0
                     target:
                       command_target_id: arm
                       component_id: lite6_robot
@@ -379,7 +382,7 @@ tree:
                         - 0.0
                       position_m:
                       - 0.18
-                      - -0.22
+                      - 0.22
                       - 0.1
                     target:
                       command_target_id: arm
@@ -403,6 +406,7 @@ tree:
                     base_frame:
                       component_id: lite6_robot
                       frame_id: base
+                    execution_timeout_s: 30.0
                     target:
                       command_target_id: arm
                       component_id: lite6_robot
@@ -421,6 +425,7 @@ tree:
                     base_frame:
                       component_id: lite6_robot
                       frame_id: base
+                    execution_timeout_s: 30.0
                     target:
                       command_target_id: arm
                       component_id: lite6_robot
@@ -467,6 +472,7 @@ tree:
                     base_frame:
                       component_id: lite6_robot
                       frame_id: base
+                    execution_timeout_s: 30.0
                     target:
                       command_target_id: arm
                       component_id: lite6_robot

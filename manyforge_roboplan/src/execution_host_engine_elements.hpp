@@ -416,6 +416,11 @@ class EngineHost {
   /// for the Kernel to retire them. No host lock is held across the wait.
   virtual std::optional<core::ErrorDTO> RetireRunOperations(std::uint64_t program_run_id,
                                                             std::stop_token stop) noexcept = 0;
+  /// Program Reset's release of the ended manual operations, on the run
+  /// element's line: Reset under `context` (the Program Reset's) and waited
+  /// for as RetireRunOperations does. None resident: returns at once.
+  virtual std::optional<core::ErrorDTO> ReleaseManualOperations(const core::PublicRequestContextDTO &context,
+                                                                std::stop_token stop) noexcept = 0;
   /// `watch_value` on `interrupt_state.<rule>`: the watch id.
   virtual std::variant<std::uint64_t, core::ErrorDTO> RegisterRuleWatch(
       std::uint64_t program_run_id, std::string_view rule_id, core::IoGlobalRuleState expected,
@@ -676,6 +681,7 @@ class EngineElements final {
   void Cancel(const RoutedRequest &request, Reply reply);
   void OpenRun(const RoutedRequest &request, Reply reply);
   void CloseRun(const RoutedRequest &request, Reply reply, std::stop_token stop);
+  void ReleaseManualOperations(const RoutedRequest &request, Reply reply, std::stop_token stop);
   void RegisterIoWatch(const RoutedRequest &request, Reply reply);
   void ReleaseIoWatch(const RoutedRequest &request, Reply reply);
   void WatchValue(const RoutedRequest &request, Reply reply);

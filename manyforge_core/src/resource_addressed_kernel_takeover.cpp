@@ -367,18 +367,10 @@ ResourceAddressedExecutionKernel::try_accept_motion_takeover(
     const auto node_index = static_cast<std::size_t>(candidate_node - nodes.data());
     if (node_index < program_cycle_claim_run_->motion_continuations.size()) {
       const auto& continuation = program_cycle_claim_run_->motion_continuations[node_index];
-      // A sent take-over newcomer whose rest could not be captured (OD-269).
-      if (continuation && continuation->resume_refusal)
-        return Outcome::Err(*continuation->resume_refusal);
       if (continuation) {
         auto& row = candidate.participants.front();
         const auto& request = row.takeover_preparation->execution_request;
-        if (continuation->origin.node_attempt_id == origin.node_attempt_id ||
-            continuation->binding.value() != row.binding.value() ||
-            continuation->base_frame != request.binding.base_frame ||
-            continuation->tcp_frame != request.binding.tcp_frame ||
-            continuation->planner_capability != request.binding.planner_capability_binding ||
-            continuation->authored_motion_kind != request.motion.index())
+        if (!continuation->continued_by(origin, row.binding.value(), request))
           return reject<std::optional<OperationAcceptedDTO>>(ErrorReason::program_motion_continuation_mismatch, ErrorCode::kInvalidRequest);
         row.continuation = continuation->intent;
         row.continuation_node_index = node_index;
@@ -1283,7 +1275,6 @@ Result<bool> ResourceAddressedExecutionKernel::end_pending_motion_takeover(
   bool stopped_after_send{};
   bool uncertain_blend{};
   std::shared_ptr<const detail::MotionResumeIntent> kept_intent;
-  std::optional<ErrorDTO> kept_refusal;
   std::shared_ptr<std::optional<ProgramCycleClaimRun::MotionContinuation>> kept_storage;
   std::shared_ptr<const ProgramCycleClaimRun::MotionContinuation> displaced_continuation;
   {
@@ -1413,33 +1404,16 @@ Result<bool> ResourceAddressedExecutionKernel::end_pending_motion_takeover(
          observed.value().replacement->phase == PreparedMotionReplacementPhaseDTO::kNoEffect);
     if (sent_motion && stop_cancelled && !failure && source_settled && !no_effect) {
       // Captured as Resume's recovery captures it (`apply_operation_recovery_action`),
-      // before the retirement below drops the session; refused alike when not
-      // capturable (the refusal then waits in the slot for the next attempt).
-      // The capture's own error is the refusal's cause (C18).
-      const auto refused = [](ErrorDTO error) {
-        // The continuation's reason stays the refusal's reason (as before);
-        // its error is the cause (formerly `continuation_error_code`).
-        auto rejected = MakeError("operation_recovery_invalid");
-        rejected.reason = error.reason;
-        SetCause(rejected, std::move(error));
-        return rejected;
-      };
+      // before the retirement below drops the session. Without the send's
+      // receipt the prepared motion has the same target; its progress is unknown.
+      const auto& snapshot = observed.value();
+      const auto& motion = std::get<PreparedMotionExecutionDTO>(
+          (snapshot.last_dispatched_participant ? snapshot.last_dispatched_participant
+                                                : snapshot.participant)->payload);
       kept_storage = std::make_shared<std::optional<ProgramCycleClaimRun::MotionContinuation>>();
-      const auto& dispatched = observed.value().last_dispatched_participant;
-      const auto* motion =
-          dispatched ? std::get_if<PreparedMotionExecutionDTO>(&dispatched->payload) : nullptr;
-      if (!motion) {
-        kept_refusal = refused(MakeError("motion_continuation_dispatch_unsettled", ErrorReason::motion_continuation_dispatch_unsettled));
-      } else {
-        auto captured = detail::capture_motion_resume_intent(
-            motion->plan_request.motion, motion->trajectory,
-            observed.value().stopped_trajectory_time_s);
-        if (captured.ok())
-          kept_intent =
-              std::make_shared<const detail::MotionResumeIntent>(std::move(captured.value()));
-        else
-          kept_refusal = refused(captured.error());
-      }
+      kept_intent =
+          std::make_shared<const detail::MotionResumeIntent>(detail::capture_motion_resume_intent(
+              motion.plan_request.motion, motion.trajectory, snapshot.stopped_trajectory_time_s));
     }
     if (no_effect || source_settled) {
       // May join a completed computation. Never hold the addressed writer or
@@ -1601,9 +1575,8 @@ Result<bool> ResourceAddressedExecutionKernel::end_pending_motion_takeover(
         kept_storage->emplace(ProgramCycleClaimRun::MotionContinuation{
             std::move(origin), candidate_id, std::move(product.participant_id),
             std::move(product.prepared_contract_digest), std::move(row.binding),
-            std::move(kept_intent), std::move(request.base_frame), std::move(request.tcp_frame),
-            std::move(request.planner_capability_binding), authored_motion_kind,
-            std::move(kept_refusal)});
+            std::move(kept_intent), std::move(request.base_frame),
+            std::move(request.planner_capability_binding), authored_motion_kind});
         displaced_continuation = std::exchange(
             program_cycle_claim_run_->motion_continuations[index],
             std::shared_ptr<const ProgramCycleClaimRun::MotionContinuation>(kept_storage,

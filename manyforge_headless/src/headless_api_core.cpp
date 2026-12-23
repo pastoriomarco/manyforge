@@ -350,10 +350,61 @@ std::optional<std::string> PreviousSessionEndMessage(const CanonicalValue &repor
          " at " + PreviousSessionUtcText(RequiredMember(*end, "ended_at_utc_ns")) + std::string(kKept);
 }
 
+// The v5 report's omittable members: `manager_exit` {exit_status, signal},
+// `launch_failure` {code, external_text?} and `removed_files` {items (at most
+// 64), count, warning?}. The number present.
+std::size_t ValidatePreviousSessionLauncherFacts(const CanonicalValue &report,
+                                                 const std::string &code) {
+  const auto bounded = [](const CanonicalValue *value) {
+    const auto *text = value == nullptr ? nullptr : std::get_if<std::string>(&value->storage());
+    return text != nullptr && !text->empty() && text->size() <= 1024U &&
+           content_identity::is_utf8_nfc(*text);
+  };
+  std::size_t present = 0U;
+  if (const auto *exit = report.find_object_member("manager_exit")) {
+    ++present;
+    Require(exit->is_object() && exit->as_object().size() == 2U, code, "manager_exit",
+            core::ProblemKind::cardinality);
+    for (const auto *name : {"exit_status", "signal"}) {
+      const auto &value = RequiredMember(*exit, name);
+      Require(value.is_null() ||
+                  PreviousSessionInteger(value, -static_cast<double>(kMaximumSafeInteger)),
+              code, std::string("manager_exit.") + name, core::ProblemKind::invalid_value);
+    }
+  }
+  if (const auto *failure = report.find_object_member("launch_failure")) {
+    ++present;
+    const auto *external =
+        failure->is_object() ? failure->find_object_member("external_text") : nullptr;
+    Require(failure->is_object() &&
+                failure->as_object().size() == (external == nullptr ? 1U : 2U) &&
+                bounded(failure->find_object_member("code")),
+            code, "launch_failure", core::ProblemKind::invalid_value);
+    // History's schema checks the text's own members when it is written.
+    Require(external == nullptr || external->is_object(), code, "launch_failure.external_text",
+            core::ProblemKind::wrong_type);
+  }
+  if (const auto *removed = report.find_object_member("removed_files")) {
+    ++present;
+    const auto *warning =
+        removed->is_object() ? removed->find_object_member("warning") : nullptr;
+    const auto *items = removed->is_object() ? removed->find_object_member("items") : nullptr;
+    Require(items != nullptr && items->is_array() && items->as_array().size() <= 64U &&
+                removed->as_object().size() == (warning == nullptr ? 2U : 3U) &&
+                std::all_of(items->as_array().begin(), items->as_array().end(),
+                            [&](const CanonicalValue &item) { return bounded(&item); }) &&
+                PreviousSessionInteger(RequiredMember(*removed, "count"),
+                                       static_cast<double>(items->as_array().size())) &&
+                (warning == nullptr || bounded(warning)),
+            code, "removed_files", core::ProblemKind::invalid_value);
+  }
+  return present;
+}
+
 HistorianEvent PreviousSessionReportEvent(const CanonicalValue &report) {
   constexpr auto code = "headless_previous_session_report_invalid";
   Require(report.is_object() &&
-              (report.as_object().size() == 11U || report.as_object().size() == 15U),
+              (report.as_object().size() == 11U || report.as_object().size() >= 15U),
           code,
           "report", core::ProblemKind::cardinality);
   const auto text = [&](const std::string_view field) {
@@ -378,7 +429,11 @@ HistorianEvent PreviousSessionReportEvent(const CanonicalValue &report) {
   Require(version == "manyforge.workbench_previous_session.v3" || version2 || version4,
           code,
           "schema_version", core::ProblemKind::version_unsupported);
-  Require(report.as_object().size() == (version4 ? 15U : 11U),
+  // v5's omittable members: how the Manager itself exited, why the launcher
+  // could not start the application, the files it removed for room.
+  const std::size_t optional_members =
+      version5 ? ValidatePreviousSessionLauncherFacts(report, code) : 0U;
+  Require(report.as_object().size() == (version4 ? 15U : 11U) + optional_members,
           code,
           "report", core::ProblemKind::cardinality);
   if (version4) {
@@ -783,7 +838,8 @@ OperationHistoryEventType(const std::string_view record_kind,
   if (record_kind == "interrupt_rule_state_changed") {
     return "interrupt_rule_state_changed";
   }
-  if (record_kind == "active_tcp_changed" || record_kind == "data_exchange_finished") {
+  if (record_kind == "active_tcp_changed" || record_kind == "data_exchange_finished" ||
+      record_kind == "cell_latch_changed") {
     return std::string(record_kind);
   }
   if (record_kind == "io_anomaly_recorded") {
@@ -968,7 +1024,8 @@ HeadlessApiCore::HeadlessApiCore(HeadlessApiCoreConfig config,
                          ? config_.history_store_for_test()
                          : std::shared_ptr<IRetainedHistoryStore>(
                                std::make_shared<RemoteEventHistoryStore>(
-                                   config_.history_socket_root))),
+                                   config_.history_socket_root,
+                                   error_references_.writer_epoch()))),
       history_written_at_open_(
           history_store_->OpenOperationWrites(config_.application_start_id)),
       historian_(history_store_, config_.historian_queue_capacity),
@@ -1473,7 +1530,13 @@ CanonicalValue HeadlessApiCore::ObserveRuntimeFaultConditions(
       }
     } else if (std::string_view(kind) == "kernel_internal_fault") {
       // Its containment is a Halt, which cannot be refused (stop state model).
-      closed(fact, {"reason", "later_count"});
+      // `error`: the first cause whole (a host that has it sends it).
+      if (const auto *error = fact.find_object_member("error")) {
+        closed(fact, {"reason", "later_count", "error"});
+        static_cast<void>(StoredError(*error, "kernel_internal_fault.error", code));
+      } else {
+        closed(fact, {"reason", "later_count"});
+      }
       static_cast<void>(text(fact, "reason", 128U));
       static_cast<void>(RequiredCounter(fact, "later_count", 0U));
     } else {
@@ -1652,6 +1715,12 @@ CanonicalValue HeadlessApiCore::ObserveComponentFaults(
       static_cast<void>(text(*cause, "producer", false));
       ++fields;
     }
+    // The fault's typed details; History's schema checks them whole.
+    if (const auto *fault_details = fault->find_object_member("details")) {
+      Require(fault_details->is_object(), code,
+              "component_faults.fault.details", core::ProblemKind::wrong_type);
+      ++fields;
+    }
     if (const auto *concerns = fault->find_object_member("concerns")) {
       Require(concerns->is_array() && !concerns->as_array().empty(),
               code,
@@ -1672,12 +1741,34 @@ CanonicalValue HeadlessApiCore::ObserveComponentFaults(
             "component_faults", core::ProblemKind::duplicate);
   }
   std::map<std::string, std::pair<std::string, std::string>> states;
+  std::map<std::string, const CanonicalValue *> stops;
   if (component_states) {
     Require(component_states->is_array(), code, "component_states", core::ProblemKind::wrong_type);
     for (const auto &entry : component_states->as_array()) {
-      Require(entry.is_object() && entry.as_object().size() == 3U,
+      const auto *stop = entry.find_object_member("stop");
+      Require(entry.is_object() && entry.as_object().size() == (stop == nullptr ? 3U : 4U),
               code, "component_states", core::ProblemKind::cardinality);
       auto component = text(entry, "component_id", false);
+      if (stop != nullptr) {
+        // {code, vendor_code?, external_text?}; History's schema checks the
+        // text's members when the alarm is written.
+        Require(stop->is_object(), code, "component_states.stop", core::ProblemKind::wrong_type);
+        static_cast<void>(text(*stop, "code", false));
+        std::size_t fields = 1U;
+        if (stop->find_object_member("vendor_code") != nullptr) {
+          static_cast<void>(text(*stop, "vendor_code", false));
+          ++fields;
+        }
+        if (const auto *external = stop->find_object_member("external_text")) {
+          Require(external->is_object(), code, "component_states.stop.external_text",
+                  core::ProblemKind::wrong_type);
+          static_cast<void>(text(*external, "text", true));
+          ++fields;
+        }
+        Require(stop->as_object().size() == fields, code, "component_states.stop",
+                core::ProblemKind::unknown_member);
+        stops.emplace(component, stop);
+      }
       auto lifecycle = text(entry, "lifecycle", false);
       const auto &reason = RequiredMember(entry, "reason");
       Require(reason.is_null() || reason.is_string(),
@@ -1743,6 +1834,9 @@ CanonicalValue HeadlessApiCore::ObserveComponentFaults(
     for (const auto key : {"cause", "concerns", "vendor_code"})
       if (const auto *member = fault->find_object_member(key))
         details.emplace_back(key, *member);
+    if (const auto *member = fault->find_object_member("details");
+        member != nullptr && !member->as_object().empty())
+      details.emplace_back("fault_details", *member);
     try {
       const auto mutation = SubmitAdapterUpdateLocked(
           component_fault_adapter_, std::string(kComponentFaultAlarm),
@@ -1757,24 +1851,76 @@ CanonicalValue HeadlessApiCore::ObserveComponentFaults(
     }
   }
   if (component_states) {
+    const auto update_condition = [&](const std::string_view definition,
+                                      const std::string &component, const bool active,
+                                      CanonicalValue::Object details) {
+      const auto submitted =
+          SubmitComponentConditionLocked(definition, component, active, std::move(details));
+      changed = changed || submitted.value_or(false);
+      return submitted.has_value();
+    };
     const auto update_peer_condition = [&](const std::string &component,
                                            const std::string &failure,
                                            const bool active) {
-      RegisterAdapterEpochLocked(component_fault_adapter_,
-                                 config_.application_start_id + ".component-faults");
-      try {
-        const auto mutation = SubmitAdapterUpdateLocked(
-            component_fault_adapter_, "manyforge.runtime." + failure, subject(component), active,
-            CanonicalValue(CanonicalValue::Object{{"error_code", CanonicalValue(failure)}}),
-            CanonicalValue(CanonicalValue::Object{}));
-        static_cast<void>(DeliverFactsLocked(mutation.lifecycle_facts));
-        changed = changed || mutation.changed;
-        return true;
-      } catch (const OperatorAlarmError &) {
-        // As with other component faults, the owner reports a rejected observation.
-        return false;
-      }
+      return update_condition("manyforge.runtime." + failure, component, active,
+                              {{"error_code", CanonicalValue(failure)}});
     };
+    // E-stops: raised while the component's state carries one.
+    std::erase_if(active_component_stops_, [&](const std::string &component) {
+      return !stops.contains(component) &&
+             update_condition(kComponentEstopAlarm, component, false,
+                              {{"reason", CanonicalValue("stop_ended")}});
+    });
+    for (const auto &[component, stop] : stops)
+      if (!active_component_stops_.contains(component) &&
+          update_condition(kComponentEstopAlarm, component, true, stop->as_object()))
+        active_component_stops_.insert(component);
+    // An enabled component that goes offline: not asked for (a power action,
+    // a reboot, its owner's end) and not named by a fault or its own alarm.
+    const auto now_ns = clocks_.monotonic_time_ns();
+    const auto unexpected = [&](const std::string &component, const std::string &reason) {
+      return !current.contains(component) && !reason.empty() &&
+             reason != core::kShutdownByOperatorReason &&
+             reason != core::kComponentRebootingReason && reason != core::kOwnerUnavailableReason &&
+             reason != "simulator_unreachable" && reason != "data_exchange_peer_lost" &&
+             reason != "data_exchange_description_incompatible";
+    };
+    for (auto alarmed = active_component_offlines_.begin();
+         alarmed != active_component_offlines_.end();) {
+      const auto found = states.find(alarmed->first);
+      const bool offline = found != states.end() && found->second.first == "offline";
+      if (offline && unexpected(found->first, found->second.second)) {
+        alarmed->second.reset();
+      } else if (found != states.end() && !offline) {
+        // ReturnComponentOfflinesLocked ends it once it stayed back.
+        if (!alarmed->second) alarmed->second = now_ns;
+      } else if (update_condition(kComponentOfflineAlarm, alarmed->first, false,
+                                  {{"reason", CanonicalValue("offline_ended")}})) {
+        alarmed = active_component_offlines_.erase(alarmed);
+        continue;
+      }
+      ++alarmed;
+    }
+    std::erase_if(enabled_components_,
+                  [&](const std::string &component) { return !states.contains(component); });
+    for (const auto &[component, state] : states) {
+      if (state.first == "enabled") {
+        enabled_components_.insert(component);
+        continue;
+      }
+      if (state.first == "offline" && enabled_components_.contains(component) &&
+          !active_component_offlines_.contains(component) &&
+          unexpected(component, state.second)) {
+        // A refused raise keeps the component eligible: submitted again at
+        // the next observation, until accepted or the offline ends.
+        if (!update_condition(kComponentOfflineAlarm, component, true,
+                              {{"offline_reason", CanonicalValue(state.second)}}))
+          continue;
+        active_component_offlines_.emplace(component, std::nullopt);
+      }
+      enabled_components_.erase(component);
+    }
+    changed = ReturnComponentOfflinesLocked() || changed;
     for (auto active = active_data_exchange_peer_faults_.begin();
          active != active_data_exchange_peer_faults_.end();) {
       const auto found = states.find(active->first);
@@ -1806,6 +1952,37 @@ CanonicalValue HeadlessApiCore::ObserveComponentFaults(
   return CanonicalValue(
       CanonicalValue::Object{{"status", CanonicalValue("observed")},
                              {"changed", CanonicalValue(changed)}});
+}
+
+std::optional<bool> HeadlessApiCore::SubmitComponentConditionLocked(
+    const std::string_view definition, const std::string &component, const bool active,
+    CanonicalValue::Object details) {
+  RegisterAdapterEpochLocked(component_fault_adapter_,
+                             config_.application_start_id + ".component-faults");
+  try {
+    const auto mutation = SubmitAdapterUpdateLocked(
+        component_fault_adapter_, std::string(definition), AlarmSubject{"component", component, {}},
+        active, CanonicalValue(std::move(details)), CanonicalValue(CanonicalValue::Object{}));
+    static_cast<void>(DeliverFactsLocked(mutation.lifecycle_facts));
+    return mutation.changed;
+  } catch (const OperatorAlarmError &) {
+    // As with component faults, the owner reports a rejected observation.
+    return std::nullopt;
+  }
+}
+
+bool HeadlessApiCore::ReturnComponentOfflinesLocked() {
+  const auto now_ns = clocks_.monotonic_time_ns();
+  bool changed = false;
+  std::erase_if(active_component_offlines_, [&](const auto &alarmed) {
+    if (!alarmed.second || now_ns - *alarmed.second < kComponentBackOnlineNs) return false;
+    const auto submitted =
+        SubmitComponentConditionLocked(kComponentOfflineAlarm, alarmed.first, false,
+                                       {{"reason", CanonicalValue("offline_ended")}});
+    changed = changed || submitted.value_or(false);
+    return submitted.has_value();
+  });
+  return changed;
 }
 
 CanonicalValue HeadlessApiCore::HistoryDiskSignals() {
@@ -2201,16 +2378,35 @@ void HeadlessApiCore::ObserveManagerFault() {
   const auto view = manager_status_.Load();
   const auto &value = view->sections[ManagerStatusMirror::kManager].last_valid;
   const auto *fault = value != nullptr ? value->payload.find_object_member("fault") : nullptr;
-  // Raised once; the fault stays for this Manager start (the condition
-  // fingerprint makes a repeat a no-op).
-  if (fault == nullptr) return;
+  if (value == nullptr) return;
+  const auto submit = [this](const std::string_view definition, const bool active,
+                             const CanonicalValue &details) {
+    const auto mutation = SubmitAdapterUpdateLocked(
+        manager_fault_adapter_, std::string(definition),
+        AlarmSubject{"cell", config_.cell_id, {}}, active, details,
+        CanonicalValue(CanonicalValue::Object{}));
+    static_cast<void>(DeliverFactsLocked(mutation.lifecycle_facts));
+  };
+  CanonicalValue details(CanonicalValue::Object{});
+  if (fault != nullptr) {
+    CanonicalValue::Object failure;
+    for (const auto key : {"code", "producer", "reason"})
+      if (const auto *member = fault->find_object_member(key)) failure.emplace_back(key, *member);
+    details = CanonicalValue(
+        CanonicalValue::Object{{"failure", CanonicalValue(std::move(failure))}});
+  }
   std::lock_guard lock(mutex_);
   Require(!shutdown_, "headless_api_closed");
-  const auto mutation = SubmitAdapterUpdateLocked(
-      manager_fault_adapter_, std::string(kManagerDescriptorsExhaustedAlarm),
-      AlarmSubject{"cell", config_.cell_id, {}}, true,
-      *fault, CanonicalValue(CanonicalValue::Object{}));
-  static_cast<void>(DeliverFactsLocked(mutation.lifecycle_facts));
+  if (fault != nullptr && RequiredString(*fault, "code") != "program_engine_silent") {
+    // Raised once; this fault stays for this Manager start (the condition
+    // fingerprint makes a repeat a no-op) and hides the engine's, whose
+    // alarm stays as it is.
+    submit(kManagerDescriptorsExhaustedAlarm, true, details);
+    return;
+  }
+  if ((fault != nullptr) == engine_silence_alarmed_) return;
+  submit(kProgramEngineSilentAlarm, fault != nullptr, details);
+  engine_silence_alarmed_ = fault != nullptr;
 }
 
 bool HeadlessApiCore::MarkManagerStatusDisconnected() {
@@ -2944,8 +3140,12 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
   const bool io_anomaly_projection = record_kind == "io_anomaly_recorded";
   const bool rule_state_projection = record_kind == "interrupt_rule_state_changed";
   const bool data_exchange_projection = record_kind == "data_exchange_finished";
+  // The cell latched, or its latch cleared. The components that caused it have
+  // their own alarms; this row says when the cell refused commands.
+  const bool cell_latch_projection = record_kind == "cell_latch_changed";
   const bool independent_row = active_tcp_projection || io_anomaly_projection ||
-                               rule_state_projection || data_exchange_projection;
+                               rule_state_projection || data_exchange_projection ||
+                               cell_latch_projection;
   const bool stop_event_row = stop_event_accepted || stop_event_completed;
   Require(source_sequence != 0U &&
               source_sequence <= kMaximumSafeInteger && !record_kind.empty() &&
@@ -2970,6 +3170,7 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
                                                    "active_tcp_changed",
                                                    "io_anomaly_recorded",
                                                    "data_exchange_finished",
+                                                   "cell_latch_changed",
                                                    "operation_prepared",
                                                    "state_observed"};
   Require(supported_kinds.contains(record_kind),
@@ -2987,6 +3188,7 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
   std::optional<std::string> stop_result;
   std::optional<core::ErrorDTO> exchange_error;
   std::string exchange_alarm;
+  bool cell_latched = false;
   if (active_tcp_projection) {
     Require(!request_key &&
                 RequiredString(journal_payload, "api_version") ==
@@ -3013,6 +3215,16 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
             "headless_operation_event_invalid",
             "request_key", core::ProblemKind::not_allowed);
     ValidateInterruptRuleStateProjection(journal_payload);
+  } else if (cell_latch_projection) {
+    cell_latched = RequiredBool(journal_payload, "latched");
+    const auto &duration = RequiredMember(journal_payload, "duration_ns");
+    if (!duration.is_null())
+      static_cast<void>(JournalNonnegativeInt64(duration, "journal_payload.duration_ns"));
+    Require(!request_key &&
+                RequiredString(journal_payload, "api_version") == "manyforge.cell_latch_changed.v1" &&
+                cell_latched == duration.is_null() &&
+                !RequiredArray(journal_payload, "causes").empty(),
+            "headless_operation_event_invalid", "journal_payload", core::ProblemKind::mismatch);
   } else if (data_exchange_projection) {
     constexpr auto code = "headless_operation_event_invalid";
     const auto outcome = RequiredString(journal_payload, "outcome");
@@ -3062,6 +3274,20 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
           if (RequiredMember(entry, "containing_stage_index").is_null() !=
               RequiredMember(entry, "containing_stage_kind").is_null())
             return false;
+          if (const auto *deviation = entry.find_object_member("deviation")) {
+            for (const auto &failed : RequiredArray(*deviation, "failed_stages")) {
+              static_cast<void>(RequiredCounter(failed, "stage_index", 0U));
+              static_cast<void>(RequiredString(failed, "stage_kind"));
+              static_cast<void>(StoredError(RequiredMember(failed, "error"),
+                                            "journal_payload.covered.deviation.failed_stages.error",
+                                            "headless_operation_event_invalid"));
+            }
+            for (const auto &refused : RequiredArray(*deviation, "refused_modes"))
+              static_cast<void>(RequiredString(refused, "mode"));
+            if (const auto *lost = deviation->find_object_member("monitoring_lost"))
+              static_cast<void>(StoredError(*lost, "journal_payload.covered.deviation.monitoring_lost",
+                                            "headless_operation_event_invalid"));
+          }
         }
       }
       return true;
@@ -3151,8 +3377,9 @@ CanonicalValue HeadlessApiCore::IngestOperationEvent(
               (operation_state != nullptr &&
                IsOperationFaultState(RequiredString(*operation_state, "state")))
           ? "ERROR"
-      : (stop_result == "stopped_escalated" || io_anomaly_projection) ? "WARN"
-                                                                      : "INFO";
+      : (stop_result == "stopped_escalated" || io_anomaly_projection || cell_latched)
+          ? "WARN"
+          : "INFO";
   const auto native_record_digest = content_identity::framed_sha256(
       "manyforge-operation-journal-event", "v1",
       CanonicalValue(CanonicalValue::Object{
@@ -3339,6 +3566,7 @@ HeadlessRuntimeSnapshot HeadlessApiCore::RefreshLocked() {
   RefreshRuntimeHealthAdapterLocked(runtime);
   RefreshSceneAdapterLocked(runtime);
   SynchronizeHistoryLossAlarmLocked();
+  static_cast<void>(ReturnComponentOfflinesLocked());
   // Only a refresh that completed every alarm source makes them current, as
   // of the instant the sources were observed (never later).
   alarm_sources_refreshed_at_ns_.store(runtime.projected_at_ns,

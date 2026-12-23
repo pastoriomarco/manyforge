@@ -4,14 +4,14 @@
     "deployment_present": true,
     "program_present": true
   },
-  "description": "Real Lite6 with a RealSense D435 on UFACTORY's camera bracket at the wrist, building the occupancy map (shown in the 3D view and used for collision checks) while the arm sweeps the camera slowly over the table in front of it. Needs a site settings file (MANYFORGE_SITE_SETTINGS) that maps lite6_main to the robot's address (see Real robot setup) and the D435's real serial number in wrist_camera's camera.serial (the placeholder 000000000000 must be replaced). The gripper hangs on the bracket's flange with no output on Real (display only). Hand-eye calibration is not required for this test (require_accepted_handeye is off): the camera pose is the bracket's designed seat.",
+  "description": "Mock Lite6 with a real RealSense D435 on UFACTORY's camera bracket at the wrist, building the occupancy map (shown in the 3D view and used for collision checks) while the simulated arm sweeps the camera pose slowly over the table in front of it. Needs exactly one RealSense camera connected (with several, enter the camera's label serial in wrist_camera's camera.serial) and no robot. The camera itself does not move with the simulated arm, so keep it still and expect the map to follow the arm's displayed pose. Hand-eye calibration is not required for this test (require_accepted_handeye is off): the camera pose is the bracket's designed seat.",
   "members": {
-    "deployment.yaml": "sha256:a1858d056563fdaa4c02463a68f3855e94ada95badf527a62081f5b7b7111940",
+    "deployment.yaml": "sha256:d2b19d54e2ed487e9d60cbd1e718dc27ccb10f703af39323e19606c3eb5d28c2",
     "program.yaml": "sha256:fd5367106084697376d999d82fb8ee77a5e34e1bd8b0467564be11109fbee810"
   },
   "name": "mock_lite6_realsense_occupancy",
   "saved_status": {
-    "checked_content_digest": "sha256:be52ce9d0f881a742c6cff3e7ffbaa952b3e4e3efecaf9cd2b25edcd365844af",
+    "checked_content_digest": "sha256:93a4e7e1d449602f8e77357f195392f87303b40e5c2643c5d6c34911b4437e2e",
     "last_known_status": "unknown",
     "manyforge_version": "0.5.0"
   },

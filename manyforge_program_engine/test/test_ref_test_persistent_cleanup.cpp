@@ -52,9 +52,7 @@ class PersistentCleanupReference : public RegisterDirectory {
     started.binding = registry.Bind(kProject, run);
     started.store = OpenStore(activation.program, nullptr, nullptr, started.binding.get(),
                               registry.Restore(kProject, *activation.program), run);
-    started.notices = registry.TakeNotices();
-    for (const auto &notice : started.reconciliation.dropped)
-      started.notices.push_back(notice);
+    started.notices = registry.TakeNotices();  // the reconciliation's drops too
     return started;
   }
   static void NodeWrites(ValueStore &store, const std::string &key, const std::int64_t value) {

@@ -55,6 +55,7 @@ from .deployment_intent import (
     rebase_deployment_intent_sources,
     unmounted_component_ids,
 )
+from .command_records import CommandRecords
 from .assistant_mode_client import AssistantContextCache
 from .assistant_provider_client import AssistantProviderHttpClient
 from .authoring_workspace import AuthoringWorkspace
@@ -337,7 +338,9 @@ class ComposerState:
         # Apply preparations wait here for their turn instead of being refused.
         self._activation_preparation_lock = Lock()
         # The Apply-level rows of Apply, Revert, Load and New (OD-214).
-        self.apply_commands = ApplyCommands()
+        # Composer's own commands in History, through Headless.
+        self.command_records = CommandRecords(headless_client)
+        self.apply_commands = ApplyCommands(self.command_records)
         self.applied_deployment_document: dict[str, Any] | None = None
         self._applied_activation_context: dict[str, Any] | None = None
         self._applied_deployment_identity: _DeploymentPublicationIdentity | None = None
@@ -612,6 +615,12 @@ class ComposerState:
     # logical mutation advances the shared revision exactly once.
     def _authoring_project_fact(self, name: str) -> Any:
         return self.authoring_workspace.project_facts()[name]
+
+    def scenario_record_facts(self) -> dict[str, Any]:
+        """The Scenario a command's History record is about."""
+
+        facts = self.authoring_workspace.project_facts()
+        return {"scenario_id": facts["document_id"], "path": facts["document_path"]}
 
     @property
     def scenario_document_path(self) -> str | None:

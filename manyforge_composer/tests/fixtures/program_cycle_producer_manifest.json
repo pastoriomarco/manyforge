@@ -9,13 +9,13 @@
   "sources": {
     "manyforge_headless/src/manager_program_state_internal.cpp": "sha256:e16cefde579aafeee789ae3d6461223a7fcf89abc31be1d83309acae2d66712b",
     "manyforge_headless/test/generate_program_cycle_fixtures.cpp": "sha256:83073c5abacd82401ad43b6289a20aebf1a9fe065655218201f5a43a45787bdb",
-    "manyforge_program_engine/src/cycle_owner.cpp": "sha256:555d4ea4d7304ea8aad515290634739a2f1225732bcf550788d8a272f0615992",
+    "manyforge_program_engine/src/cycle_owner.cpp": "sha256:1449a5a5997e228f06f2235db4cb4fbfeaccd3c8f569bcdedd71e1f748faf1f9",
     "manyforge_program_engine/src/engine_surface.cpp": "sha256:104c57ed5dc3f166ad05d58a9bb898d09b8b84c53b25d85319b0d7b7e2fd2975",
     "manyforge_program_engine/src/run.cpp": "sha256:a4e7c0159a1fb6374dd3426db8bb5d0efac2e6cb1fd1aff457e0c688cafd463e",
-    "manyforge_program_engine/src/run_owner.cpp": "sha256:c52b24777c6fee7b4cbd99b99b0403caf7b9ab4e1078f0e810b139827ce9924d",
+    "manyforge_program_engine/src/run_owner.cpp": "sha256:301ff9a30ed8a1a4dbbad667dbc8b58fea677b59ba90fd80819580870000f2b6",
     "manyforge_program_engine/src/status_stream.cpp": "sha256:1b7c6b1b4d7670f4b647453f767facb11d04c3c3460ee3c80e9ee5a274245beb",
-    "manyforge_program_engine/test/cycle_rig_support.hpp": "sha256:f71daef7f8d821549f934bf55c08d900b69b46bea9bc8dcfe6e8bfa73facfa4f",
-    "manyforge_program_engine/test/engine_test_support.hpp": "sha256:494793395e725ed1089e4bf3ce4fe34f3b4088f0009a8b5ddeb9c3d0729a402e",
+    "manyforge_program_engine/test/cycle_rig_support.hpp": "sha256:cab702d0e88ef1656b222842dd960e19f738c6168a10ca325be8fc3ff221a8ed",
+    "manyforge_program_engine/test/engine_test_support.hpp": "sha256:82ff2dbf6018a9ae9599a7b7860234bc0a05022f62e187c30cdf3d42650ea2ea",
     "manyforge_program_engine/test/fixtures/real_producers/l1/reset_position_capability_pending.json": "sha256:2e9a65fa066ca9ba4963763d6d42b9a0469796489ba5abdeffa17ef1bfdc3544",
     "manyforge_program_engine/test/fixtures/real_producers/l1/reset_position_capability_retired.json": "sha256:d0f216c7eb31d4ac22b655e8fc1cd61f7f574ce561128349f7ffefd51b506ff6"
   }

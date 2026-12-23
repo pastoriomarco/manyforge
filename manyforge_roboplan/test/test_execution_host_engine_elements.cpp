@@ -838,6 +838,7 @@ class FakeHost final : public EngineHost {
   Gate *retirement_gate{};
   std::optional<core::ErrorDTO> retirement_refusal;
   std::atomic<int> retirements{0};
+  std::vector<core::PublicRequestContextDTO> manual_releases;
   std::optional<engine_facts::WatchMet> io_watch_met;
   /// OD-673: the Kernel's register_io_watch reply's `matched_when_armed`.
   bool watch_matched_when_armed{false};
@@ -1051,6 +1052,8 @@ class FakeHost final : public EngineHost {
     const auto status = joined_preparation.load();
     if (status == core::PreparedJoin::kUnavailable)
       return core::PreparedJoinResult{status, link::ErrorDetailsPlanningFailureJoinFailure::limit};
+    if (status == core::PreparedJoin::kCollision)
+      return core::PreparedJoinResult{status, {}, core::MakeError(core::ErrorCode::kValidationCollision)};
     return core::PreparedJoinResult{status, {}};
   }
   std::optional<link::PreparationDiscardReason> ReadPreparationDiscard(
@@ -1186,6 +1189,13 @@ class FakeHost final : public EngineHost {
   std::optional<core::ErrorDTO> RetireRunOperations(std::uint64_t, std::stop_token) noexcept override {
     ++retirements;
     if (retirement_gate != nullptr) retirement_gate->Wait();
+    return retirement_refusal;
+  }
+  std::optional<core::ErrorDTO> ReleaseManualOperations(const core::PublicRequestContextDTO &context,
+                                                        std::stop_token) noexcept override {
+    if (retirement_gate != nullptr) retirement_gate->Wait();
+    const std::lock_guard lock(mutex_);
+    manual_releases.push_back(context);
     return retirement_refusal;
   }
   std::variant<std::uint64_t, core::ErrorDTO> RegisterRuleWatch(std::uint64_t, std::string_view rule_id,
@@ -1998,6 +2008,7 @@ TEST(EngineElementsCatalog, EveryRowHasItsBodyAndE4Class) {
       {{EK::kRun, "stop_program_selection"}, E4::kCompletes},
       {{EK::kRun, "open_run"}, E4::kCompletes},
       {{EK::kRun, "close_run"}, E4::kCompletes},
+      {{EK::kRun, "release_manual_operations"}, E4::kCompletes},
       {{EK::kRun, "reset_active_tcp"}, E4::kCompletes},
       {{EK::kPerception, "observe"}, E4::kOpens},
       {{EK::kPerception, "select_part"}, E4::kCompletes},
@@ -2131,7 +2142,9 @@ TEST_F(Bench, JoinedCollisionKeepsStandalonePreparationReady) {
   EXPECT_FALSE(ready->joined_path_ready());
   ASSERT_TRUE(ready->join_miss());
   EXPECT_EQ(*ready->join_miss(), link::P2BlendReasonCode::joined_path_in_collision);
-  EXPECT_EQ(ready->error(), nullptr);
+  // Which bodies collide is in the check's own error.
+  ASSERT_NE(ready->error(), nullptr);
+  EXPECT_EQ(ready->error()->code()->string_view(), "validation_collision");
 }
 
 TEST_F(Bench, JoinedLimitFailureCarriesTheCheckAndKeepsStandalonePreparationReady) {
@@ -2172,6 +2185,37 @@ TEST_F(Bench, OutgoingBlendUsesOrdinaryStartWithoutAnIncomingPreparation) {
   EXPECT_FALSE(host.submitted_via_preparation.load());
   MotionEndRead end;
   end.state = OperationState(100U, core::OperationStateKind::kCompleted);
+  host.ended[100U] = std::move(end);
+  ASSERT_TRUE(WaitFor([&] { return elements_.Pump(); }));
+  Expect(12U, Frame::kResult);
+}
+
+TEST_F(Bench, ACompletedMotionIsAnsweredOnceTheKernelRetiredIt) {
+  Route(12U, Row::target_submit, Robot(), Submit(12U));
+  Expect(12U, Frame::kAccepted);
+  MotionEndRead end;
+  end.state = OperationState(100U, core::OperationStateKind::kCompleted);
+  end.resident = true;
+  host.ended[100U] = end;
+  // Completed, its robot not yet free: the next node must not start.
+  EXPECT_FALSE(elements_.Pump());
+  end.resident = false;
+  host.ended[100U] = end;
+  ASSERT_TRUE(WaitFor([&] { return elements_.Pump(); }));
+  const auto response = Expect(12U, Frame::kResult);
+  const auto *value = response.Result<link::SubmitResult>(link::L1Result::target_submit);
+  ASSERT_NE(value, nullptr);
+  EXPECT_EQ(value->outcome(), link::MotionOutcome::succeeded);
+  EXPECT_EQ(value->resident(), false);
+}
+
+TEST_F(Bench, ACompletedMotionThatAStopHoldsIsAnsweredAtOnce) {
+  Route(12U, Row::target_submit, Robot(), Submit(12U));
+  Expect(12U, Frame::kAccepted);
+  MotionEndRead end;
+  end.state = OperationState(100U, core::OperationStateKind::kCompleted);
+  end.state->stop_event_id = core::StopEventId(8U);
+  end.resident = true;
   host.ended[100U] = std::move(end);
   ASSERT_TRUE(WaitFor([&] { return elements_.Pump(); }));
   Expect(12U, Frame::kResult);
@@ -2611,7 +2655,7 @@ TEST_F(Bench, RobotStartIsAcceptedOnThePoolThenItsOneResult) {
   {
     MotionEndRead end;
     end.state = OperationState(100U, core::OperationStateKind::kCompleted);
-    end.resident = true;
+    end.resident = false;
     host.ended[100U] = std::move(end);
   }
   EXPECT_TRUE(PumpUntilEnded());
@@ -2622,7 +2666,7 @@ TEST_F(Bench, RobotStartIsAcceptedOnThePoolThenItsOneResult) {
   ASSERT_TRUE(value->ended_by().has_value());
   EXPECT_EQ(value->ended_by().value(), link::MotionEndedBy::target);
   EXPECT_EQ(value->state(), link::OperationStateName::completed);
-  EXPECT_EQ(value->resident(), true);
+  EXPECT_EQ(value->resident(), false);
   ASSERT_NE(value->operation(), nullptr);
   EXPECT_EQ(value->operation()->operation_id(), 100U);
   EXPECT_EQ(value->terminal_error(), nullptr);
@@ -4009,6 +4053,33 @@ TEST_F(Bench, CloseRunWaitsForKernelRetirementOnItsOwnLine) {
   EXPECT_EQ(end->outcome(), link::WatchOutcome::interrupted);
   Expect(401U, Frame::kResult);
   EXPECT_EQ(host.retirements.load(), 1);
+}
+
+// Program Reset's release of the ended manual operations names no run and
+// waits on the run element's line: a request served at once passes it.
+TEST_F(Bench, ReleaseManualOperationsAnswersOnceTheHostReleasedThem) {
+  const Body release = [](Fbb &b) {
+    return link::CreateReleaseManualOperationsMembers(b, Context(b, "40000000000000070000000000000007")).Union();
+  };
+  Gate retirement;
+  host.retirement_gate = &retirement;
+  Route(430U, Row::run_release_manual_operations, Kind(), release, std::nullopt, std::nullopt);
+  EXPECT_TRUE(retirement.Entered());
+  EXPECT_TRUE(link.Silent(430U));
+  Route(431U, Row::rules_reset_rule_activation, Kind(), {}, std::nullopt, std::nullopt);
+  Expect(431U, Frame::kResult);
+  retirement.Open();
+  const auto released = Expect(430U, Frame::kResult);
+  EXPECT_NE(released.Result<link::ReleaseManualOperationsResult>(link::L1Result::run_release_manual_operations),
+            nullptr);
+  ASSERT_EQ(host.manual_releases.size(), 1U);
+  EXPECT_EQ(core::RequestKeyText(host.manual_releases[0].request_key), "40000000000000070000000000000007");
+  EXPECT_EQ(host.manual_releases[0].source_label, "manyforge_behavior");
+
+  host.retirement_gate = nullptr;
+  host.retirement_refusal = Error("operation_reset_failed");
+  Route(432U, Row::run_release_manual_operations, Kind(), release, std::nullopt, std::nullopt);
+  EXPECT_EQ(Refused(432U), "operation_reset_failed");
 }
 
 TEST_F(Bench, ARefusedRetirementLeavesTheRunOpenForReset) {

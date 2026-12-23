@@ -43,7 +43,14 @@ def _mcp_state(headless) -> ComposerState:
     return state
 
 
-class _StopOwner:
+class _History:
+    """Headless double that takes History records."""
+
+    def record_request_rejections(self, **window):
+        return {"recorded": True}
+
+
+class _StopOwner(_History):
     """Headless double: records each forwarded Stop (path, body) unchanged."""
 
     def __init__(self):
@@ -493,6 +500,25 @@ def test_mcp_io_set_accepts_member_signals_like_rest(tmp_path):
     assert calls == [("controller_io/CO1", True)]
 
 
+def test_a_call_the_adapter_refuses_is_counted_without_what_it_carried(tmp_path, monkeypatch):
+    adapter = ComposerMcpAdapter(FastAPI(), _security(tmp_path))
+    counted = []
+    monkeypatch.setattr(adapter, "_refused", lambda _address, message: counted.append(message))
+    for arguments in ({"action": "secret-a"}, {"action": "stop_all", "path": "secret-b"}):
+        with pytest.raises(ValueError):
+            asyncio.run(adapter._logged_invoke("manyforge_kernel", arguments))
+
+    async def broken(_name, _arguments):
+        raise UnicodeEncodeError("ascii", "secret-c", 0, 1, "not a refusal of the adapter")
+
+    monkeypatch.setattr(adapter, "invoke", broken)
+    with pytest.raises(UnicodeEncodeError):
+        asyncio.run(adapter._logged_invoke("manyforge_kernel", {}))
+    assert counted[0] == "unknown ManyForge tool or action"
+    assert counted[1].startswith("path: ")
+    assert len(counted) == 2 and "secret" not in "".join(counted)
+
+
 def test_mcp_marks_a_signal_recording_like_rest(tmp_path):
     calls = []
 
@@ -795,7 +821,7 @@ def test_raw_duplicate_stop_selectors_reach_malformed_containment(tmp_path, acti
 )
 def test_raw_duplicate_routing_or_ordinary_bodies_are_rejected(tmp_path, params):
     # A sentinel owner has no effect methods: rejection must precede dispatch.
-    state = _mcp_state(object())
+    state = _mcp_state(_History())
     with TestClient(create_app(state, security=_security(tmp_path), enable_mcp=True)) as client:
         response = client.post(
             "/mcp/",
@@ -849,7 +875,7 @@ def test_lossy_duplicate_decoding_must_not_turn_malformed_stop_into_scoped_stop(
 _NONFINITE_NUMBERS = ["NaN", "Infinity", "-Infinity", "1e999", "-1e999"]
 
 
-class _Recorder:
+class _Recorder(_History):
     """Headless double: records every request it is asked to forward."""
 
     def __init__(self):

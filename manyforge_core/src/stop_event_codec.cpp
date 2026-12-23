@@ -137,6 +137,36 @@ void Require(const bool condition, const char* path, const ProblemKind kind) {
   throw ProblemError("token", ProblemKind::empty);
 }
 
+[[nodiscard]] link::HistStopEventV1CompletedCoveredItemDeviationRefusedModesItemMode ModeOf(
+    const MotionInterruptStopMode value) {
+  using Mode = link::HistStopEventV1CompletedCoveredItemDeviationRefusedModesItemMode;
+  switch (value) {
+    case MotionInterruptStopMode::kSpringBackHold:
+      return Mode::spring_back_hold;
+    case MotionInterruptStopMode::kSoftOnPath:
+      return Mode::soft_on_path;
+    case MotionInterruptStopMode::kHardDeceleration:
+      return Mode::hard_deceleration;
+    case MotionInterruptStopMode::kSpringBackFast:
+      return Mode::spring_back_fast;
+  }
+  throw ProblemError("token", ProblemKind::empty);
+}
+
+[[nodiscard]] link::HistStopEventV1CompletedCoveredItemDeviationHardStopLevel HardLevelOf(
+    const StopHardLevel value) {
+  using Level = link::HistStopEventV1CompletedCoveredItemDeviationHardStopLevel;
+  switch (value) {
+    case StopHardLevel::goal_already_terminal:
+      return Level::goal_already_terminal;
+    case StopHardLevel::controlled_hard_stop:
+      return Level::controlled_hard_stop;
+    case StopHardLevel::jtc_cancel_decelerate_on_cancel:
+      return Level::jtc_cancel_decelerate_on_cancel;
+  }
+  throw ProblemError("token", ProblemKind::empty);
+}
+
 [[nodiscard]] link::HistStopEventV1CompletedResult ResultOf(const StopEventResult value) {
   switch (value) {
     case StopEventResult::kNoEffect:
@@ -225,6 +255,50 @@ void Require(const bool condition, const char* path, const ProblemKind kind) {
 [[nodiscard]] std::span<const StopCoveredEntry> Covered(const StopEventRecord& record) {
   Require(record.covered_count <= record.covered.size(), "covered", ProblemKind::cardinality);
   return {record.covered.data(), record.covered_count};
+}
+
+/// Why the participant's Stop ran differently than asked, or no table.
+[[nodiscard]] flatbuffers::Offset<link::HistStopEventV1CompletedCoveredItemDeviation> Deviation(
+    Fbb& fbb, const StopCoveredEntry& entry) {
+  if (entry.deviation == nullptr) return {};
+  const auto& deviation = *entry.deviation;
+  std::vector<flatbuffers::Offset<link::HistStopEventV1CompletedCoveredItemDeviationFailedStagesItem>>
+      stages;
+  stages.reserve(deviation.failed_stages.size());
+  for (const auto& failed : deviation.failed_stages) {
+    const auto error = WholeLinkError(fbb, failed.error);
+    link::HistStopEventV1CompletedCoveredItemDeviationFailedStagesItemBuilder item(fbb);
+    item.add_stage_index(Integer(failed.stage));
+    item.add_stage_kind(StageKindOf(failed.kind));
+    item.add_error(error);
+    stages.push_back(item.Finish());
+  }
+  std::vector<flatbuffers::Offset<link::HistStopEventV1CompletedCoveredItemDeviationRefusedModesItem>>
+      modes;
+  modes.reserve(deviation.refused_modes.size());
+  for (const auto& refused : deviation.refused_modes) {
+    link::HistStopEventV1CompletedCoveredItemDeviationRefusedModesItemBuilder item(fbb);
+    item.add_mode(ModeOf(refused.mode));
+    if (refused.reason) item.add_reason(*refused.reason);
+    modes.push_back(item.Finish());
+  }
+  const auto failed_stages = fbb.CreateVector(stages);
+  const auto refused_modes = fbb.CreateVector(modes);
+  const auto brake_reason = deviation.brake_fallback ? Text(fbb, deviation.brake_fallback->reason)
+                                                     : flatbuffers::Offset<flatbuffers::String>();
+  const auto monitoring_lost = deviation.monitoring_lost
+                                   ? WholeLinkError(fbb, *deviation.monitoring_lost)
+                                   : flatbuffers::Offset<link::LinkError>();
+  link::HistStopEventV1CompletedCoveredItemDeviationBuilder table(fbb);
+  table.add_failed_stages(failed_stages);
+  table.add_refused_modes(refused_modes);
+  if (deviation.executed_mode) table.add_executed_mode(ModeOf(*deviation.executed_mode));
+  if (deviation.brake_fallback) {
+    table.add_hard_stop_level(HardLevelOf(deviation.brake_fallback->level));
+    table.add_hard_stop_fallback_reason(brake_reason);
+  }
+  if (deviation.monitoring_lost) table.add_monitoring_lost(monitoring_lost);
+  return table.Finish();
 }
 
 /// The members both rows share, checked before anything is written.
@@ -359,12 +433,14 @@ std::string EncodeStopEventCompleted(const StopEventRecord& record) {
     const auto participant_ordinal = Integer(entry.participant_ordinal);
     const auto phase = PhaseOf(entry.phase);
     const auto error_code = ErrorCodeText(fbb, entry.error_code);
+    const auto deviation = Deviation(fbb, entry);
     link::HistStopEventV1CompletedCoveredItemBuilder item(fbb);
     if (contained) {
       item.add_containing_stage_index(Integer(entry.containing_stage));
       item.add_containing_stage_kind(StageKindOf(entry.containing_stage_kind));
     }
     if (!error_code.IsNull()) item.add_error_code(error_code);
+    if (!deviation.IsNull()) item.add_deviation(deviation);
     item.add_escalated(entry.escalated);
     item.add_operation_id(operation_id);
     item.add_participant_ordinal(participant_ordinal);

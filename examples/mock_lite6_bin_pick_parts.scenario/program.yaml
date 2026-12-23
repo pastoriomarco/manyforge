@@ -253,6 +253,7 @@
                                           "component_id": "lite6_robot",
                                           "frame_id": "base"
                                         },
+                                        "execution_timeout_s": 30.0,
                                         "target": {
                                           "command_target_id": "arm",
                                           "component_id": "lite6_robot"
@@ -279,6 +280,7 @@
                                           "component_id": "lite6_robot",
                                           "frame_id": "base"
                                         },
+                                        "execution_timeout_s": 30.0,
                                         "target": {
                                           "command_target_id": "arm",
                                           "component_id": "lite6_robot"
@@ -356,6 +358,7 @@
                                           "component_id": "lite6_robot",
                                           "frame_id": "base"
                                         },
+                                        "execution_timeout_s": 30.0,
                                         "target": {
                                           "command_target_id": "arm",
                                           "component_id": "lite6_robot"
@@ -421,7 +424,7 @@
                                           },
                                           "position_m": [
                                             0.18,
-                                            -0.22,
+                                            0.22,
                                             0.1
                                           ]
                                         },
@@ -457,6 +460,7 @@
                                           "component_id": "lite6_robot",
                                           "frame_id": "base"
                                         },
+                                        "execution_timeout_s": 30.0,
                                         "target": {
                                           "command_target_id": "arm",
                                           "component_id": "lite6_robot"
@@ -483,6 +487,7 @@
                                           "component_id": "lite6_robot",
                                           "frame_id": "base"
                                         },
+                                        "execution_timeout_s": 30.0,
                                         "target": {
                                           "command_target_id": "arm",
                                           "component_id": "lite6_robot"
@@ -550,6 +555,7 @@
                                           "component_id": "lite6_robot",
                                           "frame_id": "base"
                                         },
+                                        "execution_timeout_s": 30.0,
                                         "target": {
                                           "command_target_id": "arm",
                                           "component_id": "lite6_robot"

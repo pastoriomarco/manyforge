@@ -791,7 +791,15 @@ def test_http_refusal_keeps_the_reported_producer() -> None:
         409,
     )
     assert raw_manager.producer == "component_manager"
+    # A typed refusal without a text is named by its code, never by the status.
+    typed = HeadlessHttpClient._error_from_response(
+        {"detail": {"code": "planning_failed", "reason": "native_goal_state_collision",
+                    "message": "", "details": {}, "producer": "kernel"}},
+        500,
+    )
+    assert (str(typed), typed.reason) == ("planning_failed", "native_goal_state_collision")
     unnamed = HeadlessHttpClient._error_from_response({"detail": "text"}, 500)
+    assert str(unnamed) == "headless API returned HTTP 500"
     assert unnamed.code == "headless_http_error"
     assert unnamed.producer == "headless_api"
 

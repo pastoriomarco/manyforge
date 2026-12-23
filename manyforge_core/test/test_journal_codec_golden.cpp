@@ -167,6 +167,52 @@ TEST(JournalCodecGolden, StopEventCompletedRow) {
             R"("row":"completed","schema_version":"manyforge.stop_event.v1"})");
 }
 
+// Why a Stop ran differently than asked: the failed stage's error whole, as
+// every other record writes an error, and the mode and brake that ran.
+TEST(JournalCodecGolden, StopEventCompletedRowWithDeviation) {
+  auto record = PlainStopEvent();
+  record.covered.resize(1U);
+  record.covered_count = 1U;
+  record.covered[0].operation_id = OperationNumber(10U);
+  record.covered[0].participant_ordinal = 1U;
+  record.covered[0].phase = StopPhase::kStopped;
+  record.covered[0].containing_stage = 1U;
+  record.covered[0].containing_stage_kind = StopEscalationStageKind::kSoftwareHard;
+  record.result = StopEventResult::kStopped;
+  record.completed_at_ns = 200;
+  auto error = MakeError("motion_interrupt_backend_stop_failed",
+                         ErrorReason::controlled_stop_planner_failed);
+  SetCause(error, MakeError("motion_interrupt_backend_stop_failed",
+                            ErrorReason::soft_on_path_retimer_not_dispatchable));
+  auto deviation = std::make_shared<StopDeviation>();
+  deviation->failed_stages.push_back({0U, StopEscalationStageKind::kNominal, error});
+  deviation->refused_modes.push_back(
+      {MotionInterruptStopMode::kSoftOnPath, ErrorReason::soft_on_path_remaining_time_short});
+  deviation->executed_mode = MotionInterruptStopMode::kSpringBackHold;
+  deviation->brake_fallback = StopBrakeFallback{StopHardLevel::jtc_cancel_decelerate_on_cancel,
+                                                "controlled_hard_stop_refused"};
+  record.covered[0].deviation = deviation;
+  const auto row = EncodeStopEventCompleted(record);
+  EXPECT_NE(row.find(R"("deviation":{"executed_mode":"spring_back_hold","failed_stages":[{"error":)" +
+                     ErrorJson(error) +
+                     R"(,"stage_index":0,"stage_kind":"nominal"}],"hard_stop_fallback_reason":)"
+                     R"("controlled_hard_stop_refused","hard_stop_level":"jtc_cancel_decelerate_on_cancel",)"
+                     R"("refused_modes":[{"mode":"soft_on_path","reason":"soft_on_path_remaining_time_short"}]},)"),
+            std::string::npos)
+      << row;
+  // Only when the runtime collision checks were lost during the Stop.
+  EXPECT_EQ(row.find("monitoring_lost"), std::string::npos);
+  deviation->monitoring_lost = error;
+  EXPECT_NE(EncodeStopEventCompleted(record).find("\"monitoring_lost\":" + ErrorJson(error)),
+            std::string::npos);
+  // The unused parts are null, never left out.
+  *deviation = StopDeviation{};
+  EXPECT_NE(EncodeStopEventCompleted(record).find(
+                R"("deviation":{"executed_mode":null,"failed_stages":[],"hard_stop_fallback_reason":null,)"
+                R"("hard_stop_level":null,"refused_modes":[]},)"),
+            std::string::npos);
+}
+
 TEST(JournalCodecGolden, StopEventRowsKeepTheirRefusals) {
   auto record = PlainStopEvent();
   record.event_id = StopEventId(0U);

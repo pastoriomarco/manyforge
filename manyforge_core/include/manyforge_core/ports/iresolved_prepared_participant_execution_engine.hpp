@@ -33,6 +33,7 @@ struct PreparedJoinResult final {
   std::optional<JoinFailure> failure{};
   /// kUnavailable: the typed refusal of the joined path (the planner's, or
   /// final validation's), when one refused it; its details name the check.
+  /// kCollision: the validation's error, whose details name the bodies.
   std::optional<ErrorDTO> error{};
 };
 

@@ -18,7 +18,9 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <memory>
 #include <variant>
 #include <stdexcept>
 #include <string>
@@ -54,10 +56,20 @@ using Fbb = flatbuffers::FlatBufferBuilder;
 core::ErrorDTO LeanError(const core::ErrorDTO &error) {
   link::Encoder encoder(link::catalog::kL1FrameAnswerBytes, link::catalog::kL1FrameAnswerOffsets, false);
   encoder.Begin();
-  const auto lean = core::LinkErrorOffset(encoder, error);
-  // A member past its capacity is a producer/schema defect: it surfaces as
-  // the host's encode failure, as the other typed writers here.
-  if (encoder.failed()) throw std::logic_error("typed error does not fit its schema capacities");
+  auto lean = core::LinkErrorOffset(encoder, error);
+  // A member past its capacity, or a reason or details kind its code does not
+  // allow, is a producer/schema defect: it is logged and the error is sent by
+  // its code, as the engine keeps it; its reference still names the whole one.
+  if (encoder.failed()) {
+    std::fprintf(stderr, "manyforge_typed_error_schema_mismatch code=%s reason=%s\n", error.code.c_str(),
+                 error.reason ? link::EnumNameErrorReason(*error.reason) : "none");
+    auto by_code = core::MakeError(error.code);
+    by_code.producer = error.producer;
+    if (error.reference) by_code.reference = std::make_unique<core::ErrorReference>(*error.reference);
+    encoder.Begin();
+    lean = core::LinkErrorOffset(encoder, by_code);
+    if (encoder.failed()) throw std::logic_error("typed error " + error.code + " does not match its schema");
+  }
   core::ErrorDTO out;
   flatbuffers::GetTemporaryPointer(encoder.builder(), lean)->UnPackTo(&out);
   return out;
@@ -1981,10 +1993,12 @@ flatbuffers::Offset<link::RuntimeFaults> WriteRuntimeFaults(Fbb &fbb, const Runt
     runner = link::CreateProgramRunnerLoss(fbb, start, predicate, established, error);
   }
   flatbuffers::Offset<link::KernelInternalFault> internal;
-  if (faults.kernel_internal_fault)
+  if (faults.kernel_internal_fault) {
+    const auto error = WriteLinkError(fbb, faults.kernel_internal_fault->error);
     internal = link::CreateKernelInternalFault(
         fbb, EnumOf<link::ErrorReason>("ErrorReason", faults.kernel_internal_fault->reason_code),
-        faults.kernel_internal_fault->later_count);
+        faults.kernel_internal_fault->later_count, error);
+  }
   return link::CreateRuntimeFaults(fbb, journal, runner, internal);
 }
 

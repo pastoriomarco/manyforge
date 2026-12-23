@@ -270,6 +270,32 @@ TEST(CapturedProgram, AValueWritesGuardKeysAreTheScalarOnes) {
   EXPECT_FALSE(run_store->Subscribe(PublishedKeys(program, {}, *declared), run_publisher).has_value());
 }
 
+// A `confirm_at_blend` check on a field of a structured key (a model answer)
+// publishes no key: the store would refuse the run's source for its type.
+TEST(CapturedProgram, ADecisionOnAStructuredKeyPublishesNothing) {
+  const auto check = [](const char *id, CanonicalValue::Object source) {
+    return MakeNode(id, "logic.check_condition", {},
+                    {{"timing", Text("confirm_at_blend")},
+                     {"value_sources", Obj({{"condition", Obj(std::move(source))}})}});
+  };
+  const auto document = MakeProgram(
+      MakeNode("root", "sequence",
+               {check("field", {{"kind", Text("blackboard_field")}, {"reference", Text("answer")},
+                                {"field", Text("left")}}),
+                check("flag", {{"kind", Text("blackboard_key")}, {"reference", Text("ready")}})}),
+      Blackboard({{"answer", "stored_pose"}, {"ready", "bool"}}));
+  const auto program = Compiled(document);
+  EXPECT_EQ(program.Node("field")->reads, (std::vector<std::string>{"answer"}));
+  EXPECT_EQ(program.decision_keys, (std::vector<std::string>{"ready"}));
+  EXPECT_EQ(program.confirm_keys, (std::vector<std::string>{"ready"}));
+
+  const auto values = Program({Key("answer", "stored_pose"), Key("ready", "bool")});
+  RecordingFrames frames;
+  auto store = OpenStore(values, nullptr, &frames);
+  ValuePublisher publisher(RunScope(), 1U, nullptr);
+  EXPECT_FALSE(store->Subscribe(PublishedKeys(program, {}, *values), publisher).has_value());
+}
+
 // O2 (OD-650 (4a) round 2): one derivation for a fresh, a prepared and a
 // between-runs capture. A default value write a Deployment rule reads runs
 // blocking: it no longer guards what it reads; an explicit `in_flow` one

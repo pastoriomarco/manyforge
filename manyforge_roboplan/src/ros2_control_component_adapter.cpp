@@ -14,7 +14,7 @@ namespace {
       std::move(code), error.reason ? std::optional<core::ErrorReason>(*error.reason) : std::nullopt,
       std::nullopt,
       error.external_text ? std::optional<core::ExternalText>(*error.external_text) : std::nullopt,
-      std::nullopt};
+      error.cause ? std::optional<core::ErrorCause>(*error.cause) : std::nullopt};
 }
 
 } // namespace
@@ -78,9 +78,12 @@ core::ActionResult Ros2ControlComponentAdapter::Run(const core::ComponentAction 
       return arm ? handle_->PrepareArmController(stop, deadline)
                  : handle_->PrepareGripperController(stop, deadline);
     case Action::kEnable:
-      if (handle_->ControllerLoadEnded())
-        return {RetainedRos2ControlSwitchOutcome::kNotSent,
-                core::MakeError("component_launch_not_settled")};
+      if (handle_->ControllerLoadEnded()) {
+        auto refusal = core::MakeError("component_launch_not_settled");
+        if (auto cause = handle_->ControllerLoadEndCause())
+          core::SetCause(refusal, std::move(*cause));
+        return {RetainedRos2ControlSwitchOutcome::kNotSent, std::move(refusal)};
+      }
       return arm ? handle_->ActivateArmController(stop, deadline)
                  : handle_->SwitchGripperController(true, stop, deadline);
     case Action::kDisable:
@@ -181,9 +184,6 @@ core::ActionResult ros2_control_action_result(const core::ComponentAction action
                                  ? std::string("component_action_refused")
                                  : result.error->code,
                              *result.error);
-    if (result.error->cause && result.error->cause->reason ==
-                                  core::ErrorReason::ros2_control_controller_load_discovery_timeout)
-      out.error->cause = *result.error->cause;
   }
   return out;
 }

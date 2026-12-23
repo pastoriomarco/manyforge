@@ -201,7 +201,8 @@ interface ErrorTextSource {
  * a code without a row falls back to the code itself. */
 export function codedErrorText(error: ErrorTextSource): string {
   const head = errorCatalogRow(error.code)?.[0] ?? (error.message || error.code);
-  return error.reason ? `${head}: ${compactText(error.reason)}` : head;
+  // A reason that repeats its code adds nothing.
+  return error.reason && error.reason !== error.code ? `${head}: ${compactText(error.reason)}` : head;
 }
 
 /** The catalogue's full text (the operator action) of the code, then of its reason; the
@@ -227,12 +228,22 @@ function causeText(cause: TypedCause): string {
   return `${codedErrorText(cause)}${externalTextSuffix(cause.external_text)}`;
 }
 
-/** One typed error: its catalogue text, then ` — cause: <cause text>` and its marked outside text. */
+/** The component fault behind a stopped motion: `lite6: Connection lost`; null when unnamed. */
+function namedComponentFault(error: { code: string; details?: Record<string, unknown> | null }): string | null {
+  if (error.code !== 'component_fault') return null;
+  const { component_id: component, fault_code: fault } = error.details ?? {};
+  return typeof component === 'string' && component !== '' && typeof fault === 'string' && fault !== ''
+    ? `${component}: ${compactText(fault)}` : null;
+}
+
+/** One typed error: its catalogue text (a component fault names its component and fault),
+ * then ` — cause: <cause text>` and its marked outside text. */
 export function typedErrorText(error: {
   code: string; reason?: string | null; cause?: TypedCause; external_text?: ExternalText;
+  details?: Record<string, unknown> | null;
 }): string {
   const cause = error.cause === undefined ? '' : ` — cause: ${causeText(error.cause)}`;
-  return `${codedErrorText(error)}${cause}${externalTextSuffix(error.external_text)}`;
+  return `${namedComponentFault(error) ?? codedErrorText(error)}${cause}${externalTextSuffix(error.external_text)}`;
 }
 
 /** The vendor code in brackets: ` (C31)`; empty without one. */

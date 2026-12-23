@@ -2,6 +2,7 @@
 
 #include <manyforge_core/types/error_code.hpp>
 #include <manyforge_occupancy_map/occupancy_map.hpp>
+#include <manyforge_roboplan/host_error_report.hpp>
 #include <manyforge_roboplan/occupancy_map_collision_source.hpp>
 #include <manyforge_roboplan/occupancy_map_control.hpp>
 #include <manyforge_roboplan/occupancy_mask_authority.hpp>
@@ -112,13 +113,16 @@ class PlannerOccupancyMapFeed final {
   PlannerOccupancyMapFeed(std::shared_ptr<IOccupancyMapControl> control,
                           core::OccupancyMapSourcePtr source,
                           std::shared_ptr<const RoboPlanOccupancyMap> initial);
+  ~PlannerOccupancyMapFeed();
+  PlannerOccupancyMapFeed(const PlannerOccupancyMapFeed &) = delete;
+  PlannerOccupancyMapFeed &operator=(const PlannerOccupancyMapFeed &) = delete;
 
   /// The current revision, encoded: re-encoded only when the map's
   /// (incarnation, revision) changed since the last encoding. One caller at
   /// a time reads and encodes (the map's one planner reader), with no lock
   /// held; a caller that finds an encoding under way gets the latest one
   /// done, at least the initial one: never no map. A failed encoding is
-  /// logged once (until one succeeds) and the previous encoding stays.
+  /// one condition in History (until one succeeds) and the previous encoding stays.
   /// Encodings only move forward: (incarnation, revision) never decreases.
   [[nodiscard]] PlannerOccupancyMap Current();
 
@@ -140,7 +144,8 @@ class PlannerOccupancyMapFeed final {
   // Under `mutex_`: replaced by the encoder (only forward) and AttachInstalled.
   PlannerOccupancyMap current_;
   bool encoding_{false};
-  bool failure_logged_{false};
+  bool failure_raised_{false};
+  HostCondition encoding_condition_{"occupancy_map_encoding"};  // It ends with the feed.
 };
 
 /// Host-stable (one per host): the cell's map feed the planners offer from.
@@ -196,13 +201,14 @@ class PlannerOccupancyMapSlot final {
 /// caller racing the replacement published it), in memory only (the
 /// worker's initialization or the request's normal delivery brings it); an
 /// equal or later live offer is left alone. It is recorded as the worker's
-/// only when it, or a later offer, ended up live. A refused offer is logged once (until one
+/// only when it, or a later offer, ended up live. A refused offer is one condition in History (until one
 /// is accepted), is not taken as the worker's, and is not offered again; a
 /// newer one is. Every other call is forwarded unchanged.
 class OccupancyMapOfferingClient final : public IRoboPlanCandidateClient {
  public:
   OccupancyMapOfferingClient(std::unique_ptr<IRoboPlanCandidateClient> inner,
                              std::shared_ptr<const PlannerOccupancyMapSlot> slot);
+  ~OccupancyMapOfferingClient() override;
 
   [[nodiscard]] const RoboPlanCandidateBindingDTO &binding() const noexcept override;
   [[nodiscard]] core::Result<core::TrajectoryDTO> compute(
@@ -255,7 +261,8 @@ class OccupancyMapOfferingClient final : public IRoboPlanCandidateClient {
   std::optional<RoboPlanOccupancyMapOrder> offered_{RoboPlanOccupancyMapOrder{}};
   std::optional<RoboPlanOccupancyMapOrder> refused_;  // Not offered again.
   std::uint64_t model_epoch_{0U};  // An offer across a replacement is not the worker's.
-  bool refusal_logged_{false};
+  bool refusal_raised_{false};
+  const std::shared_ptr<HostCondition> refusal_condition_;  // It ends with this client.
 };
 
 }  // namespace manyforge::roboplan_backend

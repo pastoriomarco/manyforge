@@ -20,6 +20,7 @@
 #include <manyforge_core/types/configuration_fence.hpp>
 #include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/operation_runtime.hpp>
+#include <manyforge_core/types/participant_stop_stage.hpp>
 #include <manyforge_core/types/request_key.hpp>
 #include <manyforge_core/types/stop_event.hpp>
 #include <manyforge_core/types/stop_evidence_policy.hpp>
@@ -197,6 +198,28 @@ struct StopCausedBy final {
   std::uint32_t participant_ordinal{};
 };
 
+/// A Stop stage that was not carried out, with its error whole.
+struct StopFailedStage final {
+  std::uint8_t stage{};
+  StopEscalationStageKind kind{StopEscalationStageKind::kNominal};
+  ErrorDTO error{};
+};
+
+/// Why one participant's Stop ran differently than asked. Filled once, when
+/// the attempt has ended, and only if there is something to say; the events
+/// that cover the attempt share it.
+struct StopDeviation final {
+  /// In stage order, at most one per stage.
+  std::vector<StopFailedStage> failed_stages{};
+  /// The containing stage's `ParticipantStopStageResultDTO` members.
+  std::vector<StopRefusedMode> refused_modes{};
+  std::optional<MotionInterruptStopMode> executed_mode{};
+  std::optional<StopBrakeFallback> brake_fallback{};
+  /// The runtime collision checks were lost while this Stop ran: the rest of
+  /// it ran unmonitored. Absent when that loss is what started the Stop.
+  std::optional<ErrorDTO> monitoring_lost{};
+};
+
 /// One covered participant of an event. Outcome fields are filled at P4 so
 /// History and `read_stop` never need the (possibly retired) operation.
 struct StopCoveredEntry final {
@@ -222,6 +245,9 @@ struct StopCoveredEntry final {
   /// K2 adds the array); 0 = no error; `kStopErrorCodeUncatalogued` = a code
   /// not in the catalogue. Looked up at P4 without allocation.
   std::uint16_t error_code{};
+  /// Null: the Stop ran as asked. The journal writer takes it out of the ring
+  /// with the completed row, so no later Stop frees it.
+  std::shared_ptr<StopDeviation> deviation{};
 };
 
 /// One stale-metadata diagnostic (operation revision only).

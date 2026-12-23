@@ -4274,8 +4274,16 @@ class MotionAction final : public ActionBase {
     if (assessment == nullptr || AssessmentPending(assessment) || InFlight(*assessment))
       return nullptr;
     const link::ExecutionState state = assessment->execution_state();
-    return state == link::ExecutionState::Failed || state == link::ExecutionState::InterventionRequired ? assessment
-                                                                                                        : nullptr;
+    if (state == link::ExecutionState::Failed || state == link::ExecutionState::InterventionRequired)
+      return assessment;
+    // A Stop with its own cause (a lost robot state) contained the motion, so
+    // its execution is Stopped, while the Kernel ended the operation itself
+    // for intervention. That decision is final: no later assessment follows.
+    const link::OperationState *operation = fact->operation();
+    return state == link::ExecutionState::Stopped && operation != nullptr &&
+                   operation->state() == link::OperationStateName::intervention_required
+               ? assessment
+               : nullptr;
   }
 
   /// v2_owner.py `_current_assessment` for an interrupted execution: only an
@@ -5993,7 +6001,7 @@ class PlanningAction final : public ActionBase {
       case Verdict::kResponseChanged:
         return Fail(Failure(codes::kOwnerRequestFailed, ErrorReason::planning_identity_changed));
       case Verdict::kNoFeasible:
-        return NoFeasible();
+        return NoFeasible(*LatchedJob()->planning_result());
       case Verdict::kPlanned:
         return Done(context, *LatchedJob()->planning_result()->plan());
       case Verdict::kNone:
@@ -6349,15 +6357,21 @@ class PlanningAction final : public ActionBase {
   }
 
   /// `no_feasible_candidate` (a pick carries its authored
-  /// `no_feasible_plan_policy` for the failure pause, OD-411 R4).
-  [[nodiscard]] LeafStep NoFeasible() const {
+  /// `no_feasible_plan_policy` for the failure pause, OD-411 R4). Its cause:
+  /// why the last candidate failed (its failed stage's error).
+  [[nodiscard]] LeafStep NoFeasible(const link::PickPlacePlanningResult &result) const {
+    const link::LinkError *cause = nullptr;
+    for (const link::PickCandidateReport *report : *result.reports())
+      for (const link::PickCandidateStageReport *stage : *report->stages())
+        if (stage->error() != nullptr)
+          cause = stage->error();
     link::ErrorDetailsOperationStopIn details;
     details.sequence_id = sequence_id_;
     if (kind_ == link::PickPlaceKind::pick) {
       details.authored_failure_policy = link::EnumNameConditionFailurePolicy(policy_);
       details.authored_failure_policy_parameter = "no_feasible_plan_policy";
     }
-    return Fail(TypedError::Encode(codes::kNoFeasibleCandidate, details));
+    return Fail(TypedError::Encode(codes::kNoFeasibleCandidate, details, {.cause = cause}));
   }
 
   /// Planned: `_portable_pick_place_planning_output` at `output_key`.

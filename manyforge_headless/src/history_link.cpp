@@ -34,6 +34,10 @@ using content_identity::CanonicalValue;
 using Object = CanonicalValue::Object;
 using Array = CanonicalValue::Array;
 
+/// The remote writers that report losses, by component.
+constexpr std::string_view kHeadlessLossWriter = "manyforge.headless";
+constexpr std::string_view kExecutionHostLossWriter = "manyforge.execution_host";
+
 [[noreturn]] void WireInvalid(const std::string &path) {
   throw EventHistorianError(
       core::ProblemError(path, core::ProblemKind::mismatch)
@@ -412,8 +416,9 @@ HistorianPage HistoryPageFromWire(const CanonicalValue &value) {
 
 // --- RemoteEventHistoryStore ----------------------------------------------------
 
-RemoteEventHistoryStore::RemoteEventHistoryStore(std::filesystem::path manager_run_root)
-    : root_(std::move(manager_run_root)) {}
+RemoteEventHistoryStore::RemoteEventHistoryStore(std::filesystem::path manager_run_root,
+                                                 const std::uint64_t writer_epoch)
+    : root_(std::move(manager_run_root)), writer_epoch_(writer_epoch) {}
 
 RemoteEventHistoryStore::~RemoteEventHistoryStore() { Close(); }
 
@@ -578,7 +583,10 @@ RemoteEventHistoryStore::AppendBatch(const std::span<const HistorianEvent> event
 void RemoteEventHistoryStore::ObserveDeliveryLoss(const std::uint64_t cumulative_losses) {
   try {
     // Lost with the connection: the next count carries it.
-    static_cast<void>(SendWrite(CanonicalValue(Object{{"loss", IntegerText(cumulative_losses)}})));
+    static_cast<void>(SendWrite(CanonicalValue(
+        Object{{"loss", IntegerText(cumulative_losses)},
+               {"writer", CanonicalValue(std::string(kHeadlessLossWriter))},
+               {"writer_epoch", IntegerText(writer_epoch_)}})));
   } catch (...) {
   }
 }
@@ -588,26 +596,6 @@ void RemoteEventHistoryStore::ObserveOperationLoss(const std::uint64_t position,
   static_cast<void>(SendWrite(CanonicalValue(Object{
       {"operation_loss", CanonicalValue(Object{{"error", core::ErrorCanonicalValue(cause)},
                                                {"position", IntegerText(position)}})}})));
-}
-
-void ManagerHistoryStore::ObserveDeliveryLoss(const std::uint64_t cumulative_losses) {
-  std::uint64_t total = 0U;
-  {
-    const std::lock_guard lock(mutex_);
-    own_ = cumulative_losses;
-    total = own_ + remote_;
-  }
-  store_->ObserveDeliveryLoss(total);
-}
-
-void ManagerHistoryStore::ObserveRemoteLoss(const std::uint64_t cumulative_losses) {
-  std::uint64_t total = 0U;
-  {
-    const std::lock_guard lock(mutex_);
-    remote_ = std::max(remote_, cumulative_losses);
-    total = own_ + remote_;
-  }
-  store_->ObserveDeliveryLoss(total);
 }
 
 HistorianPage RemoteEventHistoryStore::Query(const HistorianQuery &query) {
@@ -698,10 +686,9 @@ std::optional<CanonicalValue> RemoteEventHistoryStore::OwnerDiskSignals() {
 HistoryServer::HistoryServer(const int listening,
                              std::shared_ptr<SqliteEventHistoryStore> store,
                              AsyncEventHistorian &historian,
-                             std::string application_start_id,
-                             std::shared_ptr<ManagerHistoryStore> losses)
+                             std::string application_start_id)
     : listening_(listening), store_(std::move(store)), historian_(historian),
-      losses_(std::move(losses)), application_start_id_(std::move(application_start_id)),
+      application_start_id_(std::move(application_start_id)),
       stop_fd_(::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)),
       time_fd_(::timerfd_create(CLOCK_REALTIME, TFD_CLOEXEC | TFD_NONBLOCK)) {
   const auto unavailable = [](const char *path) {
@@ -923,6 +910,7 @@ void HistoryServer::Accept(const std::stop_token &stop) noexcept {
       EndIntake();
       continue;
     }
+    const auto connection = ++accepted_;
     if (!private_stream::PeerIsSameUser(client)) {
       ::close(client);
       EndIntake();
@@ -935,6 +923,7 @@ void HistoryServer::Accept(const std::stop_token &stop) noexcept {
         if (worker.handed < 0 && worker.serving < 0) {
           idle = &worker;
           idle->handed = client;
+          idle->connection = connection;
           break;
         }
     }
@@ -950,8 +939,45 @@ void HistoryServer::Accept(const std::stop_token &stop) noexcept {
                               .AsError("historian_owner_busy"))));
     } catch (const std::exception &) {
     }
+    CountRefusedWrites(client, connection);
     ::close(client);
     EndIntake();
+  }
+}
+
+void HistoryServer::CountRefusedWrites(const int client,
+                                       const std::uint64_t connection) noexcept {
+  // From here on the writer's sends fail; what it sent before stays readable
+  // and ends with an end of file, so no read waits and each record is counted
+  // by exactly one side.
+  if (::shutdown(client, SHUT_RD) != 0) return;
+  bool writes = false;
+  while (true) {
+    try {
+      std::string bytes;
+      bool over = false;
+      const auto read = private_stream::ReadMessage(client, -1, bytes, kMaximumHistoryMessageBytes,
+                                                    over, std::nullopt);
+      if (read != private_stream::PacketRead::kLast || over) return;
+      const auto message = Decode(bytes);
+      if (!std::exchange(writes, true)) {
+        // Only a record writer: a request reads its refusal, and Headless's
+        // operation writer (opened with its start) keeps its own account.
+        const auto *command = message.find_object_member("command");
+        if (command == nullptr || !command->is_string() || command->as_string() != "writes" ||
+            message.find_object_member("application_start_id") != nullptr)
+          return;
+        continue;
+      }
+      if (TakeLoss(message, connection)) continue;
+      historian_.ReportDeliveryFailure(
+          core::ProblemError("history.connections", core::ProblemKind::not_allowed)
+              .AsError("historian_owner_busy", std::nullopt, "component_manager"));
+    } catch (const std::exception &error) {
+      if (!writes) return;
+      historian_.ReportDeliveryFailure(
+          core::CauseOf(error, "historian_wire_invalid", "component_manager"));
+    }
   }
 }
 
@@ -1033,16 +1059,43 @@ void HistoryServer::Serve(const int client, Worker &worker) noexcept {
   }
 }
 
+bool HistoryServer::TakeLoss(const CanonicalValue &message, const std::uint64_t connection) {
+  if (message.find_object_member("loss") == nullptr) return false;
+  const auto count = IntegerOf<std::uint64_t>(message, "loss");
+  const auto &epoch = Text(message, "writer_epoch");
+  if (epoch.empty()) WireInvalid("writer_epoch");
+  const auto &writer = Text(message, "writer");
+  const bool headless = writer == kHeadlessLossWriter;
+  if (!headless && writer != kExecutionHostLossWriter) WireInvalid("writer");
+  std::uint64_t increase = 0U;
+  {
+    const std::lock_guard lock(remote_losses_mutex_);
+    auto &known = headless ? headless_loss_ : execution_host_loss_;
+    if (known.epoch != epoch) {
+      if (connection < known.since) return true;
+      known = {epoch, 0U, connection};
+    }
+    if (count <= known.count) return true;
+    increase = count - known.count;
+    known.count = count;
+  }
+  // Headless's own historian raises the alarm and writes the loss row, with
+  // the cause; the execution host has no historian, so this one does.
+  historian_.ReportRemoteLosses(
+      increase, headless ? std::nullopt
+                         : std::optional(core::ProblemError("history.writes",
+                                                            core::ProblemKind::unavailable)
+                                             .AsError("historian_owner_unavailable", std::nullopt,
+                                                      "execution_host")));
+  return true;
+}
+
 bool HistoryServer::TakeWrite(const CanonicalValue &message,
+                              const std::uint64_t connection,
                               std::optional<HistorianEvent> &held) noexcept {
   std::uint64_t position = 0U;
   try {
-    if (const auto *loss = message.find_object_member("loss")) {
-      static_cast<void>(loss);
-      if (losses_ != nullptr)
-        losses_->ObserveRemoteLoss(IntegerOf<std::uint64_t>(message, "loss"));
-      return true;
-    }
+    if (TakeLoss(message, connection)) return true;
     if (const auto *loss = message.find_object_member("operation_loss")) {
       // OD-598 (6): the writer's own lost operation record and its cause.
       position = IntegerOf<std::uint64_t>(*loss, "position");
@@ -1156,7 +1209,7 @@ void HistoryServer::ServeWrites(const int client, const CanonicalValue &request,
         historian_.ReportDeliveryFailure(
             core::CauseOf(error, "historian_wire_invalid", "component_manager"));
       }
-      if (message.has_value()) static_cast<void>(TakeWrite(*message, held));
+      if (message.has_value()) static_cast<void>(TakeWrite(*message, worker.connection, held));
       continue;
     }
     if (count == 0 && closing) return;  // Nothing more readable.

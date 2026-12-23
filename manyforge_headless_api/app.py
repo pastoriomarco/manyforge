@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
+from functools import partial
 from typing import Annotated, Any, Callable, Literal, Protocol
 import hashlib
 import json
@@ -32,11 +33,20 @@ from .activity_history import (
     STOP_ROUTE_COMMANDS,
     bind_request_caller,
     caller,
+    client_address_text,
+    request_caller,
     typed_members,
     unbind_request_caller,
 )
 from .client import CLIENT_ADDRESS_HEADER, TRANSPORT_HEADER
 from .component_model import RunReadinessRequest, rendered_readiness
+from .edge_rejections import (
+    EdgeRefusal,
+    EdgeRejectionWindows,
+    record_windows,
+    invalid_request_rejection,
+    refusal_rejection,
+)
 from .error_codes import ERROR_TEXT
 from .error_http_status import DEFAULT_HTTP_STATUS, HTTP_STATUS
 from .error_render import error_members, typed_error
@@ -96,6 +106,8 @@ from .models import (
     AcknowledgeAlarmRequest,
     ProgramNodeAttemptBatchRequest,
     ProgramResetOutcomeRequest,
+    CommandOutcomeRequest,
+    RequestRejectionsRequest,
     ComponentActionRequest,
     ComponentGroupActionRequest,
     RecoveryPreflightConfirmation,
@@ -260,8 +272,11 @@ class RequestBodyLimitMiddleware:
         error_code: str = "headless_request_body_oversized",
         error_message: str = "request body exceeds the configured byte bound",
         recognized_stop_paths: frozenset[str] = frozenset(),
+        on_rejected: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.app = app
+        # Counts a refused body (on the event loop).
+        self.on_rejected = on_rejected
         self.maximum_bytes = maximum_bytes
         self.path_maximum_bytes = path_maximum_bytes or {}
         self.error_code = error_code
@@ -361,6 +376,8 @@ class RequestBodyLimitMiddleware:
         await self.app(scope, replay_receive, send)
 
     async def _reject(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if self.on_rejected is not None:
+            self.on_rejected({"code": self.error_code, "producer": "headless_api"})
         response = JSONResponse(
             status_code=413,
             content={
@@ -552,6 +569,7 @@ def create_app(
             application_start_id=config.application_start_id,
             poll_seconds=config.execution_event_poll_milliseconds / 1_000.0,
             set_history_room_subscription=core.set_operation_room_subscription,
+            action_callers=service.component_action_callers,
         )
         # Its own thread, reading the owner's published projection without the
         # core lock: neither event-pump work nor any core call can delay the
@@ -581,6 +599,7 @@ def create_app(
             )
             pump = event_pump
             disk_admission = service.admission
+            disk_commands = service.command_history
             disk_check = DiskRecordsCheck(
                 folders=(
                     RecordFolder(OPERATION_JOURNAL, config.execution_run_root.parent),
@@ -600,6 +619,9 @@ def create_app(
                     trusted_principal_id=None,
                 ),
                 observe_condition=core.observe_disk_records_condition,
+                record_halt_failure=lambda outcome, error: disk_commands.finished(
+                    "halt", outcome, error, None, {"source_label": DISK_HALT_SOURCE_LABEL}
+                ),
             )
     assert service is not None
     # One ``A`` check and one Headless key minter, shared with the service.
@@ -698,7 +720,7 @@ def create_app(
         try:
             admission.start_identity(value)
         except StartIdentityMismatch as mismatch:
-            raise HeadlessApiError(
+            raise EdgeRefusal(
                 mismatch.code,
                 "the request names a value of another application start",
             ) from mismatch
@@ -735,12 +757,12 @@ def create_app(
         try:
             return admission.http_key(raw, stop=False)
         except RequestKeyRequired as error:
-            raise HeadlessApiError(
+            raise EdgeRefusal(
                 "request_key_required",
                 "an effectful request must carry its request_key",
             ) from error
         except RequestKeyInvalid as error:
-            raise HeadlessApiError(
+            raise EdgeRefusal(
                 "request_key_invalid",
                 "request_key must be exactly 32 hex characters",
             ) from error
@@ -834,15 +856,17 @@ def create_app(
                 connection=admitted_connection(transport_request.scope),
             )
         except Exception as error:
-            if formed and isinstance(error, ExecutionControlBusyError):
-                # As 0.4.1, where a named route's own read met the full lane
-                # first: the typed busy refusal and no History row.
-                raise ingress_busy(error) from error
+            refusal = (
+                ingress_busy(error)
+                if formed and isinstance(error, ExecutionControlBusyError) else error
+            )
             service.command_history.control_command(
                 recorded() if recorded else command,
-                error=error,
+                error=refusal,
                 principal_id=attribution.principal_id,
             )
+            if refusal is not error:
+                raise refusal from error
             raise
         service.command_history.control_command(
             recorded() if recorded else command,
@@ -936,8 +960,22 @@ def create_app(
             )
         return {} if submission.result is None else shown(dict(submission.result))
 
+    # The requests refused before any owner, counted per client in one-minute
+    # windows while the application runs (event loop only).
+    edge_windows: EdgeRejectionWindows | None = None
+
+    def edge_rejected(source: str | None, rejection: Any) -> None:
+        if edge_windows is not None:
+            edge_windows.rejected(source, rejection)
+
+    def request_rejected(rejection: dict[str, Any]) -> None:
+        """One rejection of the request being served."""
+
+        edge_rejected(request_caller().get("client_address"), rejection)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        nonlocal edge_windows
         # OD-541 (2), C16: the connection limit from the descriptor budget
         # once every standing descriptor is open (the listener opens after
         # this); none left refuses the start.
@@ -945,6 +983,12 @@ def create_app(
         # (limit + 2) largest urgent frames (C17); see the lane report.
         connection_admission.configure(headless_connection_capacity())
         stop_workers.configure(connection_admission.limit)
+        edge_windows = EdgeRejectionWindows(
+            connection_admission.limit, partial(record_windows, service.core)
+        )
+        connection_admission.refused_observer = lambda address, rejection: edge_rejected(
+            client_address_text(address), rejection
+        )
         if manager_status_follower is not None:
             manager_status_follower.start()
         if event_pump is not None:
@@ -961,6 +1005,10 @@ def create_app(
             yield
         finally:
             try:
+                # The open window's counts, while History still takes them.
+                connection_admission.refused_observer = None
+                edge_windows.close()
+                edge_windows = None
                 # Stop following Applies before their owners' clients close.
                 service.close()
                 await control_state_source.close()
@@ -1014,6 +1062,7 @@ def create_app(
             "/api/program/model-attempts": MAX_PROGRAM_MODEL_ATTEMPT_BYTES,
         },
         recognized_stop_paths=_EXECUTION_STOP_ROUTES,
+        on_rejected=request_rejected,
     )
 
     @app.middleware("http")
@@ -1045,6 +1094,8 @@ def create_app(
         # The typed error as carriers pass it (code, reason, details,
         # producer, cause, external text, reference; OD-547) and the text
         # REST keeps (C19).
+        if isinstance(error, EdgeRefusal) and error.reference is None:
+            request_rejected(refusal_rejection(error))
         detail = {
             **error_members(typed_error(error)),
             "message": str(error),
@@ -1158,16 +1209,15 @@ def create_app(
         )
         if request.method == "POST" and recognized_route is not None:
             return await recognized_malformed_stop(request, recognized_route)
-        return JSONResponse(
-            status_code=422,
-            content={
-                "detail": request_validation_detail(
-                    error.errors(),
-                    producer="headless_api",
-                    request_id=getattr(request.state, "request_id", None),
-                )
-            },
+        detail = request_validation_detail(
+            error.errors(),
+            producer="headless_api",
+            request_id=getattr(request.state, "request_id", None),
         )
+        request_rejected(invalid_request_rejection(
+            detail["code"], detail["producer"], detail["message"]
+        ))
+        return JSONResponse(status_code=422, content={"detail": detail})
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -1589,6 +1639,7 @@ def create_app(
             control_state_source,
             control_ingress,
             command_history=service.command_history,
+            rejected=edge_rejected,
         )
 
     @app.get("/api/control/diagnostics")
@@ -2505,6 +2556,19 @@ def create_app(
         Applied Program and reloaded scene revision), recorded by the Program
         Runner as `program_reset_finished` (OD-305)."""
         return service.record_program_reset_outcome(body)
+
+    @app.post("/api/execution/history/command-outcomes")
+    def history_command_outcome(body: CommandOutcomeRequest) -> dict[str, Any]:
+        """How one command Composer ran itself ended (a Load, New, Apply,
+        Revert or Save, a setting, a calibration), recorded as
+        `command_finished` with the request's caller."""
+        return service.record_command_outcome(body)
+
+    @app.post("/api/execution/history/request-rejections")
+    def history_request_rejections(body: RequestRejectionsRequest) -> dict[str, Any]:
+        """One client's requests Composer refused in one closed window
+        (`requests_rejected`)."""
+        return service.record_request_rejections(body)
 
     from .read_schemas import describe_reads
 
