@@ -452,10 +452,13 @@ export function latchSummary(latch: CellLatch): string | null {
 
 /**
  * The reasons readiness blocks Execute, in the order Headless sends them; a
- * run in progress is shown by the run itself, not as a blocked reason.
+ * run in progress is shown by the run itself, not as a blocked reason. While
+ * the Kernel has yet to accept the cell's new state nothing else blocks, and it
+ * clears by itself: nothing is listed.
  */
 export function executeBlockedReasons(readiness: RunReadiness | null): RunBlockedReason[] {
-  if (readiness === null || readiness.can_execute) return [];
+  if (readiness === null || readiness.can_execute
+    || readiness.blocked_reasons.some((reason) => reason.code === 'cell_admission_pending')) return [];
   return readiness.blocked_reasons
     .filter((reason) => reason.code !== 'run_in_progress' && reason.code !== 'program_motion_running');
 }

@@ -188,6 +188,7 @@ HTTP_STATUS: Final[Mapping[str, int]] = MappingProxyType({
     "catalog_schema_invalid_value": 500,
     "cell_admission_liveness_publication_unsupported": 500,
     "cell_admission_operator_alarm_attention_unsupported": 500,
+    "cell_admission_pending": 409,
     "cell_admission_request_failed": 500,
     "cell_admission_response_oversized": 500,
     "cell_capability_missing": 500,

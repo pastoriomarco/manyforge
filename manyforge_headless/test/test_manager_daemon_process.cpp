@@ -1416,7 +1416,7 @@ HostProcesses WaitForHostProcesses(const DaemonDirectory &directory, const pid_t
 /// operation.
 [[nodiscard]] std::string ComponentModelReply() {
   return ExecutionReplyFrame(
-      R"({"api_version":"manyforge.execution_command_response.v8","cell_latch":{"causes":[],"latched":false},"command":"read_component_model","component_states":[],"execution_blocks":[],"manual_operation_resident":false,"ok":true,"program_motion_component_ids":[],"required_signal_ids":[],"rule_holds":[],"signal_samples":[]})");
+      R"({"api_version":"manyforge.execution_command_response.v8","authoring_allowed":true,"cell_latch":{"causes":[],"latched":false},"command":"read_component_model","component_states":[],"execution_blocks":[],"manual_operation_resident":false,"ok":true,"program_motion_component_ids":[],"required_signal_ids":[],"rule_holds":[],"signal_samples":[]})");
 }
 
 /// One request's bytes as they are, on the socket's own framing: the typed

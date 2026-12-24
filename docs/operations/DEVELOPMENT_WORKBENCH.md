@@ -126,6 +126,7 @@ the `MANYFORGE_DEV_*` names:
 | `MANYFORGE_DATA_DIR` | `MANYFORGE_DEV_CACHE_BASE` | Where state, runtime and evidence are kept (default `.manyforge/` in the launcher folder). |
 | `MANYFORGE_RUNTIME_STATE_ROOT` | `MANYFORGE_DEV_RUNTIME_STATE_ROOT` | Absolute host path of the runtime state root. |
 | `MANYFORGE_CONTAINER_NAME` | `MANYFORGE_DEV_CONTAINER_NAME` | Container name (default `manyforge`). |
+| `MANYFORGE_IMAGE` | `MANYFORGE_DEV_IMAGE` | Image `collect` runs in once the container is removed (default: the image of the folder's `VERSION`). Set it to the reference given to `run <reference>`; `stop`, and `collect` while the container exists, use the container's own image. |
 | `MANYFORGE_START_TIMEOUT_SECONDS` | `MANYFORGE_DEV_START_TIMEOUT_SECONDS` | How long `run` waits for readiness (default 900). |
 
 The ROS/DDS variables and `MANYFORGE_AI_*` keep their names.
@@ -1256,6 +1257,8 @@ exported references. Do not use Save As as an asset-collection operation.
   (**Prepare all**, **Enable all** in the Components list). On a robot
   controller, Prepare the owner first; Enable acts on members. On a real xArm
   the motors switch on only at Enable ([Real robot setup](REAL_ROBOT_SETUP.md)).
+- The **Motion** panel is in the bottom left corner of the 3D viewer, the
+  **Program** panel in the bottom right.
 - **Execute** (Program panel) starts the Applied Program tree. Every active
   component of the Deployment must be enabled. When some are not, Execute
   offers **Activate and execute**: it prepares and enables every active

@@ -511,8 +511,10 @@ TEST_F(ExecutionKernelTest, SpeculativeMotionUsesDispatchedPredecessorGoalWithou
   auto& goal = std::get<ResolvedJointGoalDTO>(next.execution_request.motion);
   goal.positions_rad = {0.5, 0.5};
   planner.next_result.trajectory = make_test_trajectory_from({1.0, 1.0}, goal.positions_rad);
-  EXPECT_FALSE(robot.PrepareSpeculativeMotion(
-      71U, next.execution_request, first.value() + 1U, std::nullopt).ok());
+  const auto ended = robot.PrepareSpeculativeMotion(
+      71U, next.execution_request, first.value() + 1U, std::nullopt);
+  ASSERT_FALSE(ended.ok());
+  EXPECT_TRUE(HasReason(ended.error(), ErrorReason::preparation_source_ended));
   // The actual observation remains at zero. Relative deltas use A's
   // predicted endpoint, without rewriting the captured publication.
   auto relative = next.execution_request;
@@ -545,6 +547,90 @@ TEST_F(ExecutionKernelTest, SpeculativeMotionUsesDispatchedPredecessorGoalWithou
   ASSERT_TRUE(observed.ok());
   EXPECT_TRUE(observed.value().prepared_used);
   EXPECT_TRUE(robot.CancelPreparedMotion(second.value()).ok());
+}
+
+// A motion counts as executing shortly before its goal is sent. The next
+// motion's preparation can be requested in between (live: blends missed on a
+// PC where the engine answered within that time). It waits for the send and is
+// then prepared; a failed send or a Stop ends the wait with its own reason.
+TEST_F(ExecutionKernelTest, SpeculativeMotionWaitsForItsPredecessorsSend) {
+  enum class Send { kSent, kFailed, kStopped };
+  for (const auto send : {Send::kSent, Send::kFailed, Send::kStopped}) {
+    SCOPED_TRACE(static_cast<int>(send));
+    auto backend = std::make_shared<ReplacementObservationExecution>();
+    backend->enable_execution_progress_publication();
+    std::promise<void> entered;
+    std::promise<void> release;
+    backend->on_execute = [&, released = release.get_future().share(), first = true]() mutable {
+      if (!std::exchange(first, false)) return;
+      entered.set_value();
+      released.wait();
+      if (send == Send::kFailed) throw std::runtime_error("the goal was not sent");
+    };
+    const auto storage = std::make_unique<ExecutionKernel>(
+        planner_owner, test_execution_kernel_ports(context_owner), backend, clock_owner,
+        scheduler, cache_owner);
+    auto& robot = *storage;
+    configure_runtime_collision_monitoring(robot, collision_world_publisher_owner,
+                                           collision_engine, collision_runtime_engine);
+    planner.next_result.trajectory = make_test_trajectory_from({0.0, 0.0}, {1.0, 1.0});
+    const auto first = prepare_and_dispatch(robot, make_test_request("send_window_source"));
+    ASSERT_TRUE(first.ok()) << ErrorJson(first.error());
+    // Held inside the send: the motion is announced, its goal is not out.
+    const bool sending =
+        entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    EXPECT_TRUE(sending);
+    EXPECT_EQ(robot.get_status().state, ExecutionState::kExecuting);
+    auto next = prepared_motion_request(make_test_request("send_window_successor"));
+    auto& goal = std::get<ResolvedJointGoalDTO>(next.execution_request.motion);
+    goal.positions_rad = {0.5, 0.5};
+    planner.next_result.trajectory = make_test_trajectory_from({1.0, 1.0}, goal.positions_rad);
+    auto prepared = std::async(std::launch::async, [&] {
+      return robot.PrepareSpeculativeMotion(74U, next.execution_request, first.value(),
+                                            std::nullopt);
+    });
+    // The preparation is registered once another one is refused as busy; before
+    // that, one for an unknown motion is refused for its source.
+    const auto registered = [&] {
+      const auto other = robot.PrepareSpeculativeMotion(75U, next.execution_request,
+                                                        first.value() + 1000U, std::nullopt);
+      return !other.ok() && HasReason(other.error(), ErrorReason::participant_engine_busy);
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (!registered() && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    EXPECT_TRUE(registered());
+    EXPECT_EQ(prepared.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+    if (send == Send::kStopped) {
+      const auto fenced = fence_addressed_stop(robot, first.value());
+      EXPECT_TRUE(fenced.send_outcome_pending);
+      // The Stop ends the wait; the send has still not returned.
+      EXPECT_EQ(prepared.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    }
+    release.set_value();
+    const auto result = prepared.get();
+    if (send == Send::kSent) {
+      ASSERT_TRUE(result.ok()) << ErrorJson(result.error());
+      EXPECT_EQ(planner.last_request.start_state.positions[0],
+                CoordinatePositionDTO{AngularPositionDTO{1.0}});
+      robot.DiscardSpeculativeMotion(74U);
+    } else {
+      ASSERT_FALSE(result.ok());
+      EXPECT_EQ(result.error().code, kErrorExecutionRejected);
+      EXPECT_TRUE(HasReason(result.error(), send == Send::kFailed
+                                                ? ErrorReason::preparation_source_not_sent
+                                                : ErrorReason::preparation_source_stopping))
+          << ErrorJson(result.error());
+      const auto* details = DetailsOf<link::ErrorDetailsKernelRefusalT>(result.error());
+      ASSERT_NE(details, nullptr);
+      EXPECT_EQ(details->execution_id, std::to_string(first.value()));
+    }
+    if (send != Send::kFailed) backend->complete();
+    // A fenced motion is settled by its Stop's owner, which is not here.
+    if (send != Send::kStopped) {
+      EXPECT_TRUE(robot.wait_for_completion(2'000'000'000));
+    }
+  }
 }
 
 // A source adopted at a blend has no cursor until its first report. B's

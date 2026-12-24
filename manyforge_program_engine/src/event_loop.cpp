@@ -16,6 +16,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -97,6 +98,17 @@ constexpr std::uint64_t kSaturatedTurns = (std::uint64_t{1} << 53U) - 1U;
 [[nodiscard]] std::string_view FactName(const LinkFrame &frame) {
   return frame.l2_fact() != nullptr ? link::EnumNameL2Fact(link::L2Fact::scene_revision)
                                     : link::EnumNameL1Fact(frame.l1_fact_type());
+}
+
+/// A wait's count of ready descriptors. EINTR (the stop signal) ends a wait
+/// like an arrival: none ready. Any other failure is thrown, the engine's
+/// internal error: waiting again would fail at once, without end.
+int Answered(const int count, const char *call) {
+  if (count >= 0)
+    return count;
+  if (errno != EINTR)
+    throw std::system_error(errno, std::generic_category(), call);
+  return 0;
 }
 
 }  // namespace
@@ -465,7 +477,7 @@ void EventLoop::RunUntil(const std::atomic<bool> &stop, LoopProgress &progress,
     std::optional<core::ErrorDTO> failure;
     try {
       Turn();
-      int count = ::epoll_wait(epoll_, ready.data(), kReadyEvents, 0);
+      int count = Answered(::epoll_wait(epoll_, ready.data(), kReadyEvents, 0), "epoll_wait");
       if (count == 0 && !stop.load(std::memory_order_acquire)) {
         // Idle: wait until the earliest deadline (or an arrival).
         progress.in_turn.store(false, std::memory_order_release);
@@ -478,10 +490,13 @@ void EventLoop::RunUntil(const std::atomic<bool> &stop, LoopProgress &progress,
           timeout.tv_nsec = static_cast<long>(remaining % kSecond);
           limit = &timeout;
         }
-        count = ::epoll_pwait2(epoll_, ready.data(), kReadyEvents, limit, nullptr);
+        // ppoll keeps the deadline's nanoseconds on every supported kernel
+        // (epoll_pwait2 needs Linux 5.11); what arrived is read after it.
+        pollfd arrival{epoll_, POLLIN, 0};
+        if (Answered(::ppoll(&arrival, 1U, limit, nullptr), "ppoll") > 0)
+          count = Answered(::epoll_wait(epoll_, ready.data(), kReadyEvents, 0), "epoll_wait");
         progress.in_turn.store(true, std::memory_order_release);
       }
-      // EINTR (the stop signal) ends the wait like an arrival.
       for (int i = 0; i < count; ++i)
         Serve(static_cast<LoopSource *>(ready[static_cast<std::size_t>(i)].data.ptr),
               ready[static_cast<std::size_t>(i)].events);

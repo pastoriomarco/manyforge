@@ -749,6 +749,14 @@ std::optional<core::ProgramCycleStatusDTO> ProgramStatus::KernelCycleStatus() co
   return status;
 }
 
+std::optional<std::uint64_t> ProgramStatus::IdleCycleGeneration() const {
+  const std::lock_guard lock(mutex_);
+  if (state_->cycle == nullptr) return std::nullopt;
+  const link::P2CycleScalarsT &cycle = *state_->cycle->cycle;
+  if (cycle.state != link::ProgramCycleState::idle_after_reset) return std::nullopt;
+  return cycle.cycle_generation;
+}
+
 std::optional<core::ProgramCycleStatusDTO> ProgramStatus::LastActiveCycle() const {
   const std::lock_guard lock(mutex_);
   return state_->last_active_cycle;

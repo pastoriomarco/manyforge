@@ -117,6 +117,14 @@ class StopControlExecutorTestAccess final {
   static void WakeAfterClockAdvance(ResourceAddressedExecutionKernel& kernel) noexcept {
     kernel.stop_control_executor_->WakeForClockAdvanceTest();
   }
+  // The gate as `OperationCommitGuard::release` leaves it for a moment: its
+  // claim is cleared, its mutex still held.
+  static std::shared_ptr<std::mutex> CommitMutex(ResourceAddressedExecutionKernel& kernel,
+                                                 const OperationNumber& id) {
+    std::lock_guard lock(kernel.state_mutex_);
+    auto* operation = kernel.find_active_operation_locked(id);
+    return operation ? operation->commit_mutex : nullptr;
+  }
   static bool SourceOwnsTerminalSlots(ResourceAddressedExecutionKernel& kernel, const OperationNumber& id) {
     std::lock_guard lock(kernel.state_mutex_);
     const auto* source = kernel.find_active_operation_locked(id);

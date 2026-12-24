@@ -504,8 +504,10 @@ void RuntimeCollisionLookaheadSession::arm(
                                ErrorReason::runtime_collision_lookahead_detached));
   if (execution_generation == 0)
     throw ProblemError("execution_generation", ProblemKind::invalid_value);
-  publish_prepared_arm(prepare_arm(execution_id, execution_generation, std::move(trajectory),
-                                   std::move(live_sources)));
+  auto prepared = prepare_arm(execution_id, execution_generation, std::move(trajectory),
+                              std::move(live_sources));
+  prepared.hand_over = false;
+  publish_prepared_arm(std::move(prepared));
 }
 
 void RuntimeCollisionLookaheadSession::publish_prepared_arm(PreparedArm prepared) noexcept {
@@ -525,7 +527,8 @@ void RuntimeCollisionLookaheadSession::publish_prepared_arm(PreparedArm prepared
                   next_arm_generation_++,
                   std::move(prepared.trajectory),
                   std::move(prepared.live_sources),
-                  prepared.window_origin_index};
+                  prepared.window_origin_index,
+                  prepared.hand_over};
   pending_job_.reset();
   indexed_arm_generation_ = 0;
   // A stop/reset revocation can invalidate the permit generation without
@@ -606,6 +609,14 @@ void RuntimeCollisionLookaheadSession::request(
   pending.cursor = progress_publication_->acquire();
   if (pending.cursor.valid && pending.cursor.terminal &&
       pending.cursor.execution_generation == arm_.execution_generation) {
+    return;
+  }
+  // A motion joined at a blend has no cursor until its first report: the
+  // cursor is still its predecessor's and says nothing about it. A cycle
+  // would be refused, and that refusal would close the lookahead for the rest
+  // of the motion, or stop the robot when the first report arrives before the
+  // refusal claims the hazard. The immediate monitor covers these cycles.
+  if (arm_.hand_over && pending.cursor.execution_generation < arm_.execution_generation) {
     return;
   }
   pending.permit_generation = permit_generation;

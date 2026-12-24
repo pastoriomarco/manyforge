@@ -219,6 +219,23 @@ describe('Activate and execute', () => {
     } finally { await mounted.unmount(); }
   });
 
+  it('waits while the Kernel has not accepted the new cell state, then executes once', async () => {
+    api.groupAction.mockResolvedValue({ action: 'accepted' });
+    const pending: RunReadiness = { ...blocked, blocked_reasons: [{ code: 'cell_admission_pending' }] };
+    expect(activationOffered(pending, enabled)).toBe(false);
+    const mounted = await mount(prepared, blocked);
+    try {
+      await mounted.act((value) => value.open());
+      await mounted.act((value) => value.confirm());
+      await mounted.render(enabled, pending);
+      expect(mounted.controller.flow?.phase).toBe('waiting');
+      expect(mounted.execute).not.toHaveBeenCalled();
+      await mounted.render(enabled, ready);
+      expect(mounted.execute).toHaveBeenCalledOnce();
+      expect(mounted.controller.flow).toBeNull();
+    } finally { await mounted.unmount(); }
+  });
+
   it('a failing Enable shows the component and its typed error, and never executes', async () => {
     api.groupAction.mockResolvedValue({ action: 'accepted' });
     const mounted = await mount(prepared, blocked);

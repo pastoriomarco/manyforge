@@ -140,7 +140,8 @@ CanonicalValue ParseArgument(const std::string &text) {
 std::string RunReadinessBinding(const std::string &component_model,
                                 const std::string &cycle,
                                 const std::string &applied_status,
-                                const bool manual_operation_in_progress) {
+                                const bool manual_operation_in_progress,
+                                const bool authoring_allowed) {
   return Invoke([&] {
     const auto cycle_value = ParseArgument(cycle);
     RunReadinessCycle facts = RunCycleUnknown{};
@@ -153,7 +154,7 @@ std::string RunReadinessBinding(const std::string &component_model,
     }
     return RunReadiness(ParseArgument(component_model), facts,
                         ParseArgument(applied_status),
-                        manual_operation_in_progress);
+                        manual_operation_in_progress, authoring_allowed);
   });
 }
 
@@ -1360,6 +1361,7 @@ PYBIND11_MODULE(manyforge_headless_py, module) {
              py::arg("component_model"), py::arg("cycle"),
              py::arg("applied_status"),
              py::arg("manual_operation_in_progress"),
+             py::arg("authoring_allowed"),
              py::call_guard<py::gil_scoped_release>());
   py::class_<manyforge::headless::HistoryService>(module, "HistoryService")
       .def(py::init<const std::string &, const std::string &, const std::string &>(),

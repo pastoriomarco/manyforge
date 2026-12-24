@@ -258,10 +258,16 @@ bool ComponentModelManualOperationResident(const CanonicalValue &component_model
   return resident != nullptr && resident->is_bool() && resident->as_bool();
 }
 
+bool ComponentModelAuthoringAllowed(const CanonicalValue &component_model) {
+  const auto *allowed = Member(component_model, "authoring_allowed");
+  return allowed != nullptr && allowed->is_bool() && allowed->as_bool();
+}
+
 CanonicalValue RunReadiness(const CanonicalValue &model,
                             const RunReadinessCycle &cycle,
                             const CanonicalValue &applied_status,
-                            const bool manual_operation_in_progress) {
+                            const bool manual_operation_in_progress,
+                            const bool authoring_allowed) {
   const auto &states = Rows(model, "component_states", true);
   const auto *latch = Member(model, "cell_latch");
   const auto *latched = latch != nullptr ? Member(*latch, "latched") : nullptr;
@@ -380,6 +386,10 @@ CanonicalValue RunReadiness(const CanonicalValue &model,
     if (facts->state == "running" && !resume_allowed)
       run_reasons.push_back(Reason("program_motion_running"));
   }
+  // The Kernel has not accepted the cell's new state yet (after a Reset, an
+  // Enable or an Apply). Any other reason explains itself.
+  if (run_reasons.empty() && !authoring_allowed)
+    run_reasons.push_back(Reason("cell_admission_pending"));
   const bool can_execute = run_reasons.empty();
   // A rule hold gates only its own scope; the kernel refuses motion in that
   // scope (`rule_holds`), so it doesn't hold every group here.

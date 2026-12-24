@@ -2563,6 +2563,10 @@ void ExecutionKernel::report_dispatch_outcome(PreparedMotionSession& session,
   // does not wait), or this load sees the fence and the waiting Stop gets
   // the report. Both seq_cst.
   session.send_outcome_known.store(true, std::memory_order_seq_cst);
+  // A preparation of the next motion may wait for this outcome. The lock
+  // orders the store with its check, so the wake-up cannot be missed.
+  { std::lock_guard lock(session.mutex); }
+  session.changed.notify_all();
   if (addressed_stop_fence_execution_id_.load(std::memory_order_seq_cst) != exec_id) return;
   try {
     KernelEvent event{KernelEventType::kParticipantDispatchOutcome,
@@ -4967,11 +4971,14 @@ Result<void> ExecutionKernel::PrepareSpeculativeMotion(
   const auto busy = [] {
     return Result<void>::Err(MakeError(kErrorExecutionRejected, ErrorReason::participant_engine_busy));
   };
-  const auto stale = [] {
-    return Result<void>::Err(MakeError(kErrorExecutionRejected, ErrorReason::prepared_execution_stale));
+  // Names the motion this one was to follow, and why it cannot follow it.
+  const auto refused = [&predecessor](const ErrorReason reason) {
+    link::ErrorDetailsKernelRefusalT details;
+    if (predecessor) details.execution_id = std::to_string(*predecessor);
+    return Result<void>::Err(MakeError(kErrorExecutionRejected, reason, std::move(details)));
   };
   if (stop.stop_requested()) return cancelled();
-  if (!id) return stale();
+  if (!id) return refused(ErrorReason::prepared_motion_authority_mismatch);
 
   std::unique_lock lifecycle(lifecycle_mutex_);
   if (scheduler_detach_started_.load())
@@ -4979,30 +4986,20 @@ Result<void> ExecutionKernel::PrepareSpeculativeMotion(
   if (worker_retirement_in_progress_locked()) return busy();
   if (speculative_worker_active_ || speculative_retirement_waiters_) return busy();
   const auto status = sm_.status();
-  std::shared_ptr<const PreparedOperationParticipantDTO> source;
-  std::uint64_t source_generation{};
+  std::shared_ptr<PreparedMotionSession> active;
   if (predecessor) {
-    std::shared_ptr<PreparedMotionSession> active;
     {
       std::lock_guard owner_lock(prepared_motion_session_mutex_);
       if (pending_prepared_motion_session_) return busy();
       active = active_prepared_motion_session_;
     }
-    if (!active || status.execution_id != *predecessor ||
-        status.fact || status.state != ExecutionState::kExecuting ||
-        addressed_stop_fence_execution_id_.load() == *predecessor)
-      return stale();
-    std::lock_guard session_lock(active->mutex);
-    source = active->last_dispatched_participant;
-    source_generation = active->backend_execution_generation;
-    if (!source || active->execution_id != *predecessor ||
-        active->state != ResolvedPreparedMotionExecutionStateDTO::kDispatched ||
-        source->program_run_id != request.binding.program_run_id ||
-        source->resources != request.binding.resources ||
-        source->controllable_component_id != request.binding.controllable_component_id)
-      return stale();
+    if (addressed_stop_fence_execution_id_.load() == *predecessor)
+      return refused(ErrorReason::preparation_source_stopping);
+    if (!active || status.execution_id != *predecessor || status.fact ||
+        status.state != ExecutionState::kExecuting)
+      return refused(ErrorReason::preparation_source_ended);
   } else if (status.state != ExecutionState::kIdle || status.fact) {
-    return stale();
+    return busy();
   }
   auto slot = std::make_shared<SpeculativeMotion>();
   slot->id = id;
@@ -5035,12 +5032,40 @@ Result<void> ExecutionKernel::PrepareSpeculativeMotion(
   } registration{*this, slot};
   std::stop_callback external(stop, [slot] { slot->cancellation.request_stop(); });
   const auto token = slot->cancellation.get_token();
-  if (token.stop_requested()) return cancelled();
-  if (predecessor) {
+  std::shared_ptr<const PreparedOperationParticipantDTO> source;
+  std::uint64_t source_generation{};
+  if (active) {
+    // A motion counts as executing shortly before its goal is sent, so this
+    // request can come first. Wait for the outcome of the send, which the
+    // session worker reports on every path (`report_dispatch_outcome`). No
+    // kernel lock is held here; a Stop, a discard or the next user of the
+    // planner ends the wait through `token`.
+    std::unique_lock session_lock(active->mutex);
+    (void)active->changed.wait(session_lock, token, [&active] {
+      return active->dispatch_gate.load(std::memory_order_acquire) !=
+                 PreparedMotionDispatchGate::kCommitted ||
+             active->send_outcome_known.load(std::memory_order_acquire);
+    });
     const auto now = sm_.status();
-    if (addressed_stop_fence_execution_id_.load() == *predecessor ||
-        (now.fact && now.fact->kind != ParticipantExecutionFactKind::kComputedCompletion))
-      return stale();
+    source = active->last_dispatched_participant;
+    source_generation = active->backend_execution_generation;
+    if (addressed_stop_fence_execution_id_.load() == *predecessor)
+      return refused(ErrorReason::preparation_source_stopping);
+    // Before the token: a failed source also cancels this preparation
+    // (`discard_speculative_successor`), after its fact is recorded.
+    if (now.fact && now.fact->kind != ParticipantExecutionFactKind::kComputedCompletion)
+      return refused(source ? ErrorReason::preparation_source_ended
+                            : ErrorReason::preparation_source_not_sent);
+    if (token.stop_requested()) return cancelled();
+    if (!source || active->state != ResolvedPreparedMotionExecutionStateDTO::kDispatched)
+      return refused(ErrorReason::preparation_source_not_sent);
+    if (active->execution_id != *predecessor ||
+        source->program_run_id != request.binding.program_run_id ||
+        source->resources != request.binding.resources ||
+        source->controllable_component_id != request.binding.controllable_component_id)
+      return refused(ErrorReason::prepared_motion_authority_mismatch);
+  } else if (token.stop_requested()) {
+    return cancelled();
   }
   if (auto error = collision_validation_admission_error()) return Result<void>::Err(std::move(*error));
   auto retained = retain_current_scene_snapshot_lease_inventory(
@@ -5058,7 +5083,8 @@ Result<void> ExecutionKernel::PrepareSpeculativeMotion(
   RobotStateDTO start;
   if (source) {
     const auto* motion = std::get_if<PreparedMotionExecutionDTO>(&source->payload);
-    if (!motion || motion->trajectory.waypoints.empty()) return stale();
+    if (!motion || motion->trajectory.waypoints.empty())
+      return refused(ErrorReason::prepared_motion_authority_mismatch);
     const auto& end = motion->trajectory.waypoints.back();
     start = RobotStateDTO{motion->trajectory.joint_names, end.positions_rad, end.velocities_rad_s};
   } else {

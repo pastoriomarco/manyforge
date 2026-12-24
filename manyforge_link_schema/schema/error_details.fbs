@@ -1531,7 +1531,7 @@ enum ErrorReason : ushort {
   prepared_execution_stale (error_codes: "execution_rejected invalid_request"),
   prepared_goal_not_active (error_codes: "motion_interrupt_backend_stop_failed"),
   prepared_motion_already_dispatched (error_codes: "invalid_state_transition"),
-  prepared_motion_authority_mismatch (error_codes: "invalid_request"),
+  prepared_motion_authority_mismatch (error_codes: "execution_rejected invalid_request"),
   prepared_motion_cancel_failed (error_codes: "internal_error"),
   prepared_motion_cancel_threw (error_codes: "invariant_violation"),
   prepared_motion_cancelled_pre_dispatch (error_codes: "invalid_state_transition"),
@@ -3135,7 +3135,10 @@ enum ErrorReason : ushort {
   occupancy_map_load_refused (error_codes: "occupancy_map_planner_encoding_failed"),
   occupancy_map_update_kept_previous (error_codes: "occupancy_map_planner_encoding_failed"),
   confirm_value_changed (error_codes: "execution_rejected"),
-  motion_replacement_goal_moved (error_codes: "execution_rejected")
+  motion_replacement_goal_moved (error_codes: "execution_rejected"),
+  preparation_source_ended (error_codes: "execution_rejected"),
+  preparation_source_not_sent (error_codes: "execution_rejected"),
+  preparation_source_stopping (error_codes: "execution_rejected")
 }
 
 /// error_details.arms.apply.outcome.

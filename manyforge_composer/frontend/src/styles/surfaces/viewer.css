@@ -475,13 +475,13 @@ svg.viewer-camera-icon {
   --viewer-transport-motion-panel-width: 7.725rem;
   position: absolute;
   z-index: var(--mf-z-dropdown-2);
-  right: 50%;
+  /* Motion in the viewer's bottom left corner, Program in the bottom right. */
+  right: var(--mf-surface-overlay-inset);
   bottom: var(--mf-surface-overlay-inset);
+  left: var(--mf-surface-overlay-inset);
   display: grid;
-  width: min(58rem, calc(100% - 2 * var(--mf-surface-overlay-inset)));
-  max-width: calc(100% - 2 * var(--mf-surface-overlay-inset));
   grid-template-columns:
-    var(--viewer-transport-motion-panel-width)
+    minmax(0, var(--viewer-transport-motion-panel-width))
     minmax(0, 1fr)
     var(--viewer-transport-column-width);
   /* One row: an empty second row would still add its gap under the panels. */
@@ -491,7 +491,6 @@ svg.viewer-camera-icon {
   row-gap: 0.35rem;
   padding: 0;
   overflow: visible;
-  transform: translateX(50%);
   white-space: nowrap;
   /* Only the actual control panels are hit targets. The flexible center gap
     stays transparent so viewer drag gestures reach the 3D canvas. */
@@ -554,12 +553,7 @@ svg.viewer-camera-icon {
   display: grid;
   width: var(--viewer-transport-motion-panel-width);
   min-width: 0;
-  max-width:
-    calc(
-    min(58rem, 100vw - 1.2rem)
-    - var(--viewer-transport-column-width)
-    - 2.5rem
-    );
+  max-width: 100%;
   grid-template-rows: 1.2rem minmax(0, 1fr);
   gap: 0.25rem;
   padding: 0.3rem;

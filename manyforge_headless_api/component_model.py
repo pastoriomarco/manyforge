@@ -366,6 +366,7 @@ RUN_REFUSAL_CODES: frozenset[str] = frozenset(
         "program_motion_running",
         "manual_operation_in_progress",
         "program_not_executable",
+        "cell_admission_pending",
         "execution_host_internal_fault",
         "program_scene_preparation_failed",
         "program_cycle_reset_required",
@@ -444,6 +445,7 @@ def run_readiness(
     cycle: RunCycleFacts | CycleUnknown,
     *,
     manual_operation_in_progress: bool,
+    authoring_allowed: bool,
     program_status: Mapping[str, Any] | None = None,
 ) -> RunReadiness:
     """Execute/Resume readiness through the one C++ rule the Manager also
@@ -452,7 +454,9 @@ def run_readiness(
     ``cycle`` is the Program runner's cycle facts: supplied by the runner when
     it asks, otherwise taken from the held Program control state (or why
     they are unknown); ``program_status`` the applied-Program status (None:
-    unknown)."""
+    unknown). ``authoring_allowed`` is the Kernel's cell admission: while it
+    is False and nothing else blocks Execute, the one reason is
+    ``cell_admission_pending``; Resume does not depend on it."""
 
     from .native import native_rule
 
@@ -470,6 +474,7 @@ def run_readiness(
         {"unknown": cycle.code} if isinstance(cycle, CycleUnknown) else dict(cycle),
         program_status,
         manual_operation_in_progress,
+        authoring_allowed,
     ))
 
 

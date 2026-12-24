@@ -124,12 +124,25 @@ class PerceptionMockProviderAction : public ::testing::Test {
   /// Whether the cell TF has the camera (OD-471 M): the camera's optical
   /// frame 1 m above the cell origin, looking down (180° about x).
   virtual bool PublishCamera() const { return true; }
+  virtual std::chrono::nanoseconds CameraWait() const { return 10s; }
+
+  void SendCamera() {
+    camera_frames_ = std::make_shared<tf2_ros::StaticTransformBroadcaster>(client_node_);
+    geometry_msgs::msg::TransformStamped camera;
+    camera.header.stamp = client_node_->now();
+    camera.header.frame_id = "cell";
+    camera.child_frame_id = "camera_optical";
+    camera.transform.translation.z = 1.0;
+    camera.transform.rotation.x = 1.0;
+    camera.transform.rotation.w = 0.0;
+    camera_frames_->sendTransform(camera);
+  }
 
   void SetUp() override {
     auto reader = std::make_unique<FakeSceneReader>();
     reader_ = reader.get();
     provider_ = std::make_shared<MockProviderNode>(
-        rclcpp::NodeOptions(), NodeSettings{"bin", "cell", ThreeParts(PoseTimeNs())},
+        rclcpp::NodeOptions(), NodeSettings{"bin", "cell", ThreeParts(PoseTimeNs()), CameraWait()},
         std::move(reader));
     client_node_ = std::make_shared<rclcpp::Node>("perception_mock_test_client");
     client_ = rclcpp_action::create_client<Action>(client_node_, "estimate_instances");
@@ -143,17 +156,7 @@ class PerceptionMockProviderAction : public ::testing::Test {
         });
     executor_.add_node(provider_);
     executor_.add_node(client_node_);
-    if (PublishCamera()) {
-      camera_frames_ = std::make_shared<tf2_ros::StaticTransformBroadcaster>(client_node_);
-      geometry_msgs::msg::TransformStamped camera;
-      camera.header.stamp = client_node_->now();
-      camera.header.frame_id = "cell";
-      camera.child_frame_id = "camera_optical";
-      camera.transform.translation.z = 1.0;
-      camera.transform.rotation.x = 1.0;
-      camera.transform.rotation.w = 0.0;
-      camera_frames_->sendTransform(camera);
-    }
+    if (PublishCamera()) SendCamera();
     spinner_ = std::thread([this] { executor_.spin(); });
     // cancel() before spin() has started is overwritten by spin().
     while (!executor_.is_spinning()) std::this_thread::yield();
@@ -186,21 +189,6 @@ class PerceptionMockProviderAction : public ::testing::Test {
     message.data = enabled;
     enabled_->publish(message);
     ASSERT_TRUE(WaitAccepting(enabled));
-    if (enabled && PublishCamera()) ASSERT_TRUE(WaitCameraFrame());
-  }
-
-  /// Until the provider's TF has the camera: a probe goal of another model
-  /// fails `camera_frame_unavailable` before, `model_mismatch` after, and
-  /// changes nothing (observation 1 has no earlier rows to read).
-  bool WaitCameraFrame() {
-    auto probe = MakeGoal(1U);
-    probe.model_id = "probe";
-    const auto deadline = std::chrono::steady_clock::now() + 10s;
-    while (std::chrono::steady_clock::now() < deadline) {
-      if (Observe(probe).result.reason == Action::Result::REASON_MODEL_MISMATCH) return true;
-      std::this_thread::sleep_for(10ms);
-    }
-    return false;
   }
 
   static Action::Goal MakeGoal(const std::uint64_t observation) {
@@ -515,10 +503,11 @@ TEST_F(PerceptionMockProviderPoseTime, ACancelEndsAPoseTimeAtOnce) {
 }
 
 // OD-471 M: no `optical ← cell` in the TF (no camera frames published): the
-// goal fails at once, before any scene read, and no wait is left behind.
+// goal fails once its wait ends, before any scene read.
 class PerceptionMockProviderNoCamera : public PerceptionMockProviderAction {
  protected:
   bool PublishCamera() const override { return false; }
+  std::chrono::nanoseconds CameraWait() const override { return 200ms; }
 };
 
 TEST_F(PerceptionMockProviderNoCamera, AMissingCameraFrameFailsTheJob) {
@@ -533,6 +522,32 @@ TEST_F(PerceptionMockProviderNoCamera, AMissingCameraFrameFailsTheJob) {
   const auto next = SendGoal(MakeGoal(2U));
   ASSERT_NE(next, nullptr);
   EXPECT_EQ(ResultOf(next).result.reason, Action::Result::REASON_CAMERA_FRAME_UNAVAILABLE);
+}
+
+// A goal right after the start can come before the camera's transform: it
+// waits for it and is served; a cancel ends that wait.
+class PerceptionMockProviderLateCamera : public PerceptionMockProviderNoCamera {
+ protected:
+  std::chrono::nanoseconds CameraWait() const override { return 60s; }
+};
+
+TEST_F(PerceptionMockProviderLateCamera, AGoalWaitsForTheCamerasFirstTransform) {
+  SetEnabled(true);
+  const auto cancelled = SendGoal(MakeGoal(1U));
+  ASSERT_NE(cancelled, nullptr);
+  ASSERT_EQ(client_->async_cancel_goal(cancelled).wait_for(10s), std::future_status::ready);
+  EXPECT_EQ(ResultOf(cancelled).code, rclcpp_action::ResultCode::CANCELED);
+
+  const auto waiting = SendGoal(MakeGoal(1U));
+  ASSERT_NE(waiting, nullptr);
+  auto result = client_->async_get_result(waiting);
+  EXPECT_EQ(result.wait_for(100ms), std::future_status::timeout);
+  SendCamera();
+  ASSERT_EQ(result.wait_for(10s), std::future_status::ready);
+  const auto answer = result.get();
+  EXPECT_EQ(answer.code, rclcpp_action::ResultCode::SUCCEEDED);
+  EXPECT_EQ(answer.result->outcome, Action::Result::COMPLETE);
+  EXPECT_EQ(answer.result->instances.size(), 3U);
 }
 
 // OD-477: a configuration that does not decode is reported on the status echo

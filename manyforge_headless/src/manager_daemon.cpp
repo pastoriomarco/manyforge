@@ -4252,7 +4252,8 @@ public:
     // run-start worker (which read the P2 state) have stopped, and the
     // engine's exit ends every relayed exchange.
     detail::ManagerRunRelay run_relay(config_.manager_run_root, kRunRelayConnectLimit,
-                                      application_start_text_, &engine_silence_);
+                                      application_start_text_, &engine_silence_,
+                                      [this] { WakeManagerLiveness(); });
     run_relay.Start();
     program_link_ = &run_relay;
     program_state_ = &run_relay.status();
@@ -6491,6 +6492,17 @@ private:
     if (wake) {
       manager_liveness_lane_condition_.notify_one();
     }
+  }
+
+  /// The Program cycle became idle (the run relay's thread): the liveness
+  /// lanes give it to the Kernel now, not at the next heartbeat, so the cell
+  /// admission opens as soon as the Reset is done.
+  void WakeManagerLiveness() {
+    {
+      std::lock_guard lock(manager_liveness_lane_mutex_);
+      ++manager_liveness_wake_generation_;
+    }
+    manager_liveness_lane_condition_.notify_one();
   }
 
   void TrySubmitFailClosedReadiness() noexcept {
@@ -10350,7 +10362,10 @@ private:
     }
     // Audit R5: the manual-operation fact comes with the component model
     // (component lane); nothing waits behind the host's ordinary lane.
-    return RunReadiness(model, cycle, status, ComponentModelManualOperationResident(model));
+    // The engine's own question (its cycle facts) leaves the admission to the
+    // run's claim, which the Kernel decides.
+    return RunReadiness(model, cycle, status, ComponentModelManualOperationResident(model),
+                        run_cycle.has_value() || ComponentModelAuthoringAllowed(model));
   }
 
   /// One run-start read, with the calling thread's own reader: the

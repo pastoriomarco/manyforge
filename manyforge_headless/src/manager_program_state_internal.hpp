@@ -147,6 +147,9 @@ class ProgramStatus final {
   /// std::runtime_error for a status the Kernel would refuse (as
   /// RequiredProgramCycleStatus did).
   [[nodiscard]] std::optional<core::ProgramCycleStatusDTO> KernelCycleStatus() const;
+  /// The held cycle's generation while it is `idle_after_reset`; none in any
+  /// other state and while no state is held.
+  [[nodiscard]] std::optional<std::uint64_t> IdleCycleGeneration() const;
   /// The claimed run's last starting, running or stopping cycle: the run a
   /// Runner loss is attributed to when no heartbeat has seen it yet. Kept
   /// after the run's end and after `Lose`; none once a Reset or another cycle

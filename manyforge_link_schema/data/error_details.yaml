@@ -3121,6 +3121,9 @@ reasons:
 - occupancy_map_update_kept_previous
 - confirm_value_changed
 - motion_replacement_goal_moved
+- preparation_source_ended
+- preparation_source_not_sent
+- preparation_source_stopping
 codes:
   automatic_goal_cancel_not_sent:
     arm: host_event
@@ -4615,6 +4618,10 @@ codes:
     producers:
     - manyforge_core/include/manyforge_core/ports/ikernel_cell_admission_port.hpp:36
     note: members are scanner floors (u)
+  cell_admission_pending:
+    producers:
+    - manyforge_headless/src/run_readiness.cpp:392
+    note: fam READY; run-readiness reason (ReadinessReason, non-error status)
   cell_admission_request_failed:
     arm: validation_problem
     members:
@@ -7827,6 +7834,7 @@ codes:
     - prepared_execution_not_quiescent
     - prepared_execution_not_retired
     - prepared_execution_stale
+    - prepared_motion_authority_mismatch
     - prepared_motion_collision_rules_mismatch
     - prepared_motion_control_path_missing
     - prepared_motion_diagnostics_missing
@@ -8034,6 +8042,9 @@ codes:
     - goal_reservation_fenced
     - confirm_value_changed
     - motion_replacement_goal_moved
+    - preparation_source_ended
+    - preparation_source_not_sent
+    - preparation_source_stopping
     - replacement_keys_not_current
     - cancel_key_not_current
     - goal_already_ended

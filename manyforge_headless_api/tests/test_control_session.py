@@ -39,6 +39,7 @@ from manyforge_headless_api.control_state import (
     _shell_key,
     build_control_projection,
 )
+from manyforge_headless_api.component_model import parse_component_model
 from manyforge_headless_api.component_overview import ComponentOverviewFacts
 from manyforge_headless_api.error_codes import ERROR_TEXT
 from manyforge_headless_api.execution_control import ExecutionControlIngress
@@ -364,7 +365,7 @@ def _shell_for_cycle(cycle: dict[str, Any]) -> dict[str, Any]:
         "generation": 7,
         "state_revision": 11,
     }
-    authoring = {"admission_generation": 13}
+    authoring = {"admission_generation": 13, "authoring_allowed": True}
     return {
         "runtime": runtime,
         "alarms": alarms,
@@ -403,7 +404,14 @@ def _facts_for_cycle(cycle: dict[str, Any]) -> ComponentOverviewFacts:
 
 def test_event_pump_reopens_admission_for_existing_session_without_events() -> None:
     async def exercise() -> None:
-        admission = {"admission_generation": 29, "allowed": False}
+        admission = {"admission_generation": 29, "authoring_allowed": False}
+        # Nothing in the cell blocks and no run: only the admission decides Execute.
+        model = parse_component_model({
+            "component_states": [],
+            "cell_latch": {"latched": False, "causes": []},
+            "signal_samples": [],
+            "rule_holds": [],
+        })
         identity_reads: list[None] = []
         ingested: list[dict[str, Any]] = []
         loop = asyncio.get_running_loop()
@@ -433,7 +441,9 @@ def test_event_pump_reopens_admission_for_existing_session_without_events() -> N
             if identity_reads and admission["admission_generation"] == 29:
                 loop.call_soon_threadsafe(baseline_observed.set)
             return replace(
-                _facts_for_cycle(program_cycle), authoring_admission=dict(admission)
+                _facts_for_cycle(program_cycle),
+                authoring_admission=dict(admission),
+                component_model=model,
             )
 
         ingress = _ingress([])
@@ -463,15 +473,24 @@ def test_event_pump_reopens_admission_for_existing_session_without_events() -> N
             await asyncio.wait_for(subscription.wake.wait(), 1)
             previous = source.take(subscription)
             assert previous.shell["authoring_admission"] == admission
+            closed = previous.shell["run_readiness"]
+            assert closed["can_execute"] is False
+            assert [row["code"] for row in closed["blocked_reasons"]] == [
+                "cell_admission_pending"]
             pump.start()
             await asyncio.wait_for(baseline_observed.wait(), 1)
             # Reset has finished; only the Kernel admission generation advances.
-            admission = {"admission_generation": 30, "allowed": True}
+            admission = {"admission_generation": 30, "authoring_allowed": True}
             await asyncio.wait_for(subscription.wake.wait(), 1)
             current = source.take(subscription)
             session = ExecutionControlSession(object(), source, ingress)
             delta = session._delta_message(current, previous)  # noqa: SLF001
             assert delta.shell["authoring_admission"] == admission
+            # The admission alone published readiness again.
+            assert delta.shell["run_readiness"] == {
+                "can_execute": True, "can_resume": False, "motion_clear": True,
+                "blocked_reasons": []}
+            assert not {"component_state", "cell_latch", "io_signals"} & delta.shell.keys()
             assert current.shell["program_cycle"] == previous.shell["program_cycle"]
             assert identity_reads == [None]  # no reconnect
             assert ingested == []
@@ -2646,7 +2665,7 @@ def test_settled_motion_publishes_rest_pose_that_samples_alone_do_not() -> None:
 def test_cold_reduction_refreshes_only_reset_robot_position_from_direct_read() -> None:
     async def exercise() -> None:
         mode = "initial"
-        admission = {"admission_generation": 29, "allowed": False}
+        admission = {"admission_generation": 29, "authoring_allowed": False}
         available = {"available": True, "reason": None}
 
         def read(**_kwargs) -> dict[str, Any]:
@@ -2691,7 +2710,7 @@ def test_cold_reduction_refreshes_only_reset_robot_position_from_direct_read() -
 
             # A read of another control revision is foreign: nothing is taken.
             mode = "foreign"
-            admission = {"admission_generation": 30, "allowed": True}
+            admission = {"admission_generation": 30, "authoring_allowed": True}
             frame = await cold()
             assert frame.shell["authoring_admission"] == admission
             assert frame.shell["program_cycle"] == cached
@@ -2703,7 +2722,7 @@ def test_cold_reduction_refreshes_only_reset_robot_position_from_direct_read() -
 
             # A failed direct read keeps the cached value; cold still publishes.
             mode = "fail"
-            admission = {"admission_generation": 31, "allowed": False}
+            admission = {"admission_generation": 31, "authoring_allowed": False}
             frame = await cold()
             assert frame.shell["authoring_admission"] == admission
             assert frame.shell["program_cycle"] == cycle

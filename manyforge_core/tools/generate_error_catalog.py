@@ -129,6 +129,7 @@ RUN_REFUSAL_CODES = frozenset(
         "program_motion_running",
         "manual_operation_in_progress",
         "program_not_executable",
+        "cell_admission_pending",
         "execution_host_internal_fault",
         "program_scene_preparation_failed",
         "program_cycle_reset_required",

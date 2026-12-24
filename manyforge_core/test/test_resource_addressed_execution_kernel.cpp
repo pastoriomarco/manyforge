@@ -23444,12 +23444,13 @@ OperationIntentDTO takeover_intent(std::size_t node, std::string request) {
 TEST(ResourceAddressedExecutionKernelTest, BlendAcceptanceOrdersStopAndDoesNotPreemptTheSource) {
   enum class Race { kDisarm, kValueChanged, kScale, kStopFirst, kPendingStop, kReject, kRejectDiscard,
                     kRejectCompletedSource, kUnknown, kAcceptFirst, kAcceptBeforeStopAll,
-                    kCommit, kD9First, kD9PendingAccept, kD9PendingReject,
+                    kCommit, kCommitGateReleasing, kD9First, kD9PendingAccept, kD9PendingReject,
                     kD9PendingAcceptReversed, kD9PendingRejectReversed, kD9After };
   for (const auto race : {Race::kDisarm, Race::kValueChanged, Race::kScale, Race::kStopFirst,
                           Race::kPendingStop, Race::kReject, Race::kRejectDiscard,
                           Race::kRejectCompletedSource, Race::kUnknown, Race::kAcceptFirst,
-                          Race::kAcceptBeforeStopAll, Race::kCommit, Race::kD9First, Race::kD9PendingAccept,
+                          Race::kAcceptBeforeStopAll, Race::kCommit,
+                          Race::kCommitGateReleasing, Race::kD9First, Race::kD9PendingAccept,
                           Race::kD9PendingReject, Race::kD9PendingAcceptReversed,
                           Race::kD9PendingRejectReversed, Race::kD9After}) {
     SCOPED_TRACE(static_cast<int>(race));
@@ -23722,6 +23723,35 @@ TEST(ResourceAddressedExecutionKernelTest, BlendAcceptanceOrdersStopAndDoesNotPr
         engine.replacement_snapshot->execution_id, 0, {}, {}, std::nullopt,
         {{"phase", "replacement_preparation"}}});
     EXPECT_EQ(engine.replacement_owner_commits, 0);
+    if (race == Race::kCommitGateReleasing) {
+      // Another thread is between the two steps of releasing A's commit gate
+      // while the hand-over completes A and tries to retire it. A must not
+      // stay resident: a Reset waits for it (live: "resetting" without end).
+      const auto gate = StopControlExecutorTestAccess::CommitMutex(*kernel, source);
+      ASSERT_TRUE(gate);
+      std::promise<void> held;
+      std::promise<void> release;
+      std::thread releasing([&] {
+        std::lock_guard lock(*gate);
+        held.set_value();
+        release.get_future().wait();
+      });
+      held.get_future().wait();
+      engine.deliver_event(KernelEvent{KernelEventType::kParticipantPrepared,
+          engine.replacement_snapshot->execution_id, 0, {}, {}, std::nullopt,
+          {{"phase", "replacement_commit_safe_point"}}});
+      EXPECT_EQ(kernel->blend_disposition(successor, token), BlendDisposition::kCommitted);
+      const auto seen = reconcile_wake().Generation();
+      EXPECT_TRUE(kernel->reconcile_subordinate_state().ok());
+      EXPECT_EQ(kernel->get_resident_operations(ProgramRunNumber(1U)).size(), 2U);
+      // The refused try asks for the pass that retires it.
+      EXPECT_NE(reconcile_wake().Generation(), seen);
+      release.set_value();
+      releasing.join();
+      EXPECT_TRUE(kernel->reconcile_subordinate_state().ok());
+      EXPECT_EQ(kernel->get_resident_operations(ProgramRunNumber(1U)).size(), 1U);
+      continue;
+    }
     engine.deliver_event(KernelEvent{KernelEventType::kParticipantPrepared,
         engine.replacement_snapshot->execution_id, 0, {}, {}, std::nullopt,
         {{"phase", "replacement_commit_safe_point"}}});

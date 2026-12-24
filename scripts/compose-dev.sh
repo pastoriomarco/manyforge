@@ -60,8 +60,16 @@ require_helper_image() {
   helper_image_id=$(docker image inspect -f '{{.Id}}' "$image" 2>/dev/null) || {
     echo "ManyForge image is unavailable locally: $image" >&2
     echo "Pull it first with: docker pull $image" >&2
+    [[ "$display_name" != ManyForge ]] ||
+      echo "or name the image that ran: MANYFORGE_IMAGE=<image reference> ./manyforge ..." >&2
     return 69
   }
+}
+
+# The helpers of an existing container run in its own image: `run <reference>`
+# starts another image than the default one, which may not be here.
+use_container_image() {
+  helper_image_id=$(docker inspect -f '{{.Image}}' "$container_ref" 2>/dev/null) || helper_image_id=
 }
 
 # Run scripts.lib.launcher_helper inside one isolated throwaway container
@@ -1109,6 +1117,7 @@ case "$command" in
     fi
     (($# == 0)) || { usage; exit 64; }
     if docker inspect "$container_ref" >/dev/null 2>&1; then
+      use_container_image
       stop_with_evidence
     elif [[ "$keep_evidence" == true || "$operator_mode" == true ]]; then
       echo "Cannot preserve evidence: the $display_name container does not exist." >&2
@@ -1171,6 +1180,7 @@ case "$command" in
       collect_mounts+=(-v "$out_dir:$out_dir" -e "TMPDIR=$out_dir")
       [[ -n "$collect_out" ]] || collect_mounts+=(-w "$out_dir")
     fi
+    use_container_image
     run_helper_container "${collect_mounts[@]}" -- collect "$runtime_root" "${collect_args[@]}"
     ;;
   *) usage; exit 64 ;;

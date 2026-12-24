@@ -372,6 +372,7 @@ catalog_unreadable	Node catalog unreadable	The node catalog of the capture could
 cell_admission_liveness_publication_unsupported	Manager liveness report not supported	An internal check failed: the motion controller does not accept Manager liveness reports on this path. Collect the logs and report it.		code
 cell_admission_operator_alarm_attention_unsupported	Alarm acknowledgement report not supported	An internal check failed: the motion controller does not accept operator alarm reports on this path. Collect the logs and report it.		code
 cell_admission_owner_unconfigured	Cell admission not configured	The cell admission service is not set up in this ManyForge process. Check that ManyForge started completely.		reason
+cell_admission_pending	Cell not ready for a run yet	The cell is still taking over its last change, for example a Reset or an Apply, and does not accept a new run yet. Wait a moment, then Execute.		code
 cell_admission_request_failed	Cell request failed	An internal check failed: a request to the cell failed or could not be delivered. Collect the logs and report it.		code
 cell_admission_response_oversized	Cell response too large	An internal check failed: a response from the cell exceeds the transport size limit. Collect the logs and report it.		code
 cell_capability_missing	Required cell capability not offered	The Program needs a cell capability that the active Deployment does not offer. Add a component that offers it to the Deployment and Apply.		code
@@ -3108,6 +3109,9 @@ predecessor_snapshot_changed	Component state changed during Apply	The component 
 predecessor_snapshot_invalid	Current component state invalid	An internal check failed: the recorded state of the current component is not valid. Collect the logs and report it.	0.5.0	code
 predecessor_snapshot_missing	Component state appeared unexpectedly	An internal check failed: a component state exists where the Apply expected none. Collect the logs and report it.	0.5.0	code
 preempted	Detection preempted	The perception provider stopped the job because a newer request replaced it.		reason
+preparation_source_ended	Previous motion already ended	The next motion could not be prepared because the motion before it had already ended. The next motion is planned when it starts, without a blend.		reason
+preparation_source_not_sent	Previous motion was not sent	The next motion could not be prepared because the motion before it was not sent to the robot controller. Check the error of that motion.		reason
+preparation_source_stopping	Previous motion is being stopped	The next motion could not be prepared because the motion before it is being stopped. No action is needed.		reason
 prepare_participant_result_identity_invalid	Preparation result identity invalid	An internal check failed: a component's preparation result does not match the operation it was prepared for. Collect the logs and report it.		code
 prepare_participant_result_presence_invalid	Preparation result incomplete	An internal check failed: a component's successful preparation result lacks its prepared contract or carries an error. Collect the logs and report it.		code
 prepare_participant_result_state_invalid	Preparation result state invalid	An internal check failed: a component's preparation result has an invalid state. Collect the logs and report it.		code

@@ -177,6 +177,13 @@ describe('Execute blocked row (OD-588)', () => {
     expect(executeBlockedReasons(null)).toEqual([]);
   });
 
+  it('lists nothing while only the Kernel admission of the new cell state is pending', () => {
+    expect(executeBlockedReasons({ ...live, blocked_reasons: [
+      { code: 'cell_admission_pending' },
+      { code: 'rule_holds', rule_id: 'door' },
+    ] })).toEqual([]);
+  });
+
   it('shows the count and the leading reason collapsed, in the warning style', () => {
     const lines = executeBlockedReasons(live).map(blockedReasonText);
     const markup = renderToStaticMarkup(<ExecuteBlockedRow reasons={lines} />);

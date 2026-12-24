@@ -21,6 +21,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -195,8 +196,10 @@ class FakeEngine final {
   }
 
   /// A cycle-only delta; returns its bytes.
-  std::string SendDelta(const std::uint64_t sequence, const std::uint64_t generation) {
+  std::string SendDelta(const std::uint64_t sequence, const std::uint64_t generation,
+                        const link::ProgramCycleState state = link::ProgramCycleState::idle_after_reset) {
     const link::P2ProgramCycleT cycle = Cycle(generation);
+    cycle.cycle->state = state;
     FlatBufferBuilder fbb;
     const auto scalars = link::P2CycleScalars::Pack(fbb, cycle.cycle.get());
     link::P2DeltaBuilder delta(fbb);
@@ -540,6 +543,35 @@ TEST(ManagerRunRelay, AStatusSubscriberGetsTheSnapshotThenTheDeltasUnchanged) {
   const auto &reply = ReplyOf(cycle.reply);
   EXPECT_EQ(reply.status_sequence(), 2U);
   EXPECT_EQ(reply.value_as_program_cycle()->cycle()->cycle_generation(), 8U);
+  relay.Close();
+}
+
+// The Manager gives the Kernel an idle cycle at once: the relay reports each
+// new idle cycle, once.
+TEST(ManagerRunRelay, ReportsTheCycleEachTimeItBecomesIdle) {
+  const TemporaryRoot root;
+  FakeEngine engine(root.path());
+  std::atomic<int> idle{0};
+  ManagerRunRelay relay(root.path(), 2000ms, std::string(kManagerStart), nullptr, [&idle] { ++idle; });
+  relay.Start();
+  const auto subscription = HeadlessLink(root.path()).SubscribeStatus(HeadlessStatusHello());
+  engine.Open(7U);
+  ASSERT_TRUE(subscription->Next(10s).has_value());
+  ASSERT_TRUE(subscription->Next(10s).has_value());
+  // A delta is relayed after it was applied and reported.
+  const auto after = [&](const std::uint64_t sequence, const link::ProgramCycleState state,
+                         const std::uint64_t generation = 7U) {
+    const std::string delta = engine.SendDelta(sequence, generation, state);
+    EXPECT_EQ(subscription->Next(10s), std::optional<std::string>(delta));
+    return idle.load();
+  };
+  EXPECT_EQ(idle.load(), 1);  // the snapshot
+  EXPECT_EQ(after(2U, link::ProgramCycleState::idle_after_reset), 1);
+  EXPECT_EQ(after(3U, link::ProgramCycleState::running), 1);
+  EXPECT_EQ(after(4U, link::ProgramCycleState::resetting), 1);
+  EXPECT_EQ(after(5U, link::ProgramCycleState::idle_after_reset, 8U), 2);
+  // A Reset of the stored values alone never leaves idle.
+  EXPECT_EQ(after(6U, link::ProgramCycleState::idle_after_reset, 9U), 3);
   relay.Close();
 }
 

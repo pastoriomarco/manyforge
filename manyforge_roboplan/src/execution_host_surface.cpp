@@ -3463,7 +3463,8 @@ ReplyOutcome ExecutionCommandSurface::ReadComponentModelResponse(
             link::CreateReadComponentModelReply(fbb, model.cell_latch, model.component_states, model.rule_holds,
                                                 model.execution_blocks, model.required_signal_ids,
                                                 model.program_motion_component_ids, model.signal_samples,
-                                                manual_operation_resident));
+                                                manual_operation_resident,
+                                                addressed_kernel.GetAuthoringAdmission().authoring_allowed));
 }
 
 namespace {

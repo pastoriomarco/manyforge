@@ -444,7 +444,7 @@ def _component_model_events(facts: ComponentOverviewFacts) -> dict[str, Any]:
 
     Values are the complete current values (all components, all signals);
     while the host's model can't be read each is null ("unavailable"), never
-    the last values.
+    the last values. Readiness uses the admission this same shell publishes.
     """
 
     model = facts.component_model
@@ -461,6 +461,9 @@ def _component_model_events(facts: ComponentOverviewFacts) -> dict[str, Any]:
                 program_status=facts.applied_program_status,
                 manual_operation_in_progress=manual_operation_resident(
                     facts.execution_control_response
+                ),
+                authoring_allowed=(
+                    facts.authoring_admission.get("authoring_allowed") is True
                 ),
             )
         ),

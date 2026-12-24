@@ -328,6 +328,9 @@ table ReadComponentModelReply {
   /// waiting for the composition. Run readiness reads it here, off the
   /// ordinary lane (Manager audit R5).
   manual_operation_resident:bool;
+  /// The Kernel's cell admission accepts a new claim (`authoring_allowed` of
+  /// the `cell` fact): run readiness offers Execute only then.
+  authoring_allowed:bool;
 }
 
 // ===========================================================================

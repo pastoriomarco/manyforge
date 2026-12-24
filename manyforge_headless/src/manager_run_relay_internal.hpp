@@ -82,6 +82,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <stop_token>
@@ -184,16 +185,20 @@ enum class Sent : std::uint8_t { kDone, kBlocked, kFailed };
 class ManagerRunRelay final {
  public:
   /// `application_start_id`: the Manager's (its Hellos). `gate`: a silent
-  /// engine's refusals (OD-418), or null. Throws
+  /// engine's refusals (OD-418), or null. `cycle_idle`: called on the relay's
+  /// thread when a cycle becomes `idle_after_reset`; it must not block.
+  /// Throws
   /// GatewayError(program_runner_unavailable) for an absent or unsafe root.
   ManagerRunRelay(const std::filesystem::path &run_root, const std::chrono::milliseconds connect_limit,
-                  std::string application_start_id, RelayGate *gate = nullptr)
+                  std::string application_start_id, RelayGate *gate = nullptr,
+                  std::function<void()> cycle_idle = {})
       : root_(run_root, std::string(core::error_codes::kProgramRunnerUnavailable)),
         connect_limit_(connect_limit),
         start_id_(std::move(application_start_id)),
         m1_hello_(EncodeP1ReplyHello(start_id_)),
         m2_hello_(EncodeP2Hello(start_id_)),
         gate_(gate),
+        cycle_idle_(std::move(cycle_idle)),
         wake_(relay::NewWake()) {}
 
   ~ManagerRunRelay() { Close(); }
@@ -496,6 +501,9 @@ class ManagerRunRelay final {
       Violation(fd, EncodeP2Error(error), error);
       return false;
     }
+    const auto idle = status_.IdleCycleGeneration();
+    if (idle && idle != idle_generation_ && cycle_idle_) cycle_idle_();
+    idle_generation_ = idle;
     if (frame->message_type() == link::P2Message::snapshot) {
       MaybeOpen();
       return true;
@@ -988,6 +996,10 @@ class ManagerRunRelay final {
   const std::string m1_hello_;
   const std::string m2_hello_;
   RelayGate *const gate_;
+  const std::function<void()> cycle_idle_;
+  /// The idle cycle last reported (this thread only). A Reset of the stored
+  /// values alone starts a new cycle without leaving idle.
+  std::optional<std::uint64_t> idle_generation_;
   ProgramStatus status_;
   private_stream::Fd wake_;
   /// Another thread's (or the loop's own) need for the link.

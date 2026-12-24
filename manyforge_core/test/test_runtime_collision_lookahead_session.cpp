@@ -1623,6 +1623,77 @@ TEST(RuntimeCollisionLookaheadSessionTest, PreparingReplacementArmDoesNotReplace
   EXPECT_EQ(session.status().execution_id, 8U);
 }
 
+// A motion joined at a blend has no cursor until its first report. The checks
+// requested before it start no cycle, stop nothing and leave the lookahead
+// open: the motion is checked ahead from its first report on.
+TEST(RuntimeCollisionLookaheadSessionTest, AJoinedMotionIsCheckedAheadFromItsFirstReport) {
+  FakeClock clock;
+  clock.set(1'000'000'000);
+  ManualScheduler scheduler;
+  TestPublisher publisher;
+  publisher.bundle = make_bundle(42);
+  ExecutionProgressPublication progress(ExecutionProgressSourceKind::kBackendCommanded,
+                                        ExecutionProgressAuthorityProfile::kCommandedSimulation,
+                                        "isaac", 0);
+  auto engine = std::make_shared<TestLookaheadEngine>("lookahead-joined");
+  ResultSink sink;
+  std::atomic<int> refused{0};
+  std::atomic<int> stops{0};
+  RuntimeCollisionLookaheadSession::Config config;
+  config.workers = 1;
+  RuntimeCollisionLookaheadSession session(
+      config, clock, scheduler, publisher, progress, {engine},
+      [&sink](const RuntimeCollisionLookaheadSession*, RuntimeCollisionLookaheadResult result) {
+        sink.push(std::move(result));
+      },
+      // As the Kernel: only a claim on the motion's own progress stops it.
+      [&](const RuntimeCollisionLookaheadSession*, RuntimeCollisionLookaheadResult& result) {
+        ++refused;
+        if (progress.claim_hazard_authority(result.execution_generation) !=
+            ExecutionProgressHazardClaimResult::kClaimed)
+          return RuntimeCollisionLookaheadAuthorityDisposition::kStale;
+        ++stops;
+        return RuntimeCollisionLookaheadAuthorityDisposition::kAccepted;
+      });
+  const auto curve = std::make_shared<const TrajectoryDTO>(trajectory());
+  ASSERT_TRUE(progress.publish(9, 30'000'000, clock.now(), clock.now()).published);
+  session.arm(7, 9, curve);
+  // The blend: the predecessor's progress is retired, then the motion is armed.
+  progress.invalidate();
+  session.publish_prepared_arm(RuntimeCollisionLookaheadSession::prepare_arm(8, 10, curve));
+
+  const auto gap = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+  while (std::chrono::steady_clock::now() < gap) {
+    session.request(clock.now(), publisher.bundle, {});
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  EXPECT_EQ(session.status().jobs_started_total, 0U);
+  EXPECT_EQ(refused.load(), 0);
+  EXPECT_TRUE(session.status().accepting_clear_permits);
+
+  ASSERT_TRUE(progress.publish(10, 30'000'000, clock.now(), clock.now()).published);
+  const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (session.status().jobs_started_total == 0U && std::chrono::steady_clock::now() < limit) {
+    session.request(clock.now(), publisher.bundle, {});
+    std::this_thread::yield();
+  }
+  const auto result = sink.wait();
+  EXPECT_EQ(result.execution_id, 8U);
+  EXPECT_TRUE(result.selection_computed);
+  EXPECT_GT(engine->check_calls.load(), 0U);
+  EXPECT_EQ(stops.load(), 0);
+
+  // Only the time before the first report is exempt: its own cursor lost
+  // afterwards still stops the motion.
+  progress.invalidate();
+  const auto lost = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  while (stops.load() == 0 && std::chrono::steady_clock::now() < lost) {
+    session.request(clock.now(), publisher.bundle, {});
+    std::this_thread::yield();
+  }
+  EXPECT_EQ(stops.load(), 1);
+}
+
 TEST(RuntimeCollisionLookaheadSessionTest, RejectsQueryBudgetLongerThanTheCycleBudget) {
   FakeClock clock;
   ManualScheduler scheduler;

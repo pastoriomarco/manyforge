@@ -22744,7 +22744,10 @@
           "occupancy_map_load_refused",
           "occupancy_map_update_kept_previous",
           "confirm_value_changed",
-          "motion_replacement_goal_moved"
+          "motion_replacement_goal_moved",
+          "preparation_source_ended",
+          "preparation_source_not_sent",
+          "preparation_source_stopping"
         ],
         "type": "string"
       },

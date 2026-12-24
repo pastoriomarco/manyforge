@@ -1654,7 +1654,7 @@ Result<PreparedJoinResult> ResourceAddressedExecutionKernel::prepare_motion(
       execution = row->subordinate_id;
     }
     if (predecessor && !execution)
-      return reject<PreparedJoinResult>(ErrorReason::prepared_execution_stale);
+      return reject<PreparedJoinResult>(ErrorReason::preparation_source_ended);
     const auto& nodes = program_cycle_claim_run_->capture->table->nodes;
     const auto node = std::lower_bound(nodes.begin(), nodes.end(),
         node_id,

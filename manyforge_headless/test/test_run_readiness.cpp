@@ -95,8 +95,10 @@ struct Model {
 
 CanonicalValue Ready(const Model &model, const std::string &state = "idle_after_reset",
                      const bool resume = false, const bool manual = false,
-                     const CanonicalValue &status = CanonicalValue(nullptr)) {
-  return RunReadiness(model.Value(), RunCycleFacts{state, resume}, status, manual);
+                     const CanonicalValue &status = CanonicalValue(nullptr),
+                     const bool authoring_allowed = true) {
+  return RunReadiness(model.Value(), RunCycleFacts{state, resume}, status, manual,
+                      authoring_allowed);
 }
 
 std::vector<std::string> Codes(const CanonicalValue &readiness) {
@@ -313,17 +315,36 @@ TEST(RunReadiness, RunsAndResume) {
   EXPECT_FALSE(Flag(Ready(Model{}, "running", true, true), "can_resume"));
 }
 
+// Execute was offered from the idle cycle alone, up to a heartbeat before the
+// Kernel accepted a run after a Reset.
+TEST(RunReadiness, ExecuteWaitsForTheCellAdmission) {
+  const auto pending = [](const Model &model, const std::string &state = "idle_after_reset",
+                          const bool resume = false) {
+    return Ready(model, state, resume, false, CanonicalValue(nullptr), false);
+  };
+  const auto readiness = pending(Model{});
+  EXPECT_FALSE(Flag(readiness, "can_execute"));
+  EXPECT_EQ(Codes(readiness), std::vector<std::string>{"cell_admission_pending"});
+  EXPECT_TRUE(Flag(readiness, "motion_clear"));
+  // Another reason explains itself; a run's own claim closes the admission.
+  Model blocked;
+  blocked.states = {State("arm", "prepared")};
+  EXPECT_EQ(Codes(pending(blocked)), std::vector<std::string>{"component_not_enabled"});
+  EXPECT_EQ(Codes(pending(Model{}, "starting")), std::vector<std::string>{"run_in_progress"});
+  EXPECT_TRUE(Flag(pending(Model{}, "running", true), "can_resume"));
+}
+
 TEST(RunReadiness, UnknownCycleBlocksWithItsReason) {
   const auto readiness =
       RunReadiness(Model{}.Value(), RunCycleUnknown{"program_control_source_unavailable"},
-                   CanonicalValue(nullptr), false);
+                   CanonicalValue(nullptr), false, true);
   EXPECT_EQ(Codes(readiness),
             std::vector<std::string>{"program_control_source_unavailable"});
   EXPECT_EQ(Row(readiness),
             CanonicalValue(Object{{"code", Text("program_control_source_unavailable")}}));
   // A reason this build does not know is refused.
   EXPECT_THROW(static_cast<void>(RunReadiness(Model{}.Value(), RunCycleUnknown{"other"},
-                                              CanonicalValue(nullptr), false)),
+                                              CanonicalValue(nullptr), false, true)),
                OperatorAlarmError);
 }
 
@@ -373,10 +394,19 @@ TEST(RunReadiness, ManualOperationFromTheComponentModel) {
   EXPECT_FALSE(ComponentModelManualOperationResident(CanonicalValue(Object{})));
 }
 
+TEST(RunReadiness, AuthoringAllowedFromTheComponentModel) {
+  const auto model = [](const CanonicalValue &allowed) {
+    return CanonicalValue(Object{{"authoring_allowed", allowed}});
+  };
+  EXPECT_TRUE(ComponentModelAuthoringAllowed(model(CanonicalValue(true))));
+  EXPECT_FALSE(ComponentModelAuthoringAllowed(model(CanonicalValue(false))));
+  EXPECT_FALSE(ComponentModelAuthoringAllowed(CanonicalValue(Object{})));
+}
+
 TEST(RunReadiness, MalformedModelIsRefused) {
   EXPECT_THROW(static_cast<void>(RunReadiness(CanonicalValue(Object{}),
                                               RunCycleFacts{"idle_after_reset", false},
-                                              CanonicalValue(nullptr), false)),
+                                              CanonicalValue(nullptr), false, true)),
                OperatorAlarmError);
 }
 

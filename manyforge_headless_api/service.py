@@ -1241,7 +1241,10 @@ class HeadlessService:
         return self.component_model().signal_samples
 
     def run_readiness(self, cycle: RunCycleFacts | CycleUnknown) -> dict[str, Any]:
-        """The one owner of RunReadiness, given the runner's cycle facts."""
+        """The one owner of RunReadiness, given the runner's cycle facts.
+
+        The cell admission is not a reason here: the run's own claim decides
+        it, and that claim itself closes the admission."""
 
         model = self.component_model()
         try:
@@ -1256,6 +1259,7 @@ class HeadlessService:
                 manual_operation_in_progress=manual_operation_resident(
                     self.execution_control_state()
                 ),
+                authoring_allowed=True,
             )
         )
 

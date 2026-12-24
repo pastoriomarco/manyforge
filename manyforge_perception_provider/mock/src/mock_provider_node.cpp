@@ -35,6 +35,11 @@ class MockProviderNode::GoalClock final : public Clock {
       : node_(node), handle_(handle) {}
   std::int64_t now_ns() override { return SteadyNow(); }
   bool WaitUntil(const std::int64_t deadline_ns) override {
+    return WaitUntil(deadline_ns, [] { return false; });
+  }
+  /// As above; also ends, true, once `done` holds (checked at each wake).
+  template <typename Done>
+  bool WaitUntil(const std::int64_t deadline_ns, const Done &done) {
     for (;;) {
       if (node_.signal_.load(std::memory_order_acquire) == kStop) return false;
       // The cancel callback runs before the goal turns canceling; once it
@@ -42,7 +47,7 @@ class MockProviderNode::GoalClock final : public Clock {
       if (node_.cancel_requested_.load(std::memory_order_acquire) && handle_->is_canceling())
         return false;
       const auto now = SteadyNow();
-      if (now >= deadline_ns) return true;
+      if (now >= deadline_ns || done()) return true;
       // A cancel seen before its goal turned canceling: the transition
       // follows at once in the executor, so re-check after a short wait.
       const auto wait = node_.cancel_requested_.load(std::memory_order_acquire)
@@ -128,6 +133,7 @@ void MockProviderNode::Start(NodeSettings settings, std::unique_ptr<SceneReader>
   component_id_ = std::move(settings.component_id);
   cell_frame_id_ = std::move(settings.cell_frame_id);
   optical_frame_ = settings.configuration.optical_frame;
+  camera_wait_ = settings.camera_wait;
   if (optical_frame_.empty())
     throw std::invalid_argument("the Mock provider needs its camera's optical frame");
   // OD-471 M: the cell TF, fed on this node's executor (no thread of its own).
@@ -220,6 +226,23 @@ void MockProviderNode::Work() {
   }
 }
 
+bool MockProviderNode::AwaitCamera(GoalClock &clock) {
+  const tf2::BufferCore &frames = *transforms_;
+  const auto arrived = [&] {
+    return frames.canTransform(optical_frame_, cell_frame_id_, tf2::TimePointZero);
+  };
+  if (arrived()) return true;
+  // tf2 calls back from its subscription when the transform arrives; the
+  // node outlives the request (the job thread is joined first).
+  const auto request = transforms_->addTransformableRequest(
+      [this](tf2::TransformableRequestHandle, const std::string &, const std::string &,
+             tf2::TimePoint, tf2::TransformableResult) { Wake(); },
+      optical_frame_, cell_frame_id_, tf2::TimePointZero);
+  const bool served = clock.WaitUntil(clock.now_ns() + camera_wait_.count(), arrived);
+  transforms_->cancelTransformableRequest(request);
+  return served;
+}
+
 bool MockProviderNode::ReadScene(const std::uint64_t observation) {
   const auto rows = backend_->RowsToCheck(observation);
   if (rows.empty()) return true;
@@ -249,11 +272,19 @@ MockProviderNode::Serve(const std::shared_ptr<GoalHandle> &handle) {
   result->request_id = goal->request_id;
   result->attempt = goal->attempt;
   result->provider_session = provider_session_;
-  result->capture.stamp = now();
   result->capture.frame_id = optical_frame_;
 
+  GoalClock clock(*this, handle);
+  const auto interrupted = [&]() -> std::pair<Terminal, std::shared_ptr<Action::Result>> {
+    if (signal_.load(std::memory_order_acquire) == kStop) return {Terminal::kNone, result};
+    result->outcome = Action::Result::CANCELLED;
+    return {Terminal::kCanceled, result};
+  };
+  if (!AwaitCamera(clock)) return interrupted();
+  result->capture.stamp = now();
+
   // OD-471 M: the camera's view of the cell, `optical ← cell`, the newest
-  // the buffer has (no wait); the capture takes that transform's time, or
+  // the buffer has; the capture takes that transform's time, or
   // now() for a static-only chain (valid at every time).
   Pose optical_from_cell;
   try {
@@ -292,7 +323,6 @@ MockProviderNode::Serve(const std::shared_ptr<GoalHandle> &handle) {
     return {Terminal::kCanceled, result};
   }
 
-  GoalClock clock(*this, handle);
   const auto started = clock.now_ns();
   const Goal request{goal->model_id,
                      goal->model_revision,
@@ -360,9 +390,7 @@ MockProviderNode::Serve(const std::shared_ptr<GoalHandle> &handle) {
       result->reason = Action::Result::REASON_MODEL_MISMATCH;
       return {Terminal::kAbort, result};
     case Outcome::kInterrupted:
-      if (signal_.load(std::memory_order_acquire) == kStop) return {Terminal::kNone, result};
-      result->outcome = Action::Result::CANCELLED;
-      return {Terminal::kCanceled, result};
+      return interrupted();
   }
   return {Terminal::kAbort, result};  // unreachable: every outcome is listed
 }

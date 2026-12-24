@@ -1698,8 +1698,13 @@ Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::apply_cont
     // reconcile pass (manual settlement) or at the gate's release
     // (retirement); the release owes that pass.
     std::lock_guard state_lock(state_mutex_);
-    if (auto* operation = find_active_operation_locked(request.operation_id))
+    if (auto* operation = find_active_operation_locked(request.operation_id)) {
+      // A gate clears its claim before it unlocks. A try in between used up
+      // the retirement mark and no release marks the operation again (a
+      // blend's source has no reconcile pass that would): keep the mark.
+      note_completed_retirement_locked(*operation);
       operation->owe_reconcile_at_commit_release();
+    }
     return reject<OperationControlAcceptedDTO>(ErrorReason::operation_control_busy);
   }
   std::vector<ControlTarget> targets;
@@ -2029,8 +2034,8 @@ void ResourceAddressedExecutionKernel::retire_completed_operations() noexcept {
               ? "retire the pre-preparation stopped operation"
               : "retire the controller-completed operation",
           {}};
-      // A refusal leaves the operation marked (its commit gate's release
-      // marks it again) for a later pass: the site that clears its gate
+      // A refusal leaves the operation marked (a try without the commit gate
+      // and the gate's release both mark it) for a later pass: the site that clears its gate
       // (effect, I/O-rule response, reconciliation or Stop in flight) runs one.
       static_cast<void>(apply_control(request, control, manual, true));
     }

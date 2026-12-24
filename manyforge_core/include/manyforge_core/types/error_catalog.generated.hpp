@@ -186,6 +186,7 @@ inline constexpr std::string_view kCartesianWaypointNotFinite{"cartesian_waypoin
 inline constexpr std::string_view kCatalogSchemaInvalidValue{"catalog_schema_invalid_value"};
 inline constexpr std::string_view kCellAdmissionLivenessPublicationUnsupported{"cell_admission_liveness_publication_unsupported"};
 inline constexpr std::string_view kCellAdmissionOperatorAlarmAttentionUnsupported{"cell_admission_operator_alarm_attention_unsupported"};
+inline constexpr std::string_view kCellAdmissionPending{"cell_admission_pending"};
 inline constexpr std::string_view kCellAdmissionRequestFailed{"cell_admission_request_failed"};
 inline constexpr std::string_view kCellAdmissionResponseOversized{"cell_admission_response_oversized"};
 inline constexpr std::string_view kCellCapabilityMissing{"cell_capability_missing"};
@@ -1952,7 +1953,7 @@ inline constexpr std::string_view kXarmStatusUnavailable{"xarm_status_unavailabl
 inline constexpr std::string_view kZeroSpeedHoldTimeout{"zero_speed_hold_timeout"};
 
 /// Every live catalogued code, sorted by code text (byte order).
-inline constexpr std::array<std::string_view, 1942> kSortedCodes{
+inline constexpr std::array<std::string_view, 1943> kSortedCodes{
     kActionNotAllowed,
     kActionServerUnavailable,
     kActivationAuthoringCaptureMismatch,
@@ -2131,6 +2132,7 @@ inline constexpr std::array<std::string_view, 1942> kSortedCodes{
     kCatalogSchemaInvalidValue,
     kCellAdmissionLivenessPublicationUnsupported,
     kCellAdmissionOperatorAlarmAttentionUnsupported,
+    kCellAdmissionPending,
     kCellAdmissionRequestFailed,
     kCellAdmissionResponseOversized,
     kCellCapabilityMissing,

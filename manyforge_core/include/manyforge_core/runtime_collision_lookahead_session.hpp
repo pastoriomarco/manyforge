@@ -235,6 +235,8 @@ class RuntimeCollisionLookaheadSession final {
     std::shared_ptr<const std::vector<BoundCellModelStateSource>> live_sources;
     /// The waypoint the end windows of contact rules are measured from.
     std::size_t window_origin_index{};
+    /// Takes over from a running motion (false for a motion's own start).
+    bool hand_over{true};
   };
 
   /// `live_sources`: the other components of the cell, bound to the
@@ -291,6 +293,7 @@ class RuntimeCollisionLookaheadSession final {
     std::shared_ptr<const TrajectoryDTO> trajectory;
     std::shared_ptr<const std::vector<BoundCellModelStateSource>> live_sources;
     std::size_t window_origin_index = 0;
+    bool hand_over = false;
   };
 
   struct Job {

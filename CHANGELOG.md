@@ -361,6 +361,9 @@ formats; such changes are listed explicitly.
 
 ### Changed
 
+- The Motion panel is now in the bottom left corner of the 3D viewer and the
+  Program panel in the bottom right, on every window width. They were near the
+  middle on wide screens.
 - The Program tree places nodes stacked in the same branch closer together,
   so more of it fits on screen. Nodes placed by hand keep their position.
 - With Zenoh and the `this_host` or `listed_hosts` discovery, the cell and
@@ -605,6 +608,39 @@ formats; such changes are listed explicitly.
 
 ### Fixed
 
+- A blend was sometimes missed when the next motion was prepared in the
+  moment between a motion's start and the sending of its goal to the robot
+  controller. The preparation now waits for the goal to be sent. If the
+  motion before it ended, was not sent or is being stopped, History names
+  that reason
+  (`preparation_source_ended`, `preparation_source_not_sent`,
+  `preparation_source_stopping`) and the motion, instead of
+  `prepared_execution_stale`.
+- After a blend, the collision lookahead stayed off for the rest of the joined
+  motion, and in rare cases it stopped the robot with
+  `runtime_collision_fault` (`progress_cursor_invalid`) without a collision. It
+  now starts at the joined motion's first position report. The check of the
+  robot's current position ran throughout.
+- A Program that observed parts right after its Mock perception component
+  started could fail with `pose_not_in_cell_frame`. The Mock now waits up to
+  5 seconds for the position of its camera.
+- Right after a Reset, Execute could be refused with "authoring not ready"
+  although readiness said `can_execute`: the cell accepted a new run only at
+  the Manager's next heartbeat, up to 0.25 s later. The Manager now passes the
+  idle Program on at once, and `can_execute` is true only when the cell accepts
+  a run; until then the blocked reason is `cell_admission_pending`. **Activate
+  and execute** waits for it.
+- Reset could stay at "resetting" without end after a Program with blends,
+  until ManyForge was restarted: rarely, the motion that ended in a blend was
+  never released.
+- On a host whose Linux kernel is older than 5.11, or whose Docker blocks the
+  `epoll_pwait2` call, the Program Runner kept one CPU core fully busy while it
+  had nothing to do. It now sleeps on every supported kernel. If its wait
+  fails, it reports an internal error instead of retrying without end.
+- `./manyforge stop` and `./manyforge collect` use the image of the existing
+  container. After `./manyforge run <image reference>` they looked for the
+  image of the folder's `VERSION`: without it, `stop` stopped ManyForge but
+  failed to keep the evidence and left the container.
 - When the Program Runner failed or lost its model link in the first moments
   of a run (before the Manager's next check, up to 250 ms), the run ended as
   failed but the "program runner lost" alarm and the Stop that goes with it

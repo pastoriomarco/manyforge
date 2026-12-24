@@ -3,7 +3,7 @@
   Regenerate with:
     cd <repository-root>
     python3 scripts/regen-public-contracts.py mcp
-  Last regenerated: 2026-12-22 21:47:31 UTC
+  Last regenerated: 2026-12-23 14:46:38 UTC
   Generator source: scripts/regen-public-contracts.py:gen_mcp_api
 -->
 
@@ -40308,7 +40308,10 @@ Each definition is written once here; a tool's `#/$defs/<name>` or `#/definition
     "occupancy_map_load_refused",
     "occupancy_map_update_kept_previous",
     "confirm_value_changed",
-    "motion_replacement_goal_moved"
+    "motion_replacement_goal_moved",
+    "preparation_source_ended",
+    "preparation_source_not_sent",
+    "preparation_source_stopping"
   ],
   "type": "string"
 }

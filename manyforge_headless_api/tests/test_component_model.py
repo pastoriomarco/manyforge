@@ -292,9 +292,10 @@ def _cycle(state: str = "idle_after_reset", *, resume: bool = False) -> dict[str
 
 
 def _ready(model: ComponentModel, state: str = "idle_after_reset", *,
-           resume: bool = False, manual: bool = False) -> dict[str, Any]:
+           resume: bool = False, manual: bool = False,
+           admission: bool = True) -> dict[str, Any]:
     return run_readiness(model, _cycle(state, resume=resume),
-                         manual_operation_in_progress=manual)
+                         manual_operation_in_progress=manual, authoring_allowed=admission)
 
 
 def test_all_enabled_and_idle_cycle_can_execute() -> None:
@@ -538,7 +539,8 @@ def test_program_motion_running_blocks_resume_with_its_reason() -> None:
     "code", ["program_control_state_synchronizing", "program_control_source_unavailable"]
 )
 def test_unknown_cycle_facts_block_execute_and_resume_with_their_reason(code: str) -> None:
-    readiness = run_readiness(_model(), CycleUnknown(code), manual_operation_in_progress=False)
+    readiness = run_readiness(_model(), CycleUnknown(code), manual_operation_in_progress=False,
+                              authoring_allowed=False)
     assert readiness["can_execute"] is False and readiness["can_resume"] is False
     assert _codes(readiness) == [code]
 
@@ -565,13 +567,40 @@ def test_a_program_bound_to_a_component_outside_the_cell_blocks_execute() -> Non
             {"target": {"component_id": "ur5e_robot", "command_target_id": "arm"}}]},
     }
     readiness = run_readiness(_model(), _cycle(), manual_operation_in_progress=False,
-                              program_status=status)
+                              authoring_allowed=False, program_status=status)
     assert readiness["can_execute"] is False
     assert _typed(readiness["blocked_reasons"]) == [{"code": "program_not_executable"}]
     executable = {"program_revision": "sha256:" + "a" * 64, "executable": True}
     assert _ready(_model())["can_execute"] is True
     assert run_readiness(_model(), _cycle(), manual_operation_in_progress=False,
-                         program_status=executable)["can_execute"] is True
+                         authoring_allowed=True, program_status=executable)["can_execute"] is True
+
+
+def test_a_closed_cell_admission_alone_blocks_execute_with_its_reason() -> None:
+    readiness = _ready(_model(), admission=False)
+    assert _typed(readiness["blocked_reasons"]) == [{"code": "cell_admission_pending"}]
+    assert readiness["blocked_reasons"][0]["message"]
+    assert readiness["can_execute"] is False and readiness["can_resume"] is False
+    assert readiness["motion_clear"] is True
+
+
+def test_a_closed_cell_admission_is_not_named_beside_another_reason() -> None:
+    prepared = _model(component_states=[_state("robot", "prepared")])
+    assert _codes(_ready(prepared, admission=False)) == ["component_not_enabled"]
+    assert _codes(_ready(_model(), manual=True, admission=False)) == [
+        "manual_operation_in_progress"]
+
+
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("state", ["starting", "running", "resetting", "terminal_awaiting_reset"])
+def test_a_run_and_its_resume_do_not_depend_on_the_cell_admission(
+    state: str, resume: bool
+) -> None:
+    # The run's own claim closes the admission.
+    closed = _ready(_model(), state, resume=resume, admission=False)
+    assert closed == _ready(_model(), state, resume=resume)
+    assert closed["can_resume"] is resume
+    assert "cell_admission_pending" not in _codes(closed)
 
 
 def test_the_latch_reason_names_its_leading_cause() -> None:
@@ -876,6 +905,18 @@ def test_the_runners_readiness_is_answered_without_calling_the_runner() -> None:
     assert execute.status_code == 200 and execute.json()["can_execute"] is True
     assert resume.status_code == 200 and resume.json()["can_resume"] is True
     assert requests == []
+
+
+def test_the_runners_readiness_ignores_the_cell_admission() -> None:
+    # The run's claim decides the admission itself.
+    service = _service(FakeCore(), FakeManager(), _ModelExecution(_reply()),
+                       program_runner=FakeProgramRunner(active=False))
+    service.authoring_admission = lambda: {  # type: ignore[method-assign]
+        "admission_generation": 8, "authoring_allowed": False}
+    with TestClient(create_app(service=service)) as client:
+        readiness = client.post("/api/program/readiness", json=_RUNNER_READINESS).json()
+    assert readiness == {"can_execute": True, "can_resume": False,
+                         "motion_clear": True, "blocked_reasons": []}
 
 
 def test_a_readiness_request_must_carry_exactly_the_cycle_facts() -> None:
@@ -1239,8 +1280,11 @@ def test_an_output_response_preserves_the_host_write_detail() -> None:
 
 
 class _Facts:
-    def __init__(self, model: ComponentModel | None, cycle_state: str = "idle_after_reset") -> None:
+    def __init__(self, model: ComponentModel | None, cycle_state: str = "idle_after_reset",
+                 *, authoring_allowed: bool = True) -> None:
         self.component_model = model
+        self.authoring_admission = {
+            "admission_generation": 7, "authoring_allowed": authoring_allowed}
         self.program_cycle = {"state": cycle_state}
         self.execution_control_response = None
         self.applied_program_status = None
@@ -1252,6 +1296,14 @@ def test_shell_events_carry_the_current_values() -> None:
     assert [row["component_id"] for row in events["component_state"]] == ["robot", "gripper"]
     assert events["run_readiness"]["can_execute"] is True
 
+
+def test_only_the_readiness_event_follows_the_cell_admission() -> None:
+    closed = _component_model_events(  # type: ignore[arg-type]
+        _Facts(_model(), authoring_allowed=False))
+    opened = _component_model_events(_Facts(_model()))  # type: ignore[arg-type]
+    assert _codes(closed["run_readiness"]) == ["cell_admission_pending"]
+    assert [name for name in opened if control_shell_fact_key(closed, name)
+            != control_shell_fact_key(opened, name)] == ["run_readiness"]
 
 
 def test_shell_events_are_null_while_the_model_cannot_be_read() -> None:

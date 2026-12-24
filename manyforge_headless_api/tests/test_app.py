@@ -290,7 +290,8 @@ def test_closed_core_invalid_request_maps_to_a_client_error() -> None:
     # RunReadiness reasons are typed refusals, not 500.
     for code in ("run_in_progress", "component_not_enabled", "component_unhealthy",
                  "input_not_fresh", "program_motion_running",
-                 "manual_operation_in_progress", "program_not_executable"):
+                 "manual_operation_in_progress", "program_not_executable",
+                 "cell_admission_pending"):
         assert _error_status(code) == 409
 
 
@@ -907,6 +908,8 @@ class FakeManager:
     execution: Any = None
     # The Manager's relayed cycle facts for its readiness read: none yet.
     readiness_cycle: Any = None
+    # The Kernel's cell admission, as FakeCellAdmission answers it.
+    authoring_allowed: bool = True
 
     def run_start_read(
         self, kind: str, members: dict[str, Any] | None = None
@@ -946,6 +949,7 @@ class FakeManager:
                 manual_operation_in_progress=manual_operation_resident(
                     self.execution.control_state()
                 ),
+                authoring_allowed=self.authoring_allowed,
             ))
         raise AssertionError(f"unexpected run-start read {kind}")
 

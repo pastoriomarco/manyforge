@@ -52,16 +52,24 @@ ManualOperationResident(const content_identity::CanonicalValue &control_state);
 [[nodiscard]] bool ComponentModelManualOperationResident(
     const content_identity::CanonicalValue &component_model);
 
+/// The host's `authoring_allowed` in the same reply: the Kernel's cell
+/// admission accepts a new claim. Absent or not a bool: false.
+[[nodiscard]] bool ComponentModelAuthoringAllowed(
+    const content_identity::CanonicalValue &component_model);
+
 /// RunReadiness `{blocked_reasons, can_execute, can_resume, motion_clear}`.
 /// `component_model`: the host's `read_component_model` value (its members
 /// `component_states`, `cell_latch`, `signal_samples`, `rule_holds`,
 /// `required_signal_ids`, `program_motion_component_ids`,
 /// `execution_blocks`; others are ignored). `applied_status`: the applied
-/// Program status, null when unknown.
+/// Program status, null when unknown. `authoring_allowed`: false blocks
+/// Execute (`cell_admission_pending`) when nothing else does, so Execute is
+/// offered only once the Kernel accepts the run. The Program engine's own
+/// question passes true: its run's claim is decided by the Kernel itself.
 [[nodiscard]] content_identity::CanonicalValue
 RunReadiness(const content_identity::CanonicalValue &component_model,
              const RunReadinessCycle &cycle,
              const content_identity::CanonicalValue &applied_status,
-             bool manual_operation_in_progress);
+             bool manual_operation_in_progress, bool authoring_allowed);
 
 }  // namespace manyforge::headless

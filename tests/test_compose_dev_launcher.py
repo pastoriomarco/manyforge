@@ -78,6 +78,8 @@ case "$command" in
     elif [[ ${1:-} == --format && ${2:-} == '{{json .}}'*launch-instance* ]]; then
       # One inspection: the JSON line, then running|id|image|digest|instance.
       python3 -c 'import json,os;r=os.environ.get("FAKE_EXIT_AFTER_RUN")!="true" and os.environ.get("FAKE_INITIAL_EXITED")!="true" and not os.path.exists(os.environ["FAKE_DOCKER_STOPPED"]);i=os.environ.get("FAKE_ACTUAL_ID","d"*64);n=os.environ.get("FAKE_ACTUAL_INSTANCE",os.environ.get("MANYFORGE_DEV_LAUNCH_INSTANCE_ID",""));g=os.environ.get("MANYFORGE_DEV_LAUNCH_INPUT_DIGEST","");im=os.environ["MANYFORGE_DEV_IMAGE"];print(json.dumps({"Id":i,"Image":im,"Config":{"Labels":{"manyforge.launch-instance":n,"manyforge.launch-input-digest":g}},"State":{"Running":r}}));print("|".join(["true" if r else "false",i,im,g,n]))'
+    elif [[ ${1:-} == -f && ${2:-} == '{{.Image}}' ]]; then
+      printf '%s\\n' "${FAKE_CONTAINER_IMAGE:-$MANYFORGE_DEV_IMAGE}"
     elif [[ ${1:-} == -f && ${2:-} == *manyforge.product* ]]; then
       printf '%s\\n' "${FAKE_PRODUCT_LABEL:-false}"
     elif [[ ${1:-} == -f && ${2:-} == *Config.Labels* ]]; then
@@ -1900,6 +1902,24 @@ def test_wrapper_status_stop_and_logs_use_the_launcher(
         environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
 
 
+@pytest.mark.parametrize("arguments", [("stop",), ("collect", "--list")])
+def test_wrapper_helpers_use_the_image_the_container_runs(tmp_path: Path, arguments: tuple[str, ...]) -> None:
+    """`run <reference>` started another image than VERSION's, which is not here."""
+    wrapper = _launcher_kit(tmp_path)
+    root = tmp_path / "state-root"
+    root.mkdir()
+    environment = _fake_docker_environment(
+        tmp_path, FAKE_WORKSPACE=str(wrapper.parent), MANYFORGE_DEV_IMAGE="sha256:default",
+        FAKE_CONTAINER_IMAGE="sha256:other", FAKE_HELPER_IMAGE_ABSENT="true", FAKE_PRODUCT_LABEL="true",
+        FAKE_ACTUAL_STATE_ROOT=str(root), MANYFORGE_RUNTIME_STATE_ROOT=str(root))
+    completed = subprocess.run([str(wrapper), *arguments], cwd=tmp_path, env=environment,
+        capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, completed.stderr
+    helpers = [call for call in Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
+               if "scripts.lib.launcher_helper" in call]
+    assert helpers and all(" sha256:other -m scripts.lib.launcher_helper" in call for call in helpers)
+
+
 def test_wrapper_names_the_product_when_it_is_stopped(tmp_path: Path) -> None:
     wrapper = _launcher_kit(tmp_path)
     environment = _fake_docker_environment(
@@ -2195,6 +2215,7 @@ def test_od542_missing_image_fails_fast_without_host_python_fallback(tmp_path: P
         FAKE_WORKSPACE=str(launcher.parents[1]),
         MANYFORGE_DEV_IMAGE="ghcr.io/pastoriomarco/manyforge:0.5.0",
         FAKE_HELPER_IMAGE_ABSENT="true",
+        FAKE_CONTAINER_PRESENT="false",
         MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(tmp_path / "runtime"),
     )
     completed = subprocess.run(

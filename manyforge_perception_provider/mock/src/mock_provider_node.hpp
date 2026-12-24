@@ -28,14 +28,18 @@
 //
 // Frame (OD-471 M, C13): the answer is in the referenced (passive Mock)
 // camera's optical frame, as a real provider's: the job converts the cell
-// truth with `optical ← cell` from the cell TF, read once per goal without
-// waiting (the newest transform the buffer has; the TF subscriptions run on
-// the node's executor and fill tf2's buffer, which guards itself). The
+// truth with `optical ← cell` from the cell TF, read once per goal (the
+// newest transform the buffer has; the TF subscriptions run on the node's
+// executor and fill tf2's buffer, which guards itself). A goal right after
+// the process started can come before the camera's transform: the job then
+// waits on `wake_`, which tf2 releases when it arrives. The
 // capture is stamped with that transform's time (now() for a static-only
 // chain), so the host's capture-time conversion back to the cell runs on
-// this lane too. No transform yet: the goal fails (`camera_frame_unavailable`).
+// this lane too. No transform within `camera_wait`: the goal fails
+// (`camera_frame_unavailable`).
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -62,6 +66,8 @@ struct NodeSettings final {
   std::string component_id;
   std::string cell_frame_id;
   Configuration configuration;
+  /// The longest a goal waits for the camera's first transform.
+  std::chrono::nanoseconds camera_wait{std::chrono::seconds{5}};
 };
 
 class MockProviderNode final : public rclcpp::Node {
@@ -100,6 +106,9 @@ class MockProviderNode final : public rclcpp::Node {
   /// Computes the answer; Work() sends it after freeing the slot.
   std::pair<Terminal, std::shared_ptr<Action::Result>> Serve(
       const std::shared_ptr<GoalHandle> &handle);
+  /// Until the TF has `optical ← cell`, at most `camera_wait_`; false when
+  /// the goal was cancelled or the node shuts down meanwhile.
+  bool AwaitCamera(GoalClock &clock);
   /// Reads the scene for the rows of the previous observation; false and the
   /// error logged when the read failed.
   bool ReadScene(std::uint64_t observation);
@@ -110,6 +119,7 @@ class MockProviderNode final : public rclcpp::Node {
   std::string component_id_;
   std::string cell_frame_id_;
   std::string optical_frame_;
+  std::chrono::nanoseconds camera_wait_{};
   std::string provider_session_;
   // The cell TF (OD-471 M); its subscriptions are the node's, on its executor.
   std::unique_ptr<tf2_ros::Buffer> transforms_;

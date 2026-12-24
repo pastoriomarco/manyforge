@@ -15,10 +15,12 @@
 #include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <manyforge_link_schema/p3_encode.generated.hpp>
 
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -493,6 +495,69 @@ TEST(RunUntil, AnExceptionOutOfATurnIsTheInternalErrorOnceAndTheLoopTurnsNoMore)
   EXPECT_EQ(client.turns, 3);
   EXPECT_EQ(progress.turns.load(), 3U);
   EXPECT_FALSE(progress.in_turn.load());
+}
+
+/// Always has a deadline 20 ms ahead (the fake clock stands still); stops the
+/// loop at the sixth turn.
+class WaitingClient final : public LoopClient {
+ public:
+  WaitingClient(const FakeClock &clock, std::atomic<bool> &stop) : clock_(clock), stop_(stop) {}
+  void OnOperatorCommand(OperatorCommand) override {}
+  void OnTurnEnd() override {
+    if (++turns == 6)
+      stop_.store(true);
+  }
+  [[nodiscard]] std::optional<Nanoseconds> Deadline() const override { return clock_.Now() + 20 * kMs; }
+  int turns{0};
+
+ private:
+  const FakeClock &clock_;
+  std::atomic<bool> &stop_;
+};
+
+TEST(RunUntil, AnIdleLoopSleepsUntilItsDeadline) {
+  FakeClock clock;
+  RecordingLog log;
+  EventLoop loop(clock, log);
+  EventFdWaiter wake;
+  loop.SetWakeFd(wake.fd());
+  std::atomic<bool> stop{false};
+  WaitingClient client(clock, stop);
+  loop.SetClient(client);
+  LoopProgress progress;
+  const auto begin = std::chrono::steady_clock::now();
+  loop.RunUntil(stop, progress, [](core::ErrorDTO) { FAIL(); });
+  // Five full waits lie between the six turns: a lower bound, so a slow
+  // machine cannot fail it, and a loop that does not sleep does.
+  EXPECT_GE(std::chrono::steady_clock::now() - begin, std::chrono::milliseconds(100));
+  EXPECT_EQ(client.turns, 6);
+}
+
+// A wait the kernel refuses is the engine's internal error, never retried
+// without end on a full core.
+TEST(RunUntil, AFailedWaitIsTheInternalErrorAndNotRetried) {
+  FakeClock clock;
+  RecordingLog log;
+  EventLoop loop(clock, log);
+  EventFdWaiter wake;
+  loop.SetWakeFd(wake.fd());
+  // The loop's descriptor is no epoll set any more: its waits fail (EINVAL).
+  const int other = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+  ASSERT_GE(other, 0);
+  ASSERT_EQ(::dup3(other, loop.epoll_fd(), O_CLOEXEC), loop.epoll_fd());
+  ::close(other);
+  std::atomic<bool> stop{false};
+  LoopProgress progress;
+  std::vector<core::ErrorDTO> errors;
+  loop.RunUntil(stop, progress, [&](core::ErrorDTO error) {
+    errors.push_back(std::move(error));
+    stop.store(true);
+  });
+  ASSERT_EQ(errors.size(), 1U);
+  EXPECT_EQ(errors.front().code, "program_engine_internal_error");
+  ASSERT_TRUE(errors.front().external_text != nullptr);
+  EXPECT_NE(errors.front().external_text->text.find("epoll_wait"), std::string::npos);
+  EXPECT_EQ(progress.turns.load(), 1U);
 }
 
 }  // namespace
